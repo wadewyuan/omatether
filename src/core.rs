@@ -21,6 +21,7 @@ use crate::channel::{
 };
 use crate::command::{self, Command, ModelRequest};
 use crate::event::{AgentEvent, Decision};
+use crate::journal::{self, Journal};
 use crate::outbox::{OutJob, Outbox};
 use crate::render::{self, TurnRenderer};
 use crate::sendfile;
@@ -114,6 +115,10 @@ struct Thread {
     /// indicator comes down on whichever of the two says the turn is over
     /// first, so neither a late flag nor a missed event can leave it up.
     turn_running: bool,
+    /// This turn failed in a way that reads like a usage or rate limit, so
+    /// the end of it suggests `/handoff`. Read off the failure text, which is
+    /// the only place any of the agents say so.
+    limited: bool,
 }
 
 /// One thread's messages, collected but not yet sent as a turn.
@@ -188,6 +193,9 @@ pub struct Core {
     /// `/log`. Memory only: it is a look back at what just happened, not a
     /// record, and it outlives the session for the same reason `outboxes` do.
     transcripts: HashMap<ThreadKey, String>,
+    /// Each thread's record of requests and turns, for `/handoff`. See
+    /// [`crate::journal`].
+    journal: Journal,
     /// The progress last handed to each thread's channel, so an unchanged
     /// turn is not re-sent every tick. See [`Channel::progress`].
     progress_sent: HashMap<ThreadKey, String>,
@@ -221,6 +229,7 @@ impl Core {
         let (agent_tx, agent_rx) = mpsc::channel(256);
         // Pay for the lookup now, not inside the first /attach.
         hostname();
+        let journal = Journal::new(state_dir.join("journal"));
         Self {
             store,
             spill_dir,
@@ -235,6 +244,7 @@ impl Core {
             idle: std::collections::HashSet::new(),
             held: HashMap::new(),
             transcripts: HashMap::new(),
+            journal,
             progress_sent: HashMap::new(),
             armed: HashSet::new(),
             picks: HashMap::new(),
@@ -514,6 +524,7 @@ impl Core {
             Command::Status => self.on_status(key).await,
             Command::Cd(path) => self.on_cd(key, &path).await,
             Command::Agent(name) => self.on_agent(key, &name).await,
+            Command::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await,
             Command::Model(want) => self.on_model(key, want).await,
             Command::Attach => self.on_attach(key).await,
             Command::Send(path) => self.on_send(key, &path).await,
@@ -528,6 +539,13 @@ impl Core {
     }
 
     async fn on_prompt(&mut self, key: &ThreadKey, text: &str) -> Result<()> {
+        self.start_turn(key, text, text).await.map(|_| ())
+    }
+
+    /// Hand the agent a prompt. `record` is what the journal says was asked,
+    /// which for a handoff is the person's words rather than the whole
+    /// preamble. `Ok(false)` is a turn refused as busy, already said.
+    async fn start_turn(&mut self, key: &ThreadKey, text: &str, record: &str) -> Result<bool> {
         self.ensure_thread(key).await?;
         // One turn at a time, per task. Rejecting is more predictable from a
         // phone than queueing, and far simpler than interleaving. Another
@@ -547,14 +565,20 @@ impl Core {
                 .channel(key)
                 .is_some_and(|channel| channel.offers_choices());
             if buttons {
-                return self.offer(key, &note, vec![("New task".into(), "new".into())]);
+                self.offer(key, &note, vec![("New task".into(), "new".into())])?;
+            } else {
+                self.say(key, &note)?;
             }
-            return self.say(key, &note);
+            return Ok(false);
         }
+
+        let agent = self.state(key)?.agent;
+        self.journal.request(key, &agent, record);
 
         let thread = self.threads.get_mut(key).expect("just ensured");
         thread.renderer.reset();
         thread.turn_running = true;
+        thread.limited = false;
         self.progress_sent.remove(key);
 
         // A new turn grows a new message rather than continuing the last one's.
@@ -563,7 +587,7 @@ impl Core {
         // Straight away rather than on the next tick: the gap between sending
         // a prompt and seeing anything at all is exactly what this is for.
         self.refresh_typing(key);
-        Ok(())
+        Ok(true)
     }
 
     /// The last finished turn in full: every tool call on a line of its own,
@@ -584,9 +608,12 @@ impl Core {
     }
 
     async fn on_new(&mut self, key: &ThreadKey) -> Result<()> {
-        if let Some(mut thread) = self.threads.remove(key) {
-            thread.session.shutdown().await.ok();
-        }
+        self.drop_session(key, "dropped by /new").await;
+
+        // Something else begins: no agent's old conversation is resumed by a
+        // later switch, and no handoff carries the last task's history.
+        self.store.forget_parked(&key.to_string())?;
+        self.journal.reset(key);
 
         let mut state = self.state(key)?;
         // Forget the agent's handle rather than inventing one: the next turn
@@ -628,6 +655,7 @@ impl Core {
         // can see what they just sent, and the interrupt has to cover it.
         let dropped = self.held.remove(key).is_some();
 
+        self.journal_unfinished(key, "stopped by /stop");
         match self.threads.get_mut(key) {
             Some(thread) => {
                 thread.session.cancel().await?;
@@ -798,21 +826,26 @@ impl Core {
         // The working directory is fixed when the agent process starts, so
         // changing it means a new session. Simpler than trying to move a live
         // conversation, and the old one is still resumable by its id.
-        if let Some(mut thread) = self.threads.remove(key) {
-            thread.session.shutdown().await.ok();
-        }
+        self.drop_session(key, "dropped by /cd").await;
 
         let mut state = self.state(key)?;
         state.cwd = expanded.to_string_lossy().to_string();
         state.session_id = None;
         self.store.put(&state)?;
+        // A conversation another agent began in the old directory is not one
+        // to wake up in this one. The journal stays: the task may well have
+        // moved with the directory, and a handoff should still know it.
+        self.store.forget_parked(&key.to_string())?;
+        self.journal
+            .note(key, &format!("working directory is now {}", state.cwd));
 
         let note = format!("Working in {}. New session.", state.cwd);
         self.say(key, &note)
     }
 
-    /// Switch agents. Each has its own conversation, so this starts a fresh
-    /// one rather than pretending a transcript can move between them.
+    /// Switch agents. Each has its own conversation: the one being left is
+    /// parked, and one this thread had with the new agent before is resumed.
+    /// Nothing is carried across — that is `/handoff`.
     async fn on_agent(&mut self, key: &ThreadKey, name: &str) -> Result<()> {
         if name.is_empty() {
             let state = self.state(key)?;
@@ -821,6 +854,128 @@ impl Core {
             return self.say(key, &note);
         }
 
+        let Some(switch) = self.switch_agent(key, name).await? else {
+            return Ok(());
+        };
+        let state = self.state(key)?;
+        let mut note = format!("Now using {name} in {}.", state.cwd);
+        if switch.resumed {
+            note.push_str(&format!(
+                " Back in its earlier conversation — it has not seen what {} did \
+                 since; /handoff {name} would tell it.",
+                switch.from
+            ));
+        }
+        note.push_str(&switch_warning(name));
+        self.say(key, &note)
+    }
+
+    /// Pass the thread to another agent and start it on the work at once,
+    /// pointed at a file of what happened so far.
+    ///
+    /// The motivating case is the agent in charge hitting its usage limit
+    /// mid-task: it cannot be asked for a summary, so the summary is what this
+    /// side saw — requests, the agent's words, which tools ran — and the
+    /// working tree, which is where the real state of the work is.
+    async fn on_handoff(&mut self, key: &ThreadKey, name: &str, words: &str) -> Result<()> {
+        if name.is_empty() {
+            let state = self.state(key)?;
+            let others: Vec<&str> = agent::available_agents()
+                .into_iter()
+                .filter(|agent| *agent != state.agent)
+                .collect();
+            let note = format!(
+                "Usage: /handoff <agent> [what to do]\n\nPasses this task from {} to \
+                 another agent with what has happened so far, and starts it \
+                 working. Available: {}",
+                state.agent,
+                others.join(", ")
+            );
+            return self.say(key, &note);
+        }
+        let current = self.state(key)?.agent;
+        if agent::canonical_name(name).unwrap_or(name) == current {
+            return self.say(key, &format!("{current} already has this thread."));
+        }
+
+        let Some(switch) = self.switch_agent(key, name).await? else {
+            return Ok(());
+        };
+        self.hand_over(key, name, switch, words).await
+    }
+
+    /// The half of `/handoff` after the switch: write the file, say so, and
+    /// start the new agent on it.
+    async fn hand_over(
+        &mut self,
+        key: &ThreadKey,
+        name: &str,
+        switch: Switch,
+        words: &str,
+    ) -> Result<()> {
+        let state = self.state(key)?;
+        let slice = self
+            .journal
+            .since(key, switch.seen.unwrap_or(0), journal::HANDOFF_BUDGET);
+        let Some(slice) = slice else {
+            // Nothing recorded to pass on: a thread that never ran a turn
+            // here, or one the new agent has already seen all of.
+            let mut note = format!(
+                "Now using {name} in {}. There is nothing recorded that it has not seen.",
+                state.cwd
+            );
+            note.push_str(&switch_warning(name));
+            self.say(key, &note)?;
+            if !words.is_empty() {
+                self.start_turn(key, words, words).await?;
+            }
+            return Ok(());
+        };
+
+        let inbox = self.state_dir.join("in");
+        let file = match journal::write_handoff(
+            &inbox,
+            key,
+            &switch.from,
+            &slice,
+            &self.journal.path(key),
+        ) {
+            Ok(file) => file,
+            Err(e) => {
+                let note = format!(
+                    "Now using {name}, but the handoff file could not be written ({e}), \
+                     so it starts without the history."
+                );
+                return self.say(key, &note);
+            }
+        };
+
+        let prompt = handoff_prompt(&switch, &file, words);
+        let record = if words.is_empty() {
+            format!("(handoff from {}: carry on)", switch.from)
+        } else {
+            format!("(handoff from {}) {words}", switch.from)
+        };
+
+        let mut note = format!(
+            "Handing over to {name} in {}{}.",
+            state.cwd,
+            if switch.resumed {
+                ", in its earlier conversation, with what happened since it left"
+            } else {
+                " with what has happened so far"
+            }
+        );
+        note.push_str(&switch_warning(name));
+        self.say(key, &note)?;
+        self.start_turn(key, &prompt, &record).await?;
+        Ok(())
+    }
+
+    /// Move the thread to another agent: park the one in charge, resume this
+    /// thread's earlier conversation with the new one if there was one.
+    /// `None` means it could not happen, and the reason has been said.
+    async fn switch_agent(&mut self, key: &ThreadKey, name: &str) -> Result<Option<Switch>> {
         // Before the running session is touched: a switch that cannot happen
         // must not cost the conversation it would have replaced.
         if let Some(reason) = agent::unavailable_reason(name) {
@@ -829,55 +984,72 @@ impl Core {
                 Some(first) => first.to_uppercase().chain(chars).collect(),
                 None => reason,
             };
-            return self.say(key, &note);
+            self.say(key, &note)?;
+            return Ok(None);
         }
 
+        self.drop_session(key, &format!("cut off by a switch to {name}"))
+            .await;
+
+        let mut state = self.state(key)?;
+        let from = std::mem::replace(&mut state.agent, name.to_string());
+        let thread = key.to_string();
+
+        // Only a conversation worth resuming is parked. One that never got a
+        // session id never ran a turn, and parking it would make the next
+        // switch back announce a resume of nothing.
+        if state.session_id.is_some() {
+            self.store.park(
+                &thread,
+                &from,
+                &crate::store::Parked {
+                    session_id: state.session_id.clone(),
+                    model: state.model.clone(),
+                    requested_model: state.requested_model.clone(),
+                    seen: self.journal.len(key),
+                },
+            )?;
+        }
+
+        // A model name is one agent's vocabulary — `opus` means nothing to
+        // codex — so what comes back is the new agent's own, or nothing.
+        let parked = self.store.parked(&thread, name)?;
+        let resumed = parked.as_ref().is_some_and(|p| p.session_id.is_some());
+        state.session_id = parked.as_ref().and_then(|p| p.session_id.clone());
+        state.model = parked.as_ref().and_then(|p| p.model.clone());
+        state.requested_model = parked.as_ref().and_then(|p| p.requested_model.clone());
+        self.store.put(&state)?;
+
+        self.journal
+            .note(key, &format!("switched from {from} to {name}"));
+
+        Ok(Some(Switch {
+            from,
+            resumed,
+            seen: parked.filter(|_| resumed).map(|p| p.seen),
+        }))
+    }
+
+    /// End this thread's session, if it has one, recording a turn it cut off.
+    async fn drop_session(&mut self, key: &ThreadKey, why: &str) {
+        self.journal_unfinished(key, why);
         if let Some(mut thread) = self.threads.remove(key) {
             thread.session.shutdown().await.ok();
         }
+    }
 
-        let mut state = self.state(key)?;
-        state.agent = name.to_string();
-        state.session_id = None;
-        // The remembered model belonged to the agent being left. Reporting
-        // claude's model under codex's name would be a confident lie, and
-        // "unknown until the first turn" is true. What was *asked* for goes
-        // with it: `opus` means nothing to codex, and pi wants a
-        // `provider/id` — a model name is one agent's vocabulary, not a
-        // setting that travels.
-        state.model = None;
-        state.requested_model = None;
-        self.store.put(&state)?;
-
-        // Say what changes about the experience, not just the name. Waiting for
-        // an approval prompt that will never arrive is a bad way to find out.
-        let mut note = format!("Now using {name} in {}.", state.cwd);
-        match agent::backend_for(name) {
-            Some(agent::Backend::Claude) => {}
-            Some(agent::Backend::Codex) => note.push_str(
-                "\n\nCodex approves its own tools inside a sandbox — no Allow/Deny here.",
-            ),
-            Some(agent::Backend::Pi) => {
-                note.push_str("\n\nPi runs and approves its own tools — no Allow/Deny here.")
-            }
-            // Gated like claude, so nothing to warn about — but a first run
-            // that needs a login fails at the first message, and copilot's
-            // gate has not yet been watched working.
-            Some(agent::Backend::Acp) => {}
-            // The gate is this product's one safety feature, and this tier does
-            // not have it. Someone who just approved a Bash call on claude is
-            // one command away from an agent that approves its own — that
-            // difference has to be visible at the moment it changes, not
-            // discovered when a prompt never arrives.
-            Some(agent::Backend::Tmux) => note.push_str(
-                "\n\nNo Allow/Deny on this tier: it runs with its own auto-approve \
-                 flags, unsandboxed, and nothing here can stop a tool call. It has \
-                 no structured output either, so nothing streams back — /attach to \
-                 take over at a terminal.",
-            ),
-            None => {}
+    /// Write down a turn that is ending before the agent finished it, so a
+    /// handoff knows the work may be half done.
+    fn journal_unfinished(&mut self, key: &ThreadKey, why: &str) {
+        let Some(thread) = self.threads.get(key) else {
+            return;
+        };
+        if !thread.turn_running {
+            return;
         }
-        self.say(key, &note)
+        let log = thread.renderer.compose_log();
+        let agent = thread.session.name();
+        self.journal.outcome(key, agent, &log, why);
     }
 
     /// Read or change the model this thread's agent runs.
@@ -1234,6 +1406,18 @@ impl Core {
                 return Ok(());
             }
 
+            AgentEvent::TurnEnd {
+                ok: false,
+                detail: Some(text),
+            }
+            | AgentEvent::Error { message: text }
+                if looks_like_a_limit(text) =>
+            {
+                if let Some(thread) = self.threads.get_mut(key) {
+                    thread.limited = true;
+                }
+            }
+
             _ => {}
         }
 
@@ -1249,19 +1433,49 @@ impl Core {
         // debounce — the last word should not arrive a second and a half late.
         if finished {
             self.flush(key);
+            let mut limited = false;
             if let Some(thread) = self.threads.get_mut(key) {
+                let log = thread.renderer.compose_log();
+                let how = if thread.renderer.failed() {
+                    "failed"
+                } else {
+                    "finished"
+                };
+                self.journal.outcome(key, thread.session.name(), &log, how);
                 if thread.renderer.has_content() {
-                    self.transcripts
-                        .insert(key.clone(), thread.renderer.compose_log());
+                    self.transcripts.insert(key.clone(), log);
                 }
                 thread.renderer.reset();
                 thread.turn_running = false;
+                limited = std::mem::take(&mut thread.limited);
+            }
+            if limited {
+                self.suggest_handoff(key)?;
             }
             // Queued behind the last flush, so the indicator comes down as the
             // reply lands rather than a tick later.
             self.stop_typing(key);
         }
         Ok(())
+    }
+
+    /// The turn died on what reads like a usage limit. Say what to do about
+    /// it while the person is looking, rather than leave them to remember a
+    /// command they may never have used.
+    fn suggest_handoff(&mut self, key: &ThreadKey) -> Result<()> {
+        let current = self.state(key)?.agent;
+        let others: Vec<&str> = agent::available_agents()
+            .into_iter()
+            .filter(|agent| *agent != current)
+            .collect();
+        let Some(first) = others.first() else {
+            return Ok(());
+        };
+        let note = format!(
+            "That looks like {current} hitting a usage limit. /handoff {first} passes              this task on with what has happened so far (or any of: {}). Switching              back later resumes {current}'s conversation.",
+            others.join(", ")
+        );
+        self.say(key, &note)
     }
 
     async fn on_permission(
@@ -2199,6 +2413,7 @@ impl Core {
                 pending: None,
                 auto: state.auto,
                 turn_running: false,
+                limited: false,
             },
         );
         Ok(())
@@ -2437,6 +2652,100 @@ fn approvals(agent: &str, auto: bool) -> &'static str {
     }
 }
 
+/// What a switch did, for whoever has to describe it.
+struct Switch {
+    /// The agent that had the thread.
+    from: String,
+    /// The new agent is back in a conversation it had here before, rather
+    /// than starting one.
+    resumed: bool,
+    /// Where the journal stood when the new agent last had the thread, if it
+    /// is being resumed.
+    seen: Option<u64>,
+}
+
+/// What changes about the experience on a switch, past the name. Waiting for
+/// an approval prompt that will never arrive is a bad way to find out.
+fn switch_warning(name: &str) -> String {
+    match agent::backend_for(name) {
+        Some(agent::Backend::Codex) => {
+            "\n\nCodex approves its own tools inside a sandbox — no Allow/Deny here.".into()
+        }
+        Some(agent::Backend::Pi) => {
+            "\n\nPi runs and approves its own tools — no Allow/Deny here.".into()
+        }
+        // The gate is this product's one safety feature, and this tier does
+        // not have it. Someone who just approved a Bash call on claude is one
+        // command away from an agent that approves its own — that difference
+        // has to be visible at the moment it changes, not discovered when a
+        // prompt never arrives.
+        Some(agent::Backend::Tmux) => "\n\nNo Allow/Deny on this tier: it runs with its own \
+             auto-approve flags, unsandboxed, and nothing here can stop a tool call. It \
+             has no structured output either, so nothing streams back — /attach to take \
+             over at a terminal."
+            .into(),
+        // Claude and the ACP agents are gated, so nothing to warn about.
+        _ => String::new(),
+    }
+}
+
+/// The first message a handed-off agent gets.
+///
+/// The file is what this side saw; the working tree is what the last agent
+/// actually did, and may hold work it never mentioned. Both have to be read
+/// before anything is changed, or the new agent redoes — or undoes — the
+/// half-finished edit the old one was killed in the middle of.
+fn handoff_prompt(switch: &Switch, file: &std::path::Path, words: &str) -> String {
+    let history = if switch.resumed {
+        format!(
+            "You worked on this thread earlier. Since then {} has had it; what it was \
+             asked and what it did is in {}.",
+            switch.from,
+            file.display()
+        )
+    } else {
+        format!(
+            "You are taking over this thread from another coding agent, {}, which \
+             stopped (often because it ran out of usage). What it was asked and what \
+             it did is in {} — its words and which tools it ran, not their output.",
+            switch.from,
+            file.display()
+        )
+    };
+    let task = if words.trim().is_empty() {
+        "Then carry on with the task from where it stopped. If it had already \
+         finished, say so and sum up what was done."
+            .to_string()
+    } else {
+        format!("Then do this:\n\n{}", words.trim())
+    };
+    format!(
+        "[handoff] {history} Read that file first. Then look at the working tree \
+         (for example `git status` and `git diff`) for changes it made and did not \
+         mention, or left half done, before changing anything. {task}"
+    )
+}
+
+/// Whether a failure reads like a usage or rate limit. Loose on purpose: each
+/// agent words it its own way, and a false positive costs one suggestion.
+fn looks_like_a_limit(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "limit reached",
+        "limit exceeded",
+        "quota",
+        "too many requests",
+        "429",
+        "out of credits",
+        "insufficient credit",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 /// Tag one session's events with its thread and merge them into the core's
 /// single stream, so the run loop selects over one receiver rather than N.
 fn forward(
@@ -2555,6 +2864,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
         for event in events {
@@ -2599,6 +2909,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
         core.announce_idle(&key);
@@ -2740,6 +3051,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -3422,6 +3734,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: false,
+                limited: false,
             },
         );
 
@@ -3477,6 +3790,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: false,
+                limited: false,
             },
         );
 
@@ -3554,6 +3868,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -3598,6 +3913,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -3659,6 +3975,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -3700,6 +4017,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -3744,6 +4062,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -3796,6 +4115,7 @@ mod tests {
                 pending: None,
                 auto: false,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -3865,6 +4185,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
         core.refresh_typing(&key);
@@ -4057,6 +4378,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: false,
+                limited: false,
             },
         );
 
@@ -4108,6 +4430,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: false,
+                limited: false,
             },
         );
 
@@ -4174,6 +4497,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: false,
+                limited: false,
             },
         );
 
@@ -4239,6 +4563,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: false,
+                limited: false,
             },
         );
 
@@ -4314,6 +4639,179 @@ mod tests {
         assert_eq!(core.state(&key).unwrap().requested_model, None);
     }
 
+    /// The case the feature exists for: claude dies on its usage limit
+    /// mid-task, codex is handed the work with what happened, and when the
+    /// limit resets claude is resumed in its own conversation and told only
+    /// what codex did meanwhile.
+    #[tokio::test]
+    async fn a_handoff_carries_the_work_and_switching_back_resumes() {
+        let dir = std::env::temp_dir().join(format!("om-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = fake_key();
+        let channel = CountingChannel::write_only();
+        let mut core = core_with(channel.clone(), &dir);
+
+        let mut state = core.state(&key).unwrap();
+        state.session_id = Some("claude-1".into());
+        state.requested_model = Some("opus".into());
+        core.store.put(&state).unwrap();
+
+        // Claude's turn: a request, some work, and the limit.
+        stub_session(&mut core, &key);
+        core.on_prompt(&key, "fix the login timeout").await.unwrap();
+        for event in [
+            AgentEvent::TextDelta {
+                text: "Found it in auth.rs.".into(),
+            },
+            bash("cargo test auth"),
+            AgentEvent::TurnEnd {
+                ok: false,
+                detail: Some("Claude AI usage limit reached|1796050000".into()),
+            },
+        ] {
+            core.on_agent_event(&key, event).await.unwrap();
+        }
+        settle().await;
+        let said = channel.messages().join("\n");
+        assert!(said.contains("/handoff codex"), "{said}");
+
+        // Over to codex: fresh, since it never had this thread.
+        let switch = core.switch_agent(&key, "codex").await.unwrap().unwrap();
+        assert_eq!(switch.from, "claude");
+        assert!(!switch.resumed);
+        let state = core.state(&key).unwrap();
+        assert_eq!(state.agent, "codex");
+        assert_eq!(state.session_id, None);
+        assert_eq!(state.requested_model, None, "opus is claude's word");
+
+        let prompts = stub_session(&mut core, &key);
+        core.hand_over(&key, "codex", switch, "").await.unwrap();
+        let prompt = prompts.lock().unwrap()[0].clone();
+        assert!(prompt.starts_with("[handoff]"), "{prompt}");
+        assert!(prompt.contains("git status"), "{prompt}");
+        let file = handoff_file(&prompt);
+        let handed = std::fs::read_to_string(&file).unwrap();
+        assert!(handed.contains("> fix the login timeout"), "{handed}");
+        assert!(handed.contains("Found it in auth.rs."), "{handed}");
+        assert!(handed.contains("cargo test auth"), "{handed}");
+        assert!(handed.contains("usage limit reached"), "{handed}");
+
+        // Codex gets a session and does some work.
+        core.on_agent_event(
+            &key,
+            AgentEvent::Ready {
+                session_id: "codex-1".into(),
+                model: None,
+                cwd: None,
+                tools: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        for event in [
+            AgentEvent::TextDelta {
+                text: "Raised the timeout to 30s.".into(),
+            },
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        ] {
+            core.on_agent_event(&key, event).await.unwrap();
+        }
+
+        // Back to claude: its own conversation and model, and only what is new.
+        let switch = core.switch_agent(&key, "claude").await.unwrap().unwrap();
+        assert!(switch.resumed);
+        let state = core.state(&key).unwrap();
+        assert_eq!(state.session_id.as_deref(), Some("claude-1"));
+        assert_eq!(state.requested_model.as_deref(), Some("opus"));
+
+        let prompts = stub_session(&mut core, &key);
+        core.hand_over(&key, "claude", switch, "now commit it")
+            .await
+            .unwrap();
+        let prompt = prompts.lock().unwrap()[0].clone();
+        assert!(
+            prompt.contains("You worked on this thread earlier"),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("now commit it"), "{prompt}");
+        let handed = std::fs::read_to_string(handoff_file(&prompt)).unwrap();
+        assert!(handed.contains("Raised the timeout to 30s."), "{handed}");
+        assert!(
+            !handed.contains("fix the login timeout"),
+            "claude already saw its own turn: {handed}"
+        );
+
+        // And codex's conversation is parked for next time.
+        let parked = core.store.parked(&key.to_string(), "codex").unwrap();
+        assert_eq!(parked.unwrap().session_id.as_deref(), Some("codex-1"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn new_forgets_every_agents_conversation_and_the_history() {
+        let dir = std::env::temp_dir().join(format!("om-handoff-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = fake_key();
+        let mut core = core_with(CountingChannel::write_only(), &dir);
+
+        let mut state = core.state(&key).unwrap();
+        state.session_id = Some("claude-1".into());
+        core.store.put(&state).unwrap();
+        stub_session(&mut core, &key);
+        core.on_prompt(&key, "old task").await.unwrap();
+        core.switch_agent(&key, "codex").await.unwrap().unwrap();
+
+        core.on_new(&key).await.unwrap();
+        assert_eq!(core.store.parked(&key.to_string(), "claude").unwrap(), None);
+        assert_eq!(core.journal.len(&key), 0);
+
+        let switch = core.switch_agent(&key, "claude").await.unwrap().unwrap();
+        assert!(!switch.resumed, "/new began something else");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_handoff_to_the_agent_in_charge_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("om-handoff-same-{}", std::process::id()));
+        let key = fake_key();
+        let channel = CountingChannel::write_only();
+        let mut core = core_with(channel.clone(), &dir);
+        let prompts = stub_session(&mut core, &key);
+
+        core.on_handoff(&key, "claude", "").await.unwrap();
+        settle().await;
+        assert!(core.threads.contains_key(&key), "session kept");
+        assert!(prompts.lock().unwrap().is_empty());
+        assert!(channel.messages().join("\n").contains("already has"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_limit_is_recognised_in_each_agents_words() {
+        for text in [
+            "Claude AI usage limit reached|1796050000",
+            "You've hit your usage limit. Upgrade to Pro",
+            "429 Too Many Requests",
+            "rate_limit_error: This request would exceed the rate limit",
+            "You exceeded your current quota",
+        ] {
+            assert!(looks_like_a_limit(text), "{text}");
+        }
+        assert!(!looks_like_a_limit("401 API key is invalid"));
+    }
+
+    /// The handoff file named in a handoff prompt.
+    fn handoff_file(prompt: &str) -> PathBuf {
+        let start = prompt.find('/').unwrap();
+        let rest = &prompt[start..];
+        let end = rest.find(".md").unwrap() + 3;
+        PathBuf::from(&rest[..end])
+    }
+
     fn saved(name: &str, mime: &str, size: u64, path: &str) -> Attachment {
         Attachment {
             name: name.into(),
@@ -4358,6 +4856,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: false,
+                limited: false,
             },
         );
         prompts
@@ -4599,6 +5098,7 @@ mod tests {
                 pending: None,
                 auto: true,
                 turn_running: true,
+                limited: false,
             },
         );
     }
@@ -4893,6 +5393,7 @@ mod tests {
                     pending: None,
                     auto: true,
                     turn_running: true,
+                    limited: false,
                 },
             );
         }
@@ -4939,6 +5440,7 @@ mod tests {
                 }),
                 auto: false,
                 turn_running: true,
+                limited: false,
             },
         );
 
@@ -5014,6 +5516,7 @@ mod tests {
                 }),
                 auto: false,
                 turn_running: true,
+                limited: false,
             },
         );
 

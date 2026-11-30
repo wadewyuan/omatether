@@ -51,7 +51,8 @@ You need at least one agent CLI on the machine (`claude`, `codex`, `pi`,
 
 The agent a new thread starts on is `OMATETHER_AGENT` if you set it, else
 `omarchy default agent` on Omarchy, else the first of those CLIs that is
-installed. `/agent` switches it per thread.
+installed. `/agent` switches it per thread, and `/handoff` passes a task to
+another agent mid-way (see below).
 
 ## Setup
 
@@ -91,7 +92,8 @@ message rather than being cut.
 | `/task` | The next message starts another task alongside this one |
 | `/tasks` | List tasks. Tap one in Telegram, or reply with its number |
 | `/cd <path>` | Change the working directory (starts a fresh session) |
-| `/agent <name>` | Switch agent: claude, codex, pi, opencode, copilot, omp, crush, grok |
+| `/agent <name>` | Switch agent: claude, codex, pi, opencode, copilot, omp, crush, grok. Switching back resumes that agent's conversation |
+| `/handoff <name> [what to do]` | Pass the task to another agent with what has happened so far, and start it working |
 | `/model [name]` | List models, or switch without losing the conversation |
 | `/status` | Agent, model, directory, and whether a turn is running |
 | `/log` | The last turn in full, with every tool call |
@@ -100,6 +102,19 @@ message rather than being cut.
 | `/auto [on\|off]` | Whether tool calls run without asking. **On by default** |
 | `/allow`, `/deny <why>` | Answer a permission question |
 | `/help` | This list |
+
+**Handing a task to another agent.** When an agent stops mid-task, often
+because it hit its usage limit, `/handoff codex` (or any other agent) moves
+the thread over and starts it at once. It gets a file of what this thread was
+asked and what the last agent said and ran, and is told to check the working
+tree before it touches anything. Add words to give it a different
+instruction: `/handoff pi finish the tests and commit`. When a turn fails on
+what looks like a limit, the chat suggests this itself. Each agent keeps its
+own conversation in the thread, so `/handoff claude` after the limit resets
+resumes claude where it was and tells it only what happened since. The
+record behind this is omatether's own, `$XDG_STATE_HOME/omatether/journal/`:
+requests, the agents' words, and which tools ran, but not their output.
+`/new` clears it.
 
 A chat can run more than one task. `/task`, then the next message, starts
 another and names it from that message; `/task` again cancels. The task you
@@ -241,7 +256,7 @@ Any MCP client that can send a header works the same way.
 | `run_task` | Send a prompt, and any files, to a session's agent and wait for its answer |
 | `get_result` | Keep waiting on a task that came back `running` |
 | `stop_task` | Interrupt the running task; the conversation is kept |
-| `session_command` | Any chat command: `/status`, `/new`, `/cd`, `/agent`, `/model`, `/auto`, `/allow`, `/deny`, `/log`, `/send`, `/help` |
+| `session_command` | Any chat command: `/status`, `/new`, `/cd`, `/agent`, `/handoff`, `/model`, `/auto`, `/allow`, `/deny`, `/log`, `/send`, `/help` |
 | `list_sessions` | This key's sessions, and which are running |
 
 - **Sessions.** Named by the caller (`default` if not), one conversation each,

@@ -864,8 +864,9 @@ worst kind of bug to find.
   the last `AgentEvent::Ready` reported. Two consequences: a `Ready` with
   `model: None` means "this adapter does not report one" and must not erase
   what claude already told us (codex, pi and the tmux tier all send `None`
-  today), and `/agent` clears it, because claude's model under codex's name is
-  a confident lie. Unknown prints as unknown.
+  today), and `/agent` swaps it for the new agent's own parked one (or none),
+  because claude's model under codex's name is a confident lie. Unknown prints
+  as unknown.
 - **`threads.model` and `threads.requested_model` are different facts, and
   collapsing them is a bug waiting to happen.** The first is what came back —
   resolved, `claude-opus-5` — and is only ever for saying out loud. The second
@@ -874,8 +875,9 @@ worst kind of bug to find.
   that never ran `/model` pins itself for good to whatever the agent defaulted
   to on the day it was first asked; show the requested one in preference to the
   reported one and an alias hides the id that is really running. `/agent`
-  clears both, because a model name is one agent's vocabulary — `opus` means
-  nothing to codex, and pi wants a `provider/id`.
+  never carries either across, because a model name is one agent's
+  vocabulary — `opus` means nothing to codex, and pi wants a `provider/id`.
+  Each agent's pair is parked with its session (below) and comes back with it.
 - **`/model` keeps the session; `/cd` and `/agent` do not.** A directory is
   fixed when a process starts and a transcript cannot move between agents, but
   a model can change underneath a live conversation — Claude Code takes a
@@ -970,6 +972,55 @@ worst kind of bug to find.
   but whether it obeys is **unverified**, because its provider refused with
   a 403 on this machine. The value is quoted as a TOML string on purpose:
   `-c` falls back to the raw string only when TOML parsing *fails*.
+
+## Handoff between agents
+
+**`/handoff <agent>` exists for the agent that cannot be asked.** The case is
+claude dying on its usage limit mid-task: asking it to summarize is exactly
+what is not possible. So the summary is what the core already sees. It is
+written by `src/journal.rs`, one markdown file per thread under
+`$XDG_STATE_HOME/omatether/journal/` (0700/0600; the file names are thread
+keys, so phone numbers): each request as a blockquote, and each turn's
+`compose_log` with how it ended (`finished`, `failed`, `stopped by /stop`,
+`cut off by a switch to codex`). The cut-off ones matter most, because the
+next agent may find a half-made edit in the tree. Tool *output* is not in it.
+That keeps it small, and it means the handoff prompt has to send the new agent
+to `git status`/`git diff`. This is not the "second source of truth" that
+`store.rs` refuses: nothing resumes from it, and it is never read back by
+omatether except to cut a handoff file. Reading each agent's own store was
+the alternative: eight parsers of unversioned private formats, for the same
+reason inbound files are paths.
+
+The handoff file goes into the thread's **inbox** (`in/<thread>/`) through
+`inbox::save`, so it gets 0600, the week's pruning, and a place inside the
+send roots for free. It is capped at `HANDOFF_BUDGET` from the newest end,
+cut at an entry heading, and names the full journal when it was clipped.
+
+**Each agent's conversation is parked, not dropped** (`agent_sessions`,
+keyed by thread and agent: session id, both model fields, and `seen`, which is
+the journal's length when that agent left). `/agent` and `/handoff` share
+`Core::switch_agent`. A switch *back* resumes the old session, and a handoff
+back carries only the journal after `seen`. A `seen` past the end, after a
+reset, reads as the whole journal. Only a conversation with a session id is
+parked; one that never ran a turn would announce a resume of nothing. `/new`
+forgets every parked conversation and resets the journal. `/cd` forgets the
+parked ones, since their transcripts belong to the old directory (claude's are
+filed per project path), and keeps the journal, since the task may have moved
+with the directory.
+
+**A failed turn that reads like a limit suggests the command.**
+`looks_like_a_limit` matches the failure text loosely (`usage limit`, `429`,
+`quota`, …), because none of the agents report a limit as a structured fact
+at the end of a turn. Claude's `rate_limit_event` is a heads-up at 90%, not
+the failure. A false positive costs one line in the chat.
+
+**Unverified:** a real limit's wording from any agent other than what the
+test strings guess at, and `/handoff` end to end from a chat. Tests cover the
+switch, resume, the since-offset and the journal, the last confirmed to fail
+with the offset bug put back. Resuming an old session after another agent
+committed on top of it is also unwatched. The handoff prompt tells the agent
+to look at the tree, but an agent resumed with stale beliefs about files is a
+real possibility.
 
 ## Packaging
 

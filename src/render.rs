@@ -287,6 +287,11 @@ impl TurnRenderer {
             .join("\n\n")
     }
 
+    /// Whether the turn ended in failure.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
     /// The whole turn with every tool call on a line of its own — what `/log`
     /// shows, where the chat line for a run shows only the newest call.
     pub fn compose_log(&self) -> String {

@@ -22,6 +22,13 @@ pub enum Command {
     Cd(String),
     /// Switch which agent this thread talks to.
     Agent(String),
+    /// Pass the thread to another agent with what has happened so far, and
+    /// start it on the work straight away. The words, if any, are what it is
+    /// asked to do; otherwise it carries on where the last one stopped.
+    Handoff {
+        agent: String,
+        words: String,
+    },
     /// Read or change the model the agent runs.
     Model(ModelRequest),
     /// Get the line to type to take over at a real terminal.
@@ -81,6 +88,16 @@ pub fn parse(text: &str) -> Command {
         "/help" | "/start" => Command::Help,
         "/cd" => Command::Cd(rest.to_string()),
         "/agent" => Command::Agent(rest.to_string()),
+        "/handoff" => {
+            let (agent, words) = match rest.split_once(char::is_whitespace) {
+                Some((agent, words)) => (agent, words.trim()),
+                None => (rest, ""),
+            };
+            Command::Handoff {
+                agent: agent.to_string(),
+                words: words.to_string(),
+            }
+        }
         // `default` is the agent's own word for it — Claude Code's set_model
         // treats a null model as "back to the session default" — and `reset`
         // is what people type when they don't know that.
@@ -114,7 +131,11 @@ omatether — your coding agent, over chat
                (/task again cancels)
 /tasks         list tasks; reply with the number to switch
 /cd <path>     set the working directory (starts a fresh session)
-/agent <name>  switch agent (claude, codex, pi, ...)
+/agent <name>  switch agent (claude, codex, pi, ...); each agent's
+               conversation is kept, so switching back resumes it
+/handoff <name> [what to do]
+               pass this task to another agent with what has happened so
+               far and start it working — for when one hits its usage limit
 /model [name]  which model the agent runs (/model default to undo)
 /attach        how to take over at a real terminal
 /send <path>   have the bridge send you a file it made
@@ -179,6 +200,20 @@ mod tests {
         assert_eq!(parse("/attach"), Command::Attach);
         assert_eq!(parse("/log"), Command::Log);
         assert_eq!(parse("/agent"), Command::Agent(String::new()));
+        assert_eq!(
+            parse("/handoff codex"),
+            Command::Handoff {
+                agent: "codex".into(),
+                words: String::new()
+            }
+        );
+        assert_eq!(
+            parse("/handoff  pi   finish the tests, then commit"),
+            Command::Handoff {
+                agent: "pi".into(),
+                words: "finish the tests, then commit".into()
+            }
+        );
     }
 
     #[test]
