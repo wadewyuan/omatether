@@ -13,6 +13,7 @@ mod command;
 mod config;
 mod core;
 mod event;
+mod journal;
 mod launchd;
 mod mcp_keys;
 mod outbox;
@@ -860,6 +861,7 @@ async fn handle_input(
         command::Command::New
         | command::Command::Cd(_)
         | command::Command::Agent(_)
+        | command::Command::Handoff { .. }
         | command::Command::Attach
         | command::Command::Task
         | command::Command::Tasks

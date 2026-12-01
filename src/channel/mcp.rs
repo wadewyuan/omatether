@@ -990,7 +990,8 @@ the agent works in its session's directory with full tool access and returns its
 answer. A session keeps its conversation across calls; use one session name per line of \
 work and several to run tasks in parallel. Long tasks return a 'running' status — keep \
 calling get_result. session_command takes omatether's chat commands: /status, /new, \
-/cd <path>, /agent <name>, /model [name], /auto [on|off], /log, /send <path>, /help.";
+/cd <path>, /agent <name>, /handoff <name> [what to do], /model [name], /auto [on|off], \
+/log, /send <path>, /help.";
 
 fn tools() -> Value {
     let session = json!({
@@ -1065,7 +1066,8 @@ fn tools() -> Value {
             "title": "Run an omatether command",
             "description": "Run one of omatether's commands in a session: /status, /new (fresh \
                 conversation), /cd <path> (change working directory; starts fresh), /agent \
-                <claude|codex|pi|...>, /model [name], /auto [on|off], /allow, /deny <why>, \
+                <claude|codex|pi|...>, /handoff <agent> [what to do] (pass the task to another \
+                agent with its history and start it working), /model [name], /auto [on|off], /allow, /deny <why>, \
                 /log (last turn with every tool call), /send <path>, /help.",
             "inputSchema": {
                 "type": "object",

@@ -56,6 +56,18 @@ pub struct ThreadState {
     pub title: Option<String>,
 }
 
+/// One agent's conversation in a thread, put aside while another agent has
+/// the thread, so switching back resumes it rather than starting cold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parked {
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+    pub requested_model: Option<String>,
+    /// How far the thread's journal had got when this agent left, so a
+    /// handoff back to it carries only what happened since.
+    pub seen: u64,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -155,6 +167,7 @@ impl Store {
                  task_id TEXT NOT NULL
              );",
         )?;
+        migrate(&conn)?;
         Ok(Self { conn })
     }
 
@@ -276,6 +289,59 @@ impl Store {
         Ok(())
     }
 
+    /// Put an agent's conversation aside, replacing whatever was parked for it.
+    pub fn park(&self, key: &str, agent: &str, parked: &Parked) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_sessions
+                 (key, agent, session_id, model, requested_model, seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(key, agent) DO UPDATE SET
+                 session_id      = excluded.session_id,
+                 model           = excluded.model,
+                 requested_model = excluded.requested_model,
+                 seen            = excluded.seen",
+            rusqlite::params![
+                key,
+                agent,
+                parked.session_id,
+                parked.model,
+                parked.requested_model,
+                parked.seen as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The conversation this agent left in this thread, if any.
+    pub fn parked(&self, key: &str, agent: &str) -> Result<Option<Parked>> {
+        self.conn
+            .query_row(
+                "SELECT session_id, model, requested_model, seen
+                 FROM agent_sessions WHERE key = ?1 AND agent = ?2",
+                [key, agent],
+                |row| {
+                    let seen: i64 = row.get(3)?;
+                    Ok(Parked {
+                        session_id: row.get(0)?,
+                        model: row.get(1)?,
+                        requested_model: row.get(2)?,
+                        seen: seen.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .context("reading a parked agent session")
+    }
+
+    /// Forget every agent's parked conversation in this thread. For `/new`,
+    /// which begins something else, and `/cd`, after which a conversation
+    /// begun in the old directory is not one to resume in the new one.
+    pub fn forget_parked(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM agent_sessions WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     /// Thread keys that belong to one chat: the chat itself, and its tasks.
     ///
     /// Matched exactly or on a `#` suffix. A prefix would treat `telegram:1`
@@ -341,6 +407,20 @@ fn migrate(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS focus (
              chat    TEXT PRIMARY KEY,
              task_id TEXT NOT NULL
+         );",
+    )?;
+
+    // Each agent's conversation in a thread, while another agent has it.
+    // Created rather than altered: nothing older has it.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_sessions (
+             key             TEXT NOT NULL,
+             agent           TEXT NOT NULL,
+             session_id      TEXT,
+             model           TEXT,
+             requested_model TEXT,
+             seen            INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (key, agent)
          );",
     )?;
 
@@ -589,6 +669,48 @@ mod tests {
             vec!["telegram:5".to_string(), "telegram:5#t1".to_string()],
             "the chat next door is not one of this chat's tasks"
         );
+    }
+
+    #[test]
+    fn a_parked_session_is_kept_per_agent_until_forgotten() {
+        let store = Store::from_conn(legacy_database()).unwrap();
+        assert_eq!(store.parked("telegram:5", "claude").unwrap(), None);
+
+        let claude = Parked {
+            session_id: Some("c-1".into()),
+            model: Some("claude-opus-5".into()),
+            requested_model: Some("opus".into()),
+            seen: 120,
+        };
+        store.park("telegram:5", "claude", &claude).unwrap();
+        store
+            .park(
+                "telegram:5",
+                "codex",
+                &Parked {
+                    session_id: Some("x-1".into()),
+                    model: None,
+                    requested_model: None,
+                    seen: 300,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.parked("telegram:5", "claude").unwrap(), Some(claude));
+        assert_eq!(store.parked("telegram:6", "claude").unwrap(), None);
+
+        // Parked again: replaced, not duplicated.
+        let later = Parked {
+            session_id: Some("c-1".into()),
+            model: None,
+            requested_model: None,
+            seen: 400,
+        };
+        store.park("telegram:5", "claude", &later).unwrap();
+        assert_eq!(store.parked("telegram:5", "claude").unwrap(), Some(later));
+
+        store.forget_parked("telegram:5").unwrap();
+        assert_eq!(store.parked("telegram:5", "claude").unwrap(), None);
+        assert_eq!(store.parked("telegram:5", "codex").unwrap(), None);
     }
 
     #[test]
