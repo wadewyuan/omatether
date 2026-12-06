@@ -137,6 +137,9 @@ pub struct Config {
     pub permission_mode: String,
     /// Print every raw frame to stderr as it arrives.
     pub raw: bool,
+    /// Set on the agent's process: `OMATETHER_THREAD` and `OMATETHER_CTL`,
+    /// so `omatether task …` run by the agent knows which thread it is for.
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -148,6 +151,7 @@ impl Default for Config {
             brief: None,
             permission_mode: "manual".to_string(),
             raw: false,
+            env: Vec::new(),
         }
     }
 }
@@ -211,6 +215,7 @@ impl ClaudeSession {
         for var in INHERITED_SESSION_VARS {
             command.env_remove(var);
         }
+        command.envs(config.env.iter().map(|(k, v)| (k, v)));
 
         let mut child = command
             .spawn()

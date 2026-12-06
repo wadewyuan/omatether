@@ -28,12 +28,16 @@ pub struct Config {
     pub cwd: PathBuf,
     /// Used to name the tmux session, so it can be found again.
     pub label: String,
+    /// Set in the session with `new-session -e`: a tmux server's sessions
+    /// take the server's environment, not the client's.
+    pub env: Vec<(String, String)>,
 }
 
 pub struct TmuxSession {
     agent: &'static str,
     cwd: PathBuf,
     session: String,
+    env: Vec<(String, String)>,
     events: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
 }
@@ -46,6 +50,7 @@ impl TmuxSession {
                 agent: config.agent,
                 cwd: config.cwd,
                 session: session_name(&config.label),
+                env: config.env,
                 events: tx,
                 busy: Arc::new(AtomicBool::new(false)),
             },
@@ -151,10 +156,13 @@ impl Agent for TmuxSession {
         // `--inline` execs the agent rather than opening a terminal window, so
         // there is no compositor to find. Whichever agent is named, its
         // own auto-approve flags are applied by omarchy-agent.
-        let status = Command::new("tmux")
+        let mut command = Command::new("tmux");
+        command.args(["new-session", "-d"]);
+        for (k, v) in &self.env {
+            command.arg("-e").arg(format!("{k}={v}"));
+        }
+        let status = command
             .args([
-                "new-session",
-                "-d",
                 "-s",
                 &self.session,
                 "-c",
@@ -279,6 +287,7 @@ mod tests {
             agent: "pi",
             cwd: PathBuf::from("/tmp"),
             label: "telegram:5".into(),
+            env: Vec::new(),
         });
         assert_eq!(session.attach_command(), "tmux attach -t sb-telegram-5");
     }
@@ -289,6 +298,7 @@ mod tests {
             agent: "pi",
             cwd: PathBuf::from("/tmp"),
             label: "x".into(),
+            env: Vec::new(),
         });
         assert!(!session.streams());
         assert!(!session.gates_tools());

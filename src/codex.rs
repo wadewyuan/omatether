@@ -46,6 +46,9 @@ pub struct Config {
     pub model: Option<String>,
     /// `developer_instructions`: see [`crate::agent::SpawnConfig::brief`].
     pub brief: Option<String>,
+    /// Set on the agent's process: `OMATETHER_THREAD` and `OMATETHER_CTL`,
+    /// so `omatether task …` run by the agent knows which thread it is for.
+    pub env: Vec<(String, String)>,
 }
 
 pub struct CodexSession {
@@ -57,6 +60,7 @@ pub struct CodexSession {
     /// started yet.
     model: Option<String>,
     brief: Option<String>,
+    env: Vec<(String, String)>,
     events: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
     /// The running turn's process, so `cancel` has something to kill.
@@ -72,6 +76,7 @@ impl CodexSession {
                 thread_id: Arc::new(Mutex::new(config.thread_id)),
                 model: config.model,
                 brief: config.brief,
+                env: config.env,
                 events: tx,
                 busy: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
@@ -117,6 +122,7 @@ impl Agent for CodexSession {
                 text,
             ))
             .current_dir(&self.cwd)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

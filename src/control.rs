@@ -1,0 +1,281 @@
+//! The control socket: how an agent running under `serve` asks for a task or a
+//! handoff in words, without the person typing a slash command.
+//!
+//! The agent runs `omatether task new "…"` (taught by the skill in
+//! `contrib/skill/`), and that CLI talks to the running `serve` over a Unix
+//! socket beside the state database. It cannot write the database itself:
+//! focus, labels and live sessions are held in the core's memory, so the
+//! change has to go through the core like any other message.
+//!
+//! Which thread it is for comes from `OMATETHER_THREAD`, which the core sets
+//! on every agent it spawns, so an agent never has to work out where it is.
+//! The socket is 0600 inside a 0700 directory: anything that can reach it can
+//! already run commands as this user.
+//!
+//! Deliberately missing: `/auto`, `/allow`, `/deny`. An agent that could
+//! approve its own tool calls would remove the one gate a person has over it,
+//! and a prompt-injected one would be glad of it. `/cd` and `/new` are out
+//! too, for now: both drop the conversation that is asking.
+//!
+//! One JSON object per line each way, one request per connection.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+
+/// Set on every spawned agent: the thread it serves, as the core spells it.
+pub const THREAD_VAR: &str = "OMATETHER_THREAD";
+/// Set on every spawned agent: the socket of the `serve` that spawned it, so a
+/// second `serve` with its own `--state` is never asked by mistake.
+pub const SOCKET_VAR: &str = "OMATETHER_CTL";
+
+/// A request is a line of JSON; nothing legitimate comes close to this.
+const MAX_REQUEST: u64 = 64 * 1024;
+/// How long the CLI waits on the core. Everything it asks is answered on the
+/// spot; a handoff is queued, not run, before the reply.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    /// The chat's tasks, numbered as `/tasks` numbers them.
+    TaskList,
+    /// Open a task and start it on `prompt`. Focus stays where it is.
+    TaskNew {
+        prompt: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Point the chat at task `number`, so the person's next message goes there.
+    TaskSwitch { number: u32 },
+    /// The agents this machine can run, and which of them can ask first.
+    AgentList,
+    /// Switch this task's agent, once the running turn ends.
+    Agent { name: String },
+    /// Hand this task to another agent with its history, once the running
+    /// turn ends.
+    Handoff {
+        agent: String,
+        #[serde(default)]
+        words: String,
+    },
+    /// Say something in this task's chat now, or send a file with `text` as
+    /// its caption. For news mid-turn, or from a job that outlives the turn.
+    Send {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        file: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub thread: String,
+    #[serde(flatten)]
+    pub op: Op,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Reply {
+    pub ok: bool,
+    pub text: String,
+}
+
+impl Reply {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            text: text.into(),
+        }
+    }
+
+    pub fn err(text: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            text: text.into(),
+        }
+    }
+}
+
+/// What the core receives: the request, and where its answer goes.
+pub type Call = (Request, oneshot::Sender<Reply>);
+
+/// Where a `serve` using `state_dir` listens.
+pub fn socket_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("ctl.sock")
+}
+
+/// Bind the socket and hand each request to the core.
+///
+/// A socket file left by a `serve` that died is removed; one that still
+/// answers means another `serve` owns this state directory, which is refused
+/// rather than stolen.
+pub fn listen(path: &Path) -> Result<mpsc::Receiver<Call>> {
+    if path.exists() {
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            bail!(
+                "{} is in use — another omatether serve is running on this state",
+                path.display()
+            );
+        }
+        std::fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+
+    let (tx, rx) = mpsc::channel::<Call>(16);
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = serve_one(stream, tx).await {
+                            tracing::warn!(target: "omatether::control", "{e:#}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(target: "omatether::control", "accept: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    });
+    Ok(rx)
+}
+
+async fn serve_one(stream: tokio::net::UnixStream, core: mpsc::Sender<Call>) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    BufReader::new(read.take(MAX_REQUEST))
+        .read_line(&mut line)
+        .await?;
+    let reply = match serde_json::from_str::<Request>(line.trim()) {
+        Err(e) => Reply::err(format!("bad request: {e}")),
+        Ok(request) => {
+            tracing::info!(target: "omatether::control", thread = %request.thread, op = ?request.op, "control");
+            let (answer, answered) = oneshot::channel();
+            if core.send((request, answer)).await.is_err() {
+                Reply::err("omatether is shutting down")
+            } else {
+                match tokio::time::timeout(REPLY_TIMEOUT, answered).await {
+                    Ok(Ok(reply)) => reply,
+                    Ok(Err(_)) => Reply::err("omatether dropped the request"),
+                    Err(_) => Reply::err("omatether did not answer in time"),
+                }
+            }
+        }
+    };
+    let mut out = serde_json::to_string(&reply)?;
+    out.push('\n');
+    write.write_all(out.as_bytes()).await?;
+    Ok(())
+}
+
+/// Which thread and which `serve` the CLI is talking to: `--thread`, else
+/// `OMATETHER_THREAD`; `OMATETHER_CTL`, else the default `serve`'s socket.
+pub fn target(thread: Option<String>, default_socket: PathBuf) -> Result<(String, PathBuf)> {
+    let thread = thread
+        .or_else(|| std::env::var(THREAD_VAR).ok())
+        .filter(|t| !t.is_empty())
+        .with_context(|| {
+            format!(
+                "no thread: {THREAD_VAR} is not set. This command is for an agent that \
+                 omatether started; from a terminal, pass --thread <key>."
+            )
+        })?;
+    let socket = std::env::var_os(SOCKET_VAR)
+        .map(PathBuf::from)
+        .unwrap_or(default_socket);
+    Ok((thread, socket))
+}
+
+/// The CLI side: one request, one answer.
+pub fn call(socket: &Path, thread: String, op: Op) -> Result<Reply> {
+    use std::io::{BufRead as _, Write as _};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).with_context(|| {
+        format!(
+            "cannot reach omatether at {} — is `omatether serve` running?",
+            socket.display()
+        )
+    })?;
+    stream.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(5)))?;
+    let mut line = serde_json::to_string(&Request { thread, op })?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+
+    let mut answer = String::new();
+    std::io::BufReader::new(stream).read_line(&mut answer)?;
+    serde_json::from_str(answer.trim()).context("omatether answered with something unreadable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_flat_json() {
+        let request: Request = serde_json::from_str(
+            r#"{"thread":"telegram:1","op":"task_new","prompt":"fix the build"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.thread, "telegram:1");
+        assert_eq!(
+            request.op,
+            Op::TaskNew {
+                prompt: "fix the build".into(),
+                title: None
+            }
+        );
+    }
+
+    #[test]
+    fn nothing_that_approves_tools_parses() {
+        for op in ["auto", "allow", "deny", "cd", "new"] {
+            let line = format!(r#"{{"thread":"telegram:1","op":"{op}"}}"#);
+            assert!(serde_json::from_str::<Request>(&line).is_err(), "{op}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_round_trips_through_the_socket() {
+        let dir = std::env::temp_dir().join(format!("omatether-ctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = socket_path(&dir);
+        let mut calls = listen(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        tokio::spawn(async move {
+            let (request, answer) = calls.recv().await.unwrap();
+            assert_eq!(request.op, Op::TaskList);
+            answer
+                .send(Reply::ok(format!("for {}", request.thread)))
+                .unwrap();
+        });
+        let socket = path.clone();
+        let reply =
+            tokio::task::spawn_blocking(move || call(&socket, "telegram:7".into(), Op::TaskList))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(reply, Reply::ok("for telegram:7"));
+
+        // A second serve on the same state is refused while this one answers.
+        assert!(listen(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

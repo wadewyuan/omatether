@@ -11,6 +11,7 @@ mod claude;
 mod codex;
 mod command;
 mod config;
+mod control;
 mod core;
 mod event;
 mod journal;
@@ -21,6 +22,7 @@ mod pi;
 mod render;
 mod sendfile;
 mod setup;
+mod skill;
 mod store;
 mod tmux;
 
@@ -110,6 +112,91 @@ enum Mode {
         /// Send this prompt immediately on start.
         prompt: Option<String>,
     },
+
+    /// Tasks in the chat an agent is running in. For agents omatether
+    /// started: they find their thread in $OMATETHER_THREAD.
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long, global = true)]
+        thread: Option<String>,
+    },
+
+    /// The skill that teaches agents `task`, `agent` and `handoff`.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+
+    /// Switch this task to another agent, when the running turn ends.
+    /// `omatether agent list` (or no name) lists the agents instead.
+    Agent {
+        name: Option<String>,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+
+    /// Say something in this task's chat right away, or send a file.
+    Send {
+        /// The message, or the file's caption.
+        text: Vec<String>,
+        /// A file to send, from the working directory or the temp directory.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+
+    /// Hand this task to another agent with what has happened so far, and
+    /// start it working, when the running turn ends.
+    Handoff {
+        agent: String,
+        /// What the next agent should do. Default: carry on.
+        words: Vec<String>,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillAction {
+    /// Write the skill and link it into every agent skills directory that
+    /// exists (~/.agents/skills, ~/.claude/skills, ~/.codex/skills, …).
+    Install,
+}
+
+#[derive(Subcommand, Debug)]
+enum TaskAction {
+    /// The chat's tasks, numbered as /tasks numbers them.
+    List,
+    /// Start a separate task on this prompt. The chat stays where it is.
+    New {
+        /// What the task is for. This is the new task's first prompt.
+        prompt: Vec<String>,
+        /// A short name for it. Default: taken from the prompt.
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Move the chat to task <number>: the person's next message goes there.
+    Switch { number: u32 },
+}
+
+/// One request to the running `serve`; its answer on stdout, or stderr and a
+/// failing exit when it refused.
+fn control_call(thread: Option<String>, op: control::Op) -> Result<()> {
+    let default_socket =
+        control::socket_path(default_state_path().parent().unwrap_or(Path::new(".")));
+    let (thread, socket) = control::target(thread, default_socket)?;
+    let reply = control::call(&socket, thread, op)?;
+    if !reply.ok {
+        bail!("{}", reply.text);
+    }
+    println!("{}", reply.text);
+    Ok(())
 }
 
 #[derive(Subcommand, Debug)]
@@ -243,6 +330,7 @@ fn main() -> Result<()> {
                 std::env::var("PATH").unwrap_or_default()
             );
         }
+        put_self_on_path();
     }
 
     tokio::runtime::Builder::new_multi_thread()
@@ -250,6 +338,40 @@ fn main() -> Result<()> {
         .build()
         .context("starting the async runtime")?
         .block_on(run(args))
+}
+
+/// Make `omatether` on the agents' `PATH` this very binary, so the skill's
+/// `omatether task …` reaches the `serve` that spawned them.
+///
+/// A source checkout runs from `target/release`, which no shell puts on
+/// `PATH`: the first live agent got "command not found". An older packaged
+/// copy earlier on `PATH` would be worse — a CLI speaking another version of
+/// the socket. So this binary's directory goes first, but only when the
+/// `omatether` found there is not already this file: for a packaged install
+/// that is `/usr/bin`, and moving it ahead of `~/.local/bin` would reorder
+/// every agent the login `PATH` just picked out.
+fn put_self_on_path() {
+    let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize()) else {
+        return;
+    };
+    let Some(dir) = exe.parent() else { return };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .map(|dir| dir.join("omatether"))
+        .find(|candidate| candidate.is_file())
+        .and_then(|candidate| candidate.canonicalize().ok());
+    if found.as_deref() == Some(exe.as_path()) {
+        return;
+    }
+    let joined = std::env::join_paths(
+        std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)),
+    );
+    if let Ok(joined) = joined {
+        // SAFETY: called from `main` before the runtime exists; nothing else
+        // is reading the environment.
+        unsafe { std::env::set_var("PATH", joined) };
+        tracing::info!("agents run omatether from {}", dir.display());
+    }
 }
 
 async fn run(args: Args) -> Result<()> {
@@ -277,6 +399,50 @@ async fn run(args: Args) -> Result<()> {
         } => repl(dir, agent, session_id, model, prompt).await,
         Mode::Setup => setup::run().await,
         Mode::McpKey { action } => mcp_key(action),
+        Mode::Skill {
+            action: SkillAction::Install,
+        } => skill::install(&dirs_data_home()),
+        Mode::Task { action, thread } => {
+            let op = match action {
+                TaskAction::List => control::Op::TaskList,
+                TaskAction::New { prompt, title } => control::Op::TaskNew {
+                    prompt: prompt.join(" "),
+                    title,
+                },
+                TaskAction::Switch { number } => control::Op::TaskSwitch { number },
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
+        Mode::Agent { name, thread } => {
+            let op = match name {
+                Some(name) if name != "list" => control::Op::Agent { name },
+                _ => control::Op::AgentList,
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
+        Mode::Send { text, file, thread } => {
+            // Absolute here: a relative path means the caller's directory,
+            // which the service cannot know.
+            let file = file
+                .map(|file| std::path::absolute(&file).unwrap_or(file))
+                .map(|file| file.to_string_lossy().to_string());
+            let op = control::Op::Send {
+                text: text.join(" "),
+                file,
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
+        Mode::Handoff {
+            agent,
+            words,
+            thread,
+        } => {
+            let op = control::Op::Handoff {
+                agent,
+                words: words.join(" "),
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
     }
 }
 
@@ -344,9 +510,18 @@ async fn serve(
     tracing::info!("default agent {default_agent}");
     tracing::info!("state {}", state_path.display());
 
-    Core::new(store, channels, dir, default_agent, spill_dir, state_dir)
-        .run(inbound_rx)
-        .await
+    let socket = control::socket_path(&state_dir);
+    let mut core = Core::new(store, channels, dir, default_agent, spill_dir, state_dir);
+    // Without it the chat still works; only `omatether task …` from an agent
+    // does not, and the agent is told nothing about it.
+    match control::listen(&socket) {
+        Ok(calls) => {
+            tracing::info!("control socket {}", socket.display());
+            core = core.with_control(socket, calls);
+        }
+        Err(e) => tracing::warn!("no control socket: {e:#}"),
+    }
+    core.run(inbound_rx).await
 }
 
 /// Telegram is configured when a token is present; absent is not an error.
@@ -571,6 +746,7 @@ async fn repl(
         model,
         label: "repl".to_string(),
         brief: None,
+        env: Vec::new(),
     })
     .await?;
 

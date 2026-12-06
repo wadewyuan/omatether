@@ -20,6 +20,7 @@ use crate::channel::{
     inbox, Attachment, Audience, Channel, Inbound, InboundKind, TaskPick, ThreadKey,
 };
 use crate::command::{self, Command, ModelRequest};
+use crate::control;
 use crate::event::{AgentEvent, Decision};
 use crate::journal::{self, Journal};
 use crate::outbox::{OutJob, Outbox};
@@ -213,6 +214,19 @@ pub struct Core {
     /// Task titles, for the same reason: a label on every page must not be a
     /// query on every page.
     titles: HashMap<ThreadKey, String>,
+    /// The control socket agents reach through `omatether task …`. `None` in
+    /// tests and wherever it could not be bound.
+    control: Option<PathBuf>,
+    /// Its requests, until `run` takes them for its select.
+    calls: Option<mpsc::Receiver<control::Call>>,
+    /// Every thread an agent has been spawned for, by the name it was given
+    /// in `OMATETHER_THREAD`. A key cannot be parsed back from its spelling
+    /// (`mcp:a:b` is ambiguous), and only a spawned agent has the variable.
+    spawned: HashMap<String, ThreadKey>,
+    /// A switch or handoff an agent asked for during its own turn, run when
+    /// that turn ends: carrying it out at once would kill the process that
+    /// is still asking.
+    deferred: HashMap<ThreadKey, Vec<control::Op>>,
     agent_tx: mpsc::Sender<(ThreadKey, AgentEvent)>,
     agent_rx: mpsc::Receiver<(ThreadKey, AgentEvent)>,
 }
@@ -250,12 +264,26 @@ impl Core {
             picks: HashMap::new(),
             labeled: HashMap::new(),
             titles: HashMap::new(),
+            control: None,
+            calls: None,
+            spawned: HashMap::new(),
+            deferred: HashMap::new(),
             agent_tx,
             agent_rx,
         }
     }
 
+    /// Answer `omatether task …` from the agents this core spawns.
+    pub fn with_control(mut self, socket: PathBuf, calls: mpsc::Receiver<control::Call>) -> Self {
+        self.control = Some(socket);
+        self.calls = Some(calls);
+        self
+    }
+
     pub async fn run(mut self, mut inbound: mpsc::Receiver<Inbound>) -> Result<()> {
+        // Out of `self`, so the select below can wait on it while a branch
+        // has `self` mutably.
+        let mut calls = self.calls.take();
         let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -268,6 +296,16 @@ impl Core {
 
             tokio::select! {
                 Some(message) = inbound.recv() => self.handle_inbound(message).await,
+
+                Some((request, answer)) = async {
+                    match calls.as_mut() {
+                        Some(calls) => calls.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let reply = self.on_control(request).await;
+                    answer.send(reply).ok();
+                }
 
                 Some((key, event)) = self.agent_rx.recv() => {
                     if let Err(e) = self.on_agent_event(&key, event).await {
@@ -654,6 +692,9 @@ impl Core {
         // to start a turn half a second after being called off — the person
         // can see what they just sent, and the interrupt has to cover it.
         let dropped = self.held.remove(key).is_some();
+        // A switch the agent queued for the end of this turn goes with it:
+        // stop means stop, not "stop, and then hand over".
+        self.deferred.remove(key);
 
         self.journal_unfinished(key, "stopped by /stop");
         match self.threads.get_mut(key) {
@@ -1032,6 +1073,8 @@ impl Core {
 
     /// End this thread's session, if it has one, recording a turn it cut off.
     async fn drop_session(&mut self, key: &ThreadKey, why: &str) {
+        // Whatever ended this session decided what comes next instead.
+        self.deferred.remove(key);
         self.journal_unfinished(key, why);
         if let Some(mut thread) = self.threads.remove(key) {
             thread.session.shutdown().await.ok();
@@ -1455,6 +1498,7 @@ impl Core {
             // Queued behind the last flush, so the indicator comes down as the
             // reply lands rather than a tick later.
             self.stop_typing(key);
+            self.run_deferred(key).await?;
         }
         Ok(())
     }
@@ -2265,10 +2309,21 @@ impl Core {
         text: &str,
         files: &[Attachment],
     ) -> Result<ThreadKey> {
-        let parent = self.state(&self.focused_key(platform)?)?;
-        let id = self.next_task_id(platform)?;
-        let key = platform.with_task(Some(id.clone()));
-        let title = task_title_from(text, files);
+        let parent = self.focused_key(platform)?;
+        let key = self.create_task(&parent, task_title_from(text, files))?;
+        self.store
+            .set_focus(&platform.to_string(), key.task_id.as_deref())?;
+        self.armed.remove(&platform.to_string());
+        Ok(key)
+    }
+
+    /// A new task copied from `parent`, as [`Core::begin_task`] describes,
+    /// without moving the chat's focus to it.
+    fn create_task(&mut self, parent_key: &ThreadKey, title: String) -> Result<ThreadKey> {
+        let platform = parent_key.platform();
+        let parent = self.state(parent_key)?;
+        let id = self.next_task_id(&platform)?;
+        let key = platform.with_task(Some(id));
         self.store.put(&crate::store::ThreadState {
             key: key.to_string(),
             session_id: None,
@@ -2279,10 +2334,8 @@ impl Core {
             auto: parent.auto,
             title: Some(title.clone()),
         })?;
-        self.store.set_focus(&platform.to_string(), Some(&id))?;
         self.titles.insert(key.clone(), title.clone());
         self.labeled.insert(platform.to_string(), true);
-        self.armed.remove(&platform.to_string());
         tracing::info!(thread = %key, %title, "new task");
         Ok(key)
     }
@@ -2402,6 +2455,192 @@ impl Core {
         }
     }
 
+    // ---- control -------------------------------------------------------
+
+    /// One `omatether task …` from an agent this core spawned.
+    async fn on_control(&mut self, request: control::Request) -> control::Reply {
+        let Some(key) = self.spawned.get(&request.thread).cloned() else {
+            return control::Reply::err(format!(
+                "omatether has no thread '{}'. This works from an agent omatether \
+                 started, while omatether is still running.",
+                request.thread
+            ));
+        };
+        match self.control_op(&key, request.op).await {
+            Ok(reply) => reply,
+            Err(e) => control::Reply::err(format!("{e:#}")),
+        }
+    }
+
+    async fn control_op(&mut self, key: &ThreadKey, op: control::Op) -> Result<control::Reply> {
+        use control::{Op, Reply};
+        let platform = key.platform();
+        match op {
+            Op::TaskList => {
+                let focus = self.focused_key(&platform)?;
+                let mut lines = Vec::new();
+                for task in self.tasks_of(&platform)? {
+                    let mut line = format!(
+                        "{}. {} — {}",
+                        task_number(&task),
+                        self.task_title(&task),
+                        self.task_phase(&task)
+                    );
+                    if task == *key {
+                        line.push_str(" · you");
+                    }
+                    if task == focus {
+                        line.push_str(" · the chat is here");
+                    }
+                    lines.push(line);
+                }
+                Ok(Reply::ok(lines.join("\n")))
+            }
+
+            Op::TaskNew { prompt, title } => {
+                let prompt = prompt.trim();
+                if prompt.is_empty() {
+                    return Ok(Reply::err("say what the task is for"));
+                }
+                let title = task_title_from(title.as_deref().unwrap_or(prompt), &[]);
+                let task = self.create_task(key, title)?;
+                let (number, title) = (task_number(&task), self.task_title(&task));
+                let from = format!("[{}] {}", task_number(key), self.task_title(key));
+                self.say(&task, &format!("Started from {from}."))?;
+                if let Err(e) = self.start_turn(&task, prompt, prompt).await {
+                    self.say(&task, &format!("Could not start: {e:#}"))?;
+                    return Ok(Reply::err(format!(
+                        "task [{number}] was made but its agent did not start: {e:#}"
+                    )));
+                }
+                Ok(Reply::ok(format!(
+                    "Started task [{number}] {title}. It runs alongside this one, and \
+                     its replies reach the chat under that heading. The person's next \
+                     message still comes to you unless they switch, or you run \
+                     `omatether task switch {number}`."
+                )))
+            }
+
+            Op::TaskSwitch { number } => {
+                let Some(target) = self
+                    .tasks_of(&platform)?
+                    .into_iter()
+                    .find(|task| task_number(task) == number)
+                else {
+                    return Ok(Reply::err(format!(
+                        "there is no task {number}; `omatether task list` shows them"
+                    )));
+                };
+                self.armed.remove(&platform.to_string());
+                self.focus_task(&platform, target.task_id.clone())?;
+                Ok(Reply::ok(format!(
+                    "The chat is on [{number}] {} now: the person's next message goes there.",
+                    self.task_title(&target)
+                )))
+            }
+
+            Op::AgentList => {
+                let current = self.state(key)?.agent;
+                let lines: Vec<String> = agent::available_agents()
+                    .into_iter()
+                    .map(|name| {
+                        let mut line = format!(
+                            "{name} — {}",
+                            if agent::gates(name) {
+                                "can ask before running tools"
+                            } else {
+                                "runs its tools without asking"
+                            }
+                        );
+                        if name == current {
+                            line.push_str(" · this task's agent");
+                        }
+                        line
+                    })
+                    .collect();
+                Ok(Reply::ok(lines.join("\n")))
+            }
+
+            Op::Send { text, file } => {
+                let text = text.trim();
+                let Some(file) = file else {
+                    if text.is_empty() {
+                        return Ok(Reply::err("nothing to send"));
+                    }
+                    self.say(key, text)?;
+                    return Ok(Reply::ok("Sent."));
+                };
+                if !self
+                    .channel(key)
+                    .is_some_and(|channel| channel.can_send_files())
+                {
+                    return Ok(Reply::err("this chat cannot carry a file"));
+                }
+                // Refused here, not in the chat: the agent asked, so the
+                // agent hears why and can say it in its own words.
+                let path = match sendfile::resolve(&file, &self.send_roots(key)) {
+                    Ok(path) => path,
+                    Err(why) => return Ok(Reply::err(format!("won't send {file}: {why}"))),
+                };
+                tracing::info!(thread = %key, "sending {} on request", path.display());
+                self.queue(
+                    key,
+                    OutJob::SendFile {
+                        path: path.clone(),
+                        caption: text.to_string(),
+                    },
+                );
+                Ok(Reply::ok(format!("Sending {}.", path.display())))
+            }
+
+            Op::Agent { ref name }
+            | Op::Handoff {
+                agent: ref name, ..
+            } => {
+                let name = agent::canonical_name(name).unwrap_or(name).to_string();
+                if let Some(reason) = agent::unavailable_reason(&name) {
+                    return Ok(Reply::err(reason));
+                }
+                let current = self.state(key)?.agent;
+                if name == current {
+                    return Ok(Reply::err(format!("{current} already has this task")));
+                }
+                let what = match &op {
+                    Op::Handoff { .. } => format!("handing this task to {name}"),
+                    _ => format!("switching this task to {name}"),
+                };
+                // The agent asking is in the middle of a turn, almost always:
+                // it ran this command. Switching now would kill it before it
+                // has finished its reply, so the switch waits for the end.
+                if self.threads.get(key).is_some_and(|t| t.turn_running) {
+                    self.deferred.entry(key.clone()).or_default().push(op);
+                    return Ok(Reply::ok(format!(
+                        "Queued: {what} when this turn ends. Finish your reply now; \
+                         it is the last thing you say in this task. /stop calls it off."
+                    )));
+                }
+                self.control_switch(key, op).await?;
+                Ok(Reply::ok(format!("Done: {what}.")))
+            }
+        }
+    }
+
+    /// What an agent queued for the end of its turn.
+    async fn run_deferred(&mut self, key: &ThreadKey) -> Result<()> {
+        for op in self.deferred.remove(key).unwrap_or_default() {
+            self.control_switch(key, op).await?;
+        }
+        Ok(())
+    }
+
+    async fn control_switch(&mut self, key: &ThreadKey, op: control::Op) -> Result<()> {
+        match op {
+            control::Op::Agent { name } => self.on_agent(key, &name).await,
+            control::Op::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await,
+            _ => Ok(()),
+        }
+    }
+
     // ---- sessions ------------------------------------------------------
 
     async fn ensure_thread(&mut self, key: &ThreadKey) -> Result<()> {
@@ -2418,6 +2657,17 @@ impl Core {
             )
         });
 
+        // How `omatether task …` run by this agent finds its way back here.
+        let mut env = Vec::new();
+        if let Some(socket) = &self.control {
+            env.push((control::THREAD_VAR.to_string(), key.to_string()));
+            env.push((
+                control::SOCKET_VAR.to_string(),
+                socket.to_string_lossy().to_string(),
+            ));
+            self.spawned.insert(key.to_string(), key.clone());
+        }
+
         let (session, events) = agent::spawn(agent::SpawnConfig {
             agent: state.agent.clone(),
             cwd: PathBuf::from(&state.cwd),
@@ -2428,6 +2678,7 @@ impl Core {
             model: state.requested_model.clone(),
             label: key.to_string(),
             brief,
+            env,
         })
         .await
         .with_context(|| format!("starting {} for {key}", state.agent))?;
@@ -5674,5 +5925,246 @@ mod tests {
             task_title_from("", &[saved("shot.png", "image/png", 1, "/in/shot.png")]),
             "shot.png"
         );
+    }
+
+    fn control_core(channel: Arc<CountingChannel>, dir: &std::path::Path) -> (Core, ThreadKey) {
+        let key = fake_key();
+        let mut core = core_with(channel, dir);
+        core.control = Some(dir.join("ctl.sock"));
+        core.spawned.insert(key.to_string(), key.clone());
+        (core, key)
+    }
+
+    async fn ctl(core: &mut Core, key: &ThreadKey, op: control::Op) -> control::Reply {
+        core.on_control(control::Request {
+            thread: key.to_string(),
+            op,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_agent_starts_a_task_without_moving_the_chat() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+
+        // The task the request will make, stubbed so no real agent starts.
+        let task = key.with_task(Some("t1".into()));
+        let prompts = stub_session(&mut core, &task);
+
+        let reply = ctl(
+            &mut core,
+            &key,
+            control::Op::TaskNew {
+                prompt: "look into the flaky test".into(),
+                title: None,
+            },
+        )
+        .await;
+        assert!(reply.ok, "{}", reply.text);
+        assert!(reply.text.contains("[2]"), "{}", reply.text);
+        assert_eq!(
+            prompts.lock().unwrap().as_slice(),
+            ["look into the flaky test"]
+        );
+        assert_eq!(
+            core.focused_key(&key.platform()).unwrap(),
+            key,
+            "focus stays"
+        );
+        assert_eq!(core.state(&task).unwrap().agent, "claude");
+
+        let list = ctl(&mut core, &key, control::Op::TaskList).await;
+        assert!(list.text.contains("1. main"), "{}", list.text);
+        assert!(
+            list.text.contains("· you · the chat is here"),
+            "{}",
+            list.text
+        );
+        assert!(
+            list.text.contains("2. look into the flaky test — running"),
+            "{}",
+            list.text
+        );
+
+        let switched = ctl(&mut core, &key, control::Op::TaskSwitch { number: 2 }).await;
+        assert!(switched.ok, "{}", switched.text);
+        assert_eq!(core.focused_key(&key.platform()).unwrap(), task);
+        let missing = ctl(&mut core, &key, control::Op::TaskSwitch { number: 9 }).await;
+        assert!(!missing.ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_switch_asked_for_mid_turn_waits_for_the_turn_to_end() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-defer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut core, key) = control_core(CountingChannel::write_only(), &dir);
+        stub_session(&mut core, &key);
+        core.on_prompt(&key, "then give it to codex").await.unwrap();
+
+        let reply = ctl(
+            &mut core,
+            &key,
+            control::Op::Agent {
+                name: "codex".into(),
+            },
+        )
+        .await;
+        assert!(
+            reply.ok && reply.text.starts_with("Queued"),
+            "{}",
+            reply.text
+        );
+        assert_eq!(
+            core.state(&key).unwrap().agent,
+            "claude",
+            "not while it runs"
+        );
+
+        core.on_agent_event(
+            &key,
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(core.state(&key).unwrap().agent, "codex");
+        assert!(core.deferred.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stop_calls_off_a_queued_switch() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut core, key) = control_core(CountingChannel::write_only(), &dir);
+        stub_session(&mut core, &key);
+        core.on_prompt(&key, "work").await.unwrap();
+        let reply = ctl(
+            &mut core,
+            &key,
+            control::Op::Handoff {
+                agent: "codex".into(),
+                words: String::new(),
+            },
+        )
+        .await;
+        assert!(reply.ok, "{}", reply.text);
+        core.on_stop(&key).await.unwrap();
+        assert!(core.deferred.is_empty());
+        assert_eq!(core.state(&key).unwrap().agent, "claude");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn control_refuses_what_it_cannot_do() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-refuse-{}", std::process::id()));
+        let (mut core, key) = control_core(CountingChannel::write_only(), &dir);
+        let same = ctl(
+            &mut core,
+            &key,
+            control::Op::Agent {
+                name: "claude".into(),
+            },
+        )
+        .await;
+        assert!(!same.ok, "{}", same.text);
+        let unknown = ctl(
+            &mut core,
+            &key,
+            control::Op::Agent {
+                name: "nope".into(),
+            },
+        )
+        .await;
+        assert!(
+            !unknown.ok && unknown.text.contains("unknown agent"),
+            "{}",
+            unknown.text
+        );
+        let stranger = core
+            .on_control(control::Request {
+                thread: "fake:999".into(),
+                op: control::Op::TaskList,
+            })
+            .await;
+        assert!(!stranger.ok, "only threads this core spawned");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_agent_lists_agents_and_talks_to_the_chat_mid_turn() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+
+        let list = ctl(&mut core, &key, control::Op::AgentList).await;
+        assert!(list.ok, "{}", list.text);
+        assert!(
+            list.text
+                .contains("claude — can ask before running tools · this task's agent"),
+            "{}",
+            list.text
+        );
+        assert!(
+            list.text.contains("codex — runs its tools without asking"),
+            "{}",
+            list.text
+        );
+
+        let sent = ctl(
+            &mut core,
+            &key,
+            control::Op::Send {
+                text: "tests are running, about ten minutes".into(),
+                file: None,
+            },
+        )
+        .await;
+        assert!(sent.ok, "{}", sent.text);
+        settle().await;
+        assert!(channel
+            .messages()
+            .contains(&"tests are running, about ten minutes".to_string()));
+
+        let empty = ctl(
+            &mut core,
+            &key,
+            control::Op::Send {
+                text: " ".into(),
+                file: None,
+            },
+        )
+        .await;
+        assert!(!empty.ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_file_the_agent_may_not_send_is_refused_to_the_agent() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::editing();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+        let refused = ctl(
+            &mut core,
+            &key,
+            control::Op::Send {
+                text: String::new(),
+                file: Some("/etc/passwd".into()),
+            },
+        )
+        .await;
+        assert!(!refused.ok, "{}", refused.text);
+        assert!(refused.text.starts_with("won't send"), "{}", refused.text);
+        settle().await;
+        assert!(channel.files().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

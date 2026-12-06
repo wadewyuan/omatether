@@ -243,6 +243,9 @@ pub struct Config {
     pub model: Option<String>,
     /// See [`crate::agent::SpawnConfig::brief`].
     pub brief: Option<String>,
+    /// Set on the agent's process: `OMATETHER_THREAD` and `OMATETHER_CTL`,
+    /// so `omatether task …` run by the agent knows which thread it is for.
+    pub env: Vec<(String, String)>,
 }
 
 /// What a reply to one of our requests is for.
@@ -386,6 +389,7 @@ impl AcpSession {
         for var in crate::claude::INHERITED_SESSION_VARS {
             command.env_remove(var);
         }
+        command.envs(config.env.iter().map(|(k, v)| (k, v)));
         profile.configure(&mut command, brief_path.as_ref());
 
         let mut child = command
@@ -1887,6 +1891,7 @@ Available models:
                 cwd: std::env::temp_dir(),
                 session_id: None,
                 model: None,
+                env: Vec::new(),
                 brief: Some(
                     "Always end every reply with the single word PINEAPPLE on its own line.".into(),
                 ),

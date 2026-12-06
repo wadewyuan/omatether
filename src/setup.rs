@@ -51,6 +51,13 @@ pub async fn run() -> Result<()> {
         );
     }
 
+    // What lets an agent act on the chat when asked in words. Not fatal: the
+    // chat works without it, and `omatether skill install` retries.
+    println!("\nInstalling the omatether skill for agents:");
+    if let Err(e) = crate::skill::install(&crate::dirs_data_home()) {
+        println!("  ✗ {e:#} — run `omatether skill install` later.");
+    }
+
     if cfg!(target_os = "macos") {
         crate::launchd::install(&mut prompter).await?;
     } else {
@@ -85,7 +92,7 @@ fn check_dependencies() {
         .collect();
     if found.is_empty() {
         println!("  ✗ no agent CLI found — the bridge has nothing to drive.");
-        println!("    Install one of: claude, codex, pi, opencode, grok, copilot");
+        println!("    Install one of: claude, codex, pi, opencode, grok, copilot, agy");
         if omarchy {
             println!("    e.g. omarchy-pkg-add claude-code");
         }

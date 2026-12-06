@@ -60,6 +60,9 @@ pub struct Config {
     pub model: Option<String>,
     /// `--append-system-prompt`: see [`crate::agent::SpawnConfig::brief`].
     pub brief: Option<String>,
+    /// Set on the agent's process: `OMATETHER_THREAD` and `OMATETHER_CTL`,
+    /// so `omatether task …` run by the agent knows which thread it is for.
+    pub env: Vec<(String, String)>,
 }
 
 pub struct PiSession {
@@ -71,6 +74,7 @@ pub struct PiSession {
     /// is a plain field.
     model: Option<String>,
     brief: Option<String>,
+    env: Vec<(String, String)>,
     events: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
     /// The running turn's process, so `cancel` has something to kill.
@@ -86,6 +90,7 @@ impl PiSession {
                 session_id: Arc::new(Mutex::new(config.session_id)),
                 model: config.model,
                 brief: config.brief,
+                env: config.env,
                 events: tx,
                 busy: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
@@ -145,6 +150,7 @@ impl Agent for PiSession {
             .arg("--")
             .arg(text)
             .current_dir(&self.cwd)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

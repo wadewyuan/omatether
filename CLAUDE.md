@@ -1051,6 +1051,63 @@ committed on top of it is also unwatched. The handoff prompt tells the agent
 to look at the tree, but an agent resumed with stale beliefs about files is a
 real possibility.
 
+## Agents acting on their own chat (control socket)
+
+**An agent asks for a task or a handoff by running `omatether task …`.** Skills
+are only instructions; something has to carry the request back, and a shell
+command is the one thing all eight agents can run and get an answer from.
+`serve` binds `ctl.sock` beside `state.db` (0600, directory 0700) and
+`src/control.rs` passes each line of JSON to the core's select loop. Every
+spawn gets `OMATETHER_THREAD` (the key as `Display` spells it) and
+`OMATETHER_CTL` (the socket of the `serve` that spawned it, so a scratch
+`--state` instance is never asked by mistake). **A key cannot be parsed back
+from its spelling** — `mcp:a:b` is chat `a` topic `b` or chat `a:b` — so the
+core resolves it from `spawned`, the keys it has started an agent for. A
+detached-tier agent that outlives a restart is therefore refused until its
+thread spawns again.
+
+**A switch asked for mid-turn waits for the turn to end** (`deferred`, run
+from the `TurnEnd` branch of `on_agent_event`). The agent asking is in the
+middle of a turn by definition: it ran the command. Switching on the spot
+would kill it before its reply was out. `/stop` and anything that drops the
+session (`/new`, `/cd`, a person's `/agent`) clear the queue. `task new`
+creates the task from the *caller* rather than the focus and does not move
+focus; `task switch` does.
+
+**Not on the socket, on purpose:** `/auto`, `/allow`, `/deny` (an agent that
+could approve its own tool calls removes the only gate, and a prompt-injected
+one would use it), and `/cd`, `/new`, which drop the conversation asking. The
+`Op` enum is the allowlist, and a test checks those names do not parse.
+
+Agents learn the commands from the skill alone; the brief does not mention
+them (the owner's call — setup installs the skill, so a second copy in every
+system prompt bought nothing). `omatether setup` runs `skill install`, which
+writes `contrib/skill/omatether/SKILL.md` (compiled in) to
+`$XDG_DATA_HOME/omatether/skill/` and symlinks it into `~/.agents/skills`
+and `~/.claude/skills` where they exist: per the owner, every agent but
+Claude Code reads the shared one, and Claude reads only its own. Re-run it
+after editing the skill — it is a copy.
+
+`send` talks only to the caller's own chat, on purpose. A prompt-injected
+agent that could message anyone could leak code or spam, and the bot
+answering only the chat that wrote to it is what keeps it safe. Sending to
+the owner's *other* channel (an iMessage ping from a Telegram task) is the
+next step if it is wanted, limited to allowlisted users and conversations
+that already exist. A file `send` refuses is refused to the agent, not
+the chat, so it can explain. The CLI makes the path absolute first: a
+relative one means the caller's directory, which the service cannot know.
+**`serve` puts its own directory first on `PATH`** (`put_self_on_path`) when
+the `omatether` found there is not this binary. Verified 2026-12-06 on the
+live service: the socket came up, a claude turn had `OMATETHER_THREAD` set,
+and `agent list` answered through it — but only by full path, because a
+source checkout runs from `target/release`, which nothing puts on `PATH`,
+and the skill's bare `omatether` was "command not found". A packaged copy
+is already on `PATH` as itself and is left where it is.
+**Unverified:** that agy and grok read `~/.agents/skills`, any agent
+choosing the skill from a natural-language request, and the whole path
+through a live `serve` — the socket, the CLI and the core are tested apart
+and together in `cargo test`, but not from a real chat.
+
 ## Packaging
 
 `contrib/PKGBUILD` (source build) and `contrib/PKGBUILD.bin` (release

@@ -1,0 +1,83 @@
+---
+name: omatether
+description: Manage the omatether chat you are being driven from — start a separate task that runs alongside this one, list the chat's tasks, move the chat to another task, list the agents on this machine, hand this task to another coding agent (claude, codex, pi, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "start a task to look into X", "switch to the other task", "which agents do you have", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
+---
+
+# omatether — acting on the chat you are in
+
+omatether bridges a chat (Telegram, iMessage, MCP) to a coding agent — you.
+A chat can hold several **tasks**, each its own conversation with its own
+agent, numbered as the person sees them: main is 1, the next one 2, and so on.
+The person's plain messages go to the task the chat is **on** (its focus).
+
+**Check first:** if `OMATETHER_THREAD` is not set, you were not started by
+omatether and none of this applies. Say so instead of running the commands.
+
+Everything goes through the `omatether` CLI. It finds this chat and task from
+the environment; do not pass `--thread`.
+
+## Commands
+
+```bash
+omatether task list
+```
+Every task in this chat: number, title, whether it is running or waiting,
+which one is you, and which one the chat is on.
+
+```bash
+omatether task new "<what the task is for, as a full prompt>"
+omatether task new --title "flaky test" "<prompt>"
+```
+Starts a **separate** task in this chat, on the same agent and directory as
+you, and starts it working on the prompt at once. It is a new conversation: it
+has not seen yours, so the prompt must stand on its own — say what to do, where,
+and anything you already found. The chat stays on your task; tell the person
+the new task's number so they can switch to it. Its replies show in the chat
+under its own heading.
+
+```bash
+omatether task switch <n>
+```
+Moves the chat to task `n`: the person's next message goes there instead of to
+you. Only do this when they ask to switch.
+
+```bash
+omatether send "<message>"
+omatether send --file <path> "<optional caption>"
+```
+Reaches the person in this chat **right away**, not at the end of your turn.
+Use it for news worth having before you finish — "tests are running, about ten
+minutes" — and from a background job that outlives your turn:
+`make release && omatether send "release built"`. Don't use it to repeat what
+your reply will say anyway. Files must be in the working directory or the
+temp directory, and nothing hidden; a refusal says why.
+
+```bash
+omatether agent list
+```
+The agents this machine can run, which can ask before running tools, and
+which one has this task. Check it before a handoff if unsure of the name.
+
+```bash
+omatether handoff <agent> "<what the next agent should do>"
+omatether agent <agent>
+```
+`handoff` passes **this** task to another agent with a record of what happened
+so far, and starts it working; the text is optional (default: carry on).
+`agent` switches agents without starting anything. Both wait until your
+current turn ends, so when one answers "Queued", finish with a short reply
+saying who is taking over — that reply is the last thing you say in this task.
+The person can call it off with /stop.
+
+## What is not here, on purpose
+
+There is no command to approve tool calls, change approval mode, change
+directory or reset the session. Those stay with the person (`/auto`, `/allow`,
+`/deny`, `/cd`, `/new` in the chat). If asked, tell them which slash command
+to send.
+
+## Errors
+
+A refusal exits non-zero with the reason on stderr — an unknown agent, the
+agent that already has the task, a task number that does not exist, or
+omatether not running. Report it in a sentence; do not retry blindly.

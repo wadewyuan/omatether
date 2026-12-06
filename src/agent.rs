@@ -249,6 +249,10 @@ pub struct SpawnConfig {
     /// compacted away. The detached tier ignores it: that agent's replies are
     /// read at the terminal `/attach` names, not in the chat.
     pub brief: Option<String>,
+    /// Extra environment for the agent's process. The core sets
+    /// `OMATETHER_THREAD` and `OMATETHER_CTL` here, which is how `omatether
+    /// task …` run by the agent reaches the thread that ran it.
+    pub env: Vec<(String, String)>,
 }
 
 /// Whether this agent can be told which model to run at all.
@@ -335,6 +339,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 brief: config.brief,
                 permission_mode: "default".to_string(),
                 raw: false,
+                env: config.env,
             })
             .await?;
             Ok((Box::new(session), events))
@@ -346,6 +351,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 thread_id: config.session_id,
                 model: config.model,
                 brief: config.brief,
+                env: config.env,
             });
             Ok((Box::new(session), events))
         }
@@ -356,6 +362,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 session_id: config.session_id,
                 model: config.model,
                 brief: config.brief,
+                env: config.env,
             });
             Ok((Box::new(session), events))
         }
@@ -369,6 +376,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 session_id: config.session_id,
                 model: config.model,
                 brief: config.brief,
+                env: config.env,
             })
             .await?;
             Ok((Box::new(session), events))
@@ -379,6 +387,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 agent: canonical_name(&config.agent).unwrap_or("claude"),
                 cwd: config.cwd,
                 label: config.label,
+                env: config.env,
             });
             Ok((Box::new(session), events))
         }
