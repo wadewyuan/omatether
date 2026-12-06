@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#111418">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="omatether">
+<title>omatether</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <span id="title">omatether</span>
+  <span id="status" class="status off" title="connection">offline</span>
+</header>
+
+<section id="pair" hidden>
+  <h1>Pair this device</h1>
+  <p>On the computer running omatether:</p>
+  <pre>omatether web pair &lt;name&gt;</pre>
+  <p>Open the link it prints, or type its code here.</p>
+  <form id="pair-form">
+    <input id="pair-code" autocomplete="one-time-code" autocapitalize="characters"
+           spellcheck="false" placeholder="XXXXX-XXXXX" maxlength="16" required>
+    <button type="submit">Pair</button>
+  </form>
+  <p id="pair-error" class="error" hidden></p>
+  <details>
+    <summary>Certificate warning?</summary>
+    <p>Install omatether's certificate once:
+      <a href="/ca.crt" download>omatether-ca.crt</a>. Check that its SHA-256
+      matches what <code>omatether web pair</code> printed.</p>
+    <p><b>iPhone:</b> Settings › General › VPN &amp; Device Management › install
+      the profile, then Settings › General › About › Certificate Trust Settings ›
+      turn it on.</p>
+    <p><b>Android:</b> Settings › Security › Encryption &amp; credentials ›
+      Install a certificate › CA certificate.</p>
+  </details>
+</section>
+
+<main id="chat" hidden>
+  <ol id="log" aria-live="polite"></ol>
+  <div id="typing" hidden><span></span><span></span><span></span></div>
+</main>
+
+<form id="composer" hidden>
+  <ul id="commands" hidden></ul>
+  <div id="pending"></div>
+  <div class="row">
+    <label class="attach" title="Attach files">
+      <input id="file" type="file" multiple hidden>
+      <span aria-hidden="true">＋</span>
+    </label>
+    <button id="slash" type="button" aria-label="Commands">/</button>
+    <textarea id="input" rows="1" placeholder="Message" enterkeyhint="send"
+              autocomplete="off"></textarea>
+    <button id="send" type="submit" aria-label="Send">➤</button>
+  </div>
+</form>
+</body>
+</html>

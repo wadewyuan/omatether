@@ -264,26 +264,11 @@ impl Telegram {
     /// letters, digits and underscores, so none carry the leading slash and
     /// none carry arguments.
     pub async fn set_commands(&self) -> Result<()> {
-        const COMMANDS: [(&str, &str); 15] = [
-            ("new", "start a fresh session in this thread"),
-            ("stop", "interrupt the running turn"),
-            ("task", "next message starts another task"),
-            ("tasks", "list tasks and switch"),
-            ("cd", "set the working directory"),
-            ("agent", "switch agent (claude, codex, pi, ...)"),
-            ("model", "which model the agent runs"),
-            ("attach", "how to take over at a real terminal"),
-            ("send", "send me a file the agent made"),
-            ("status", "agent, model, directory, session"),
-            ("log", "the last turn in full, every tool call included"),
-            ("allow", "approve a pending tool call"),
-            ("deny", "refuse a pending tool call"),
-            ("auto", "approve tool calls without asking (on by default)"),
-            ("help", "list commands"),
-        ];
-        let commands: Vec<Value> = COMMANDS
+        let commands: Vec<Value> = super::COMMANDS
             .iter()
-            .map(|(command, description)| json!({"command": command, "description": description}))
+            .map(
+                |(command, description, _)| json!({"command": command, "description": description}),
+            )
             .collect();
         self.call("setMyCommands", json!({"commands": commands}))
             .await?;

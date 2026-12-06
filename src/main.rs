@@ -38,6 +38,7 @@ use crate::agent::Agent;
 use crate::channel::mcp::{self, Mcp};
 use crate::channel::photon::{self, Photon};
 use crate::channel::telegram::Telegram;
+use crate::channel::web::{self, Web};
 use crate::channel::{Channel, Inbound};
 use crate::core::Core;
 use crate::event::{AgentEvent, Decision};
@@ -85,6 +86,13 @@ enum Mode {
     McpKey {
         #[command(subcommand)]
         action: KeyAction,
+    },
+
+    /// The web channel: pair a phone or browser, list or revoke devices, or
+    /// show the certificate authority a device has to trust.
+    Web {
+        #[command(subcommand)]
+        action: WebAction,
     },
 
     /// Guided first-run setup: credentials, env file, and the background
@@ -237,6 +245,242 @@ enum KeyAction {
     List,
     /// Revoke a key. Takes effect on the next request; no restart needed.
     Revoke { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum WebAction {
+    /// Open a one-time pairing code for a device and print the link (and a
+    /// QR code) to open on it. The device's key is made when it pairs and
+    /// never shown anywhere.
+    Pair {
+        /// A name for the device, e.g. phone.
+        name: String,
+        /// Minutes the code stays good.
+        #[arg(long, default_value_t = 15)]
+        minutes: u64,
+    },
+    /// Paired devices, and codes not yet used.
+    List,
+    /// Unpair a device. Takes effect at once, open pages included.
+    Revoke { name: String },
+    /// Where the certificate authority is, and its fingerprint.
+    Ca,
+}
+
+fn web_command(action: WebAction) -> Result<()> {
+    let devices = web::devices_path();
+    let tls_dir = web::tls::default_dir();
+    let port = web_port()?;
+    match action {
+        WebAction::Pair { name, minutes } => {
+            let (_, ca) = web::tls::load_or_create_ca(&tls_dir)?;
+            let code = web::offer_pairing(&devices, &name, minutes)?;
+            let lan = env_switch("OMATETHER_WEB_LAN")?;
+            let mut hosts = Vec::new();
+            if lan {
+                hosts.extend(lan_addresses());
+            }
+            hosts.extend(tailnet_addresses());
+            if hosts.is_empty() {
+                hosts.push(crate::core::hostname());
+            }
+            if !env_switch("OMATETHER_WEB")? {
+                eprintln!(
+                    "Note: the web channel is off. Set OMATETHER_WEB=on in {} and restart \
+                     omatether before pairing.\n",
+                    config::env_path().display()
+                );
+            }
+            let first = format!("https://{}:{port}/#pair={code}", hosts[0]);
+            println!(
+                "Pairing '{name}' for {} minutes. Code: {code}\n",
+                minutes.clamp(1, 24 * 60)
+            );
+            println!("1. Once per device, trust omatether's certificate:");
+            println!(
+                "   open https://{}:{port}/ca.crt (continue past the warning)",
+                hosts[0]
+            );
+            println!("   SHA-256: {}", web::tls::fingerprint(ca.as_ref()));
+            println!("   iPhone: Settings › General › VPN & Device Management › install it,");
+            println!(
+                "           then Settings › General › About › Certificate Trust Settings › on."
+            );
+            println!("   Android: Settings › Security › Encryption & credentials › Install a");
+            println!("           certificate › CA certificate.\n");
+            println!("2. Open this on the device (or scan it):\n   {first}");
+            for host in &hosts[1..] {
+                println!("   https://{host}:{port}/#pair={code}");
+            }
+            println!();
+            if let Ok(qr) = qrcode::QrCode::new(first.as_bytes()) {
+                let art = qr
+                    .render::<qrcode::render::unicode::Dense1x2>()
+                    .dark_color(qrcode::render::unicode::Dense1x2::Light)
+                    .light_color(qrcode::render::unicode::Dense1x2::Dark)
+                    .quiet_zone(true)
+                    .build();
+                println!("{art}");
+            }
+            println!("The code works once. Then add the page to the home screen.");
+        }
+        WebAction::List => {
+            let keys = mcp_keys::load(&devices)?;
+            let offers = mcp_keys::load_offers(&devices)?;
+            if keys.is_empty() && offers.is_empty() {
+                println!("No devices. Pair one with `omatether web pair <name>`.");
+            }
+            for key in keys {
+                println!("{}\tpaired {}", key.name, key.created);
+            }
+            for offer in offers {
+                println!("{}\tcode open, expires {}", offer.name, offer.expires);
+            }
+        }
+        WebAction::Revoke { name } => {
+            let withdrew = mcp_keys::withdraw(&devices, &name)?;
+            if mcp_keys::revoke(&devices, &name)? {
+                println!("Unpaired '{name}'.");
+            } else if withdrew {
+                println!("Withdrew the open code for '{name}'.");
+            } else {
+                bail!("there is no device named '{name}'");
+            }
+        }
+        WebAction::Ca => {
+            let (_, ca) = web::tls::load_or_create_ca(&tls_dir)?;
+            println!("{}", web::tls::ca_cert_path(&tls_dir).display());
+            println!("SHA-256: {}", web::tls::fingerprint(ca.as_ref()));
+            println!("A device can also fetch it from https://<this machine>:{port}/ca.crt");
+        }
+    }
+    Ok(())
+}
+
+/// This machine's private IPv4 addresses, for links a phone on the LAN can open.
+fn lan_addresses() -> Vec<String> {
+    // Container and VM bridges have private addresses too, and a phone can
+    // reach none of them; 192.168 first, since that is what home Wi-Fi uses.
+    const VIRTUAL: &[&str] = &[
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vmnet",
+        "lxc",
+        "lxd",
+        "podman",
+        "cni",
+        "flannel",
+        "tailscale",
+        "utun",
+        "zt",
+        "wg",
+    ];
+    let mut out: Vec<std::net::Ipv4Addr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|iface| !VIRTUAL.iter().any(|v| iface.name.starts_with(v)))
+        .filter_map(|iface| match iface.ip() {
+            std::net::IpAddr::V4(v4) if v4.is_private() => Some(v4),
+            _ => None,
+        })
+        .collect();
+    out.sort_by_key(|ip| (ip.octets()[0] != 192, *ip));
+    out.dedup();
+    out.into_iter().map(|ip| ip.to_string()).collect()
+}
+
+fn tailnet_addresses() -> Vec<String> {
+    std::process::Command::new("tailscale")
+        .args(["ip", "-4"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// An on/off setting; unset is off.
+fn env_switch(var: &str) -> Result<bool> {
+    let value = std::env::var(var).unwrap_or_default();
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" | "no" => Ok(false),
+        "1" | "on" | "true" | "yes" => Ok(true),
+        other => bail!("{var} should be on or off, not '{other}'"),
+    }
+}
+
+fn web_port() -> Result<u16> {
+    match std::env::var("OMATETHER_WEB_PORT") {
+        Ok(port) => port
+            .trim()
+            .parse()
+            .with_context(|| format!("OMATETHER_WEB_PORT is not a port: '{port}'")),
+        Err(_) => Ok(web::DEFAULT_PORT),
+    }
+}
+
+/// The web channel is on when `OMATETHER_WEB` says so; off by default, like
+/// MCP, because it listens. `OMATETHER_WEB_LAN` adds the LAN to the tailnet.
+async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::Config>> {
+    if !env_switch("OMATETHER_WEB")? {
+        return Ok(None);
+    }
+    let port = web_port()?;
+    let lan = env_switch("OMATETHER_WEB_LAN")?;
+    let magic_dns = magic_dns_name().await;
+    let names = web::tls::leaf_names(&crate::core::hostname(), magic_dns.as_deref());
+    let tls = web::tls::Tls::load_or_create(&web::tls::default_dir(), names)?;
+    tracing::info!(
+        "web on port {port}, {}; CA SHA-256 {}",
+        if lan {
+            "LAN and tailnet"
+        } else {
+            "tailnet only"
+        },
+        tls.fingerprint()
+    );
+    let devices_file = web::devices_path();
+    match mcp_keys::load(&devices_file) {
+        Ok(keys) if keys.is_empty() => {
+            tracing::warn!("web: no devices paired — pair one with `omatether web pair <name>`")
+        }
+        Ok(keys) => tracing::info!("web: {} paired device(s)", keys.len()),
+        Err(e) => tracing::warn!("web: {e:#}"),
+    }
+    Ok(Some(web::Config {
+        port,
+        lan,
+        inbox_dir,
+        devices_file,
+        tls: Arc::new(tls),
+        history_file: Some(state_dir.join("web-history.json")),
+    }))
+}
+
+/// This machine's MagicDNS name, when Tailscale is up and answers quickly.
+async fn magic_dns_name() -> Option<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new("tailscale")
+            .args(["status", "--json", "--self", "--peers=false"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    status
+        .pointer("/Self/DNSName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 fn mcp_key(action: KeyAction) -> Result<()> {
@@ -409,6 +653,7 @@ async fn run(args: Args) -> Result<()> {
         } => repl(dir, agent, session_id, model, prompt).await,
         Mode::Setup => setup::run().await,
         Mode::McpKey { action } => mcp_key(action),
+        Mode::Web { action } => web_command(action),
         Mode::Skill {
             action: SkillAction::Install,
         } => skill::install(&dirs_data_home()),
@@ -520,11 +765,19 @@ async fn serve(
         channels.push(mcp);
     }
 
+    if let Some(config) = web_config(inbox_dir.clone(), &state_dir).await? {
+        let (web, inbound) = Web::new(&config);
+        web.clone().serve(config.port);
+        merge(inbound, inbound_tx.clone());
+        channels.push(web);
+    }
+
     if channels.is_empty() {
         bail!(
             "no channels configured. Set OMATETHER_TELEGRAM_TOKEN (with \
              OMATETHER_TELEGRAM_ALLOWED_USERS), or OMATETHER_PHOTON_PROJECT_ID \
-             (with _SECRET and OMATETHER_PHOTON_ALLOWED_USERS), or OMATETHER_MCP=on."
+             (with _SECRET and OMATETHER_PHOTON_ALLOWED_USERS), or OMATETHER_MCP=on, \
+             or OMATETHER_WEB=on."
         );
     }
 

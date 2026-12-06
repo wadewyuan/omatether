@@ -873,7 +873,7 @@ impl Channel for Mcp {
 
 /// Whether an address is one Tailscale hands out: 100.64.0.0/10, or its
 /// IPv6 range fd7a:115c:a1e0::/48.
-fn in_tailnet(ip: IpAddr) -> bool {
+pub(super) fn in_tailnet(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
@@ -894,7 +894,7 @@ fn in_tailnet(ip: IpAddr) -> bool {
 /// bundle, where Tailscale's own docs point an alias, and do not install it
 /// on `PATH` unless asked to — and a LaunchAgent's `PATH` would not see an
 /// alias anyway.
-fn tailscale() -> tokio::process::Command {
+pub(super) fn tailscale() -> tokio::process::Command {
     tokio::process::Command::new(tailscale_program(
         crate::agent::on_path("tailscale"),
         Path::new(MACOS_APP_CLI).is_file(),
@@ -912,7 +912,7 @@ fn tailscale_program(on_path: bool, app_cli: bool) -> &'static str {
 }
 
 /// Listen on every Tailscale address this machine has.
-async fn bind(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
+pub(super) async fn bind(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
     let mut addresses = Vec::new();
     for family in ["-4", "-6"] {
         let output = tailscale()
@@ -1159,7 +1159,7 @@ fn plain(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
     response
 }
 
-fn mime_for(name: &str) -> &'static str {
+pub(super) fn mime_for(name: &str) -> &'static str {
     let ext = name
         .rsplit('.')
         .next()

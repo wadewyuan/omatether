@@ -11,7 +11,7 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # The MCP channel's HTTP server. Already in the tree under reqwest, so this
 # turns on the server half rather than adding a stack.
 bytes = "1"
@@ -47,9 +47,17 @@ tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+qrcode = { version = "0.15", default-features = false }
+if-addrs = "0.15"
+time = "0.3"
 
 [dev-dependencies]
 # The paused clock, for the tests that check a timing window without waiting
 # one out. A dev-dependency rather than a feature on the entry above, so the
 # service that has to keep real time is never built with it.
 tokio = { version = "1", features = ["test-util"] }
+x509-parser = "0.18"

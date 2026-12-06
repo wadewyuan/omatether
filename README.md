@@ -14,12 +14,13 @@ simply skipped.
 This isn't a general chat assistant. What answers is *your* agent, with your
 `CLAUDE.md`, your MCP servers and your files.
 
-Three channels, all optional, all running the same sessions and commands:
+Four channels, all optional, all running the same sessions and commands:
 
 | Channel | Who uses it | How it reaches this machine |
 |---|---|---|
 | Telegram | You, from your phone | Polled from here; opens no port |
 | iMessage | You, from your phone | Via [Photon](https://app.photon.codes/); helper on localhost |
+| Web | You, from any browser on your LAN or tailnet | HTTPS served from here, off until turned on, each device paired |
 | MCP | Other AI agents on your tailnet | HTTP on this machine's Tailscale address only, API key required |
 
 ## Install
@@ -47,7 +48,8 @@ off* (on power adapter) in System Settings → Battery → Options.
 
 You need at least one agent CLI on the machine (`claude`, `codex`, `pi`,
 `opencode`, `grok`, `copilot` or `agy`), plus `node` if you want iMessage and
-[Tailscale](https://tailscale.com) if you want MCP.
+[Tailscale](https://tailscale.com) if you want MCP or the web page away from
+home.
 
 The agent a new thread starts on is `OMATETHER_AGENT` if you set it, else
 `omarchy default agent` on Omarchy, else the first of those CLIs that is
@@ -188,6 +190,66 @@ omp and crush run in a tmux session through Omarchy's `omarchy-agent`, so
 they're only offered where Omarchy is installed. Their replies appear in that
 terminal rather than in the chat; `/attach` gives you the command to open it.
 
+## Your own chat page (web)
+
+If you'd rather not go through Telegram or iMessage at all, omatether can
+serve its own chat page, and your phone talks to it directly: over your home
+Wi-Fi, or from anywhere over [Tailscale](https://tailscale.com). It streams
+like Telegram does, has Allow/Deny buttons, and sends files both ways. Add it
+to your home screen and it opens like an app.
+
+It is off until you turn it on. In `~/.config/omatether/env`:
+
+```
+OMATETHER_WEB=on
+# OMATETHER_WEB_LAN=on        # also your LAN; without it, the tailnet only
+# OMATETHER_WEB_PORT=8743     # the default
+```
+
+Restart omatether, then pair your phone:
+
+```bash
+omatether web pair phone
+```
+
+That prints a link, a QR code and a one-time code good for 15 minutes. On the
+phone:
+
+1. **Trust omatether's certificate, once.** Open the `/ca.crt` link it
+   prints, carry on past the browser's warning (this is the one time you
+   will see it), and check the SHA-256 matches. On an iPhone, install it under
+   Settings › General › VPN & Device Management, then turn it on under
+   Settings › General › About › Certificate Trust Settings. On Android:
+   Settings › Security › Encryption & credentials › Install a certificate ›
+   CA certificate.
+2. **Open the pairing link** (or scan the QR code). The page pairs itself and
+   opens the chat.
+
+```bash
+omatether web list            # paired devices, and codes not used yet
+omatether web revoke phone    # unpair; an open page is cut off at once
+omatether web ca              # where the certificate is, and its fingerprint
+```
+
+How it is kept private:
+
+- **Always HTTPS, even on the LAN.** omatether makes its own certificate
+  authority on first use (`~/.config/omatether/web/`). It can only vouch for
+  private and Tailscale addresses and `.local`/`.ts.net` names, never a
+  public website, so trusting it on your phone trusts this bridge and
+  nothing else.
+- **Every device is paired.** A paired device holds a key that is made when
+  it pairs and never shown anywhere. Only its hash is kept here. With no
+  devices paired, nothing gets in.
+- **Only nearby addresses.** Connections from outside your LAN (when it is
+  on) and your tailnet are dropped before TLS.
+
+All your paired devices share one conversation. The page keeps the last 300
+messages, across restarts too (in `web-history.json` beside the state
+database, readable only by you). There are no notifications yet: you see
+replies while the page is open. The pairing code is a credential for 15
+minutes, so don't paste it into a chat you share.
+
 ## Other agents on your tailnet (MCP)
 
 omatether can also be an [MCP](https://modelcontextprotocol.io) server, so an
@@ -320,7 +382,8 @@ tail -f ~/Library/Logs/omatether.log
 launchd doesn't rotate that log; truncate it if it ever gets large
 (`: > ~/Library/Logs/omatether.log`).
 
-It opens no ports unless you turn on MCP, and then only on the tailnet.
+It opens no ports unless you turn on MCP or the web page: MCP only on the
+tailnet, the web page on the tailnet and, if you ask, the LAN.
 Telegram is polled from this machine, and the iMessage helper listens on
 localhost only. Every MCP request is logged with the key and device it came
 from (`journalctl --user -u omatether | grep mcp`, or `grep mcp` the log
@@ -339,6 +402,9 @@ OMATETHER_PHOTON_PROJECT_SECRET=...
 OMATETHER_PHOTON_ALLOWED_USERS=<your phone, e.g. +15551234567>
 
 OMATETHER_MCP=on
+
+OMATETHER_WEB=on
+# OMATETHER_WEB_LAN=on
 
 # OMATETHER_AGENT=codex          # the agent new threads start on
 # OMATETHER_WORK_DIR=~/src       # where /new starts; default ~/Work

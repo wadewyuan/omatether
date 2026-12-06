@@ -135,8 +135,19 @@ pub struct Offer {
     pub expires: u64,
 }
 
+/// Where the offers for a key file live: `mcp-key-offers` beside `mcp-keys`
+/// (the name it has always had), `<file>-offers` beside any other.
 pub fn offers_path(keys: &Path) -> PathBuf {
-    keys.with_file_name("mcp-key-offers")
+    match keys.file_name().and_then(|n| n.to_str()) {
+        Some("mcp-keys") | None => keys.with_file_name("mcp-key-offers"),
+        Some(name) => keys.with_file_name(format!("{name}-offers")),
+    }
+}
+
+/// SHA-256 of `text`, as hex. What the web channel files a pairing code
+/// under, so the offers file never holds a code someone could use.
+pub fn digest_hex(text: &str) -> String {
+    to_hex(&digest(text))
 }
 
 fn now() -> u64 {
@@ -208,11 +219,16 @@ pub fn withdraw(keys: &Path, name: &str) -> Result<bool> {
 /// The offer is closed before the key is returned, so a second claim — even
 /// one racing the first — finds nothing.
 pub fn claim(keys: &Path, node: &str) -> Result<Option<(String, String)>> {
+    claim_matching(keys, |o| o.node.eq_ignore_ascii_case(node))
+}
+
+/// [`claim`], for the first open offer `matches` accepts.
+pub fn claim_matching(
+    keys: &Path,
+    matches: impl Fn(&Offer) -> bool,
+) -> Result<Option<(String, String)>> {
     let mut offers = load_offers(keys)?;
-    let Some(index) = offers
-        .iter()
-        .position(|o| o.node.eq_ignore_ascii_case(node))
-    else {
+    let Some(index) = offers.iter().position(matches) else {
         return Ok(None);
     };
     let offer = offers.remove(index);
@@ -223,8 +239,8 @@ pub fn claim(keys: &Path, node: &str) -> Result<Option<(String, String)>> {
 
 fn save_offers(keys: &Path, offers: &[Offer]) -> Result<()> {
     let mut text = String::from(
-        "# omatether MCP key offers: name, tailnet device, expires (unix time).\n\
-         # Each is claimed once by that device; the key is made at the claim.\n",
+        "# omatether key offers: name, who may claim it, expires (unix time).\n\
+         # Each is claimed once; the key is made at the claim.\n",
     );
     for o in offers {
         text.push_str(&format!("{}\t{}\t{}\n", o.name, o.node, o.expires));
@@ -258,8 +274,8 @@ pub fn revoke(path: &Path, name: &str) -> Result<bool> {
 
 fn save(path: &Path, entries: &[Entry]) -> Result<()> {
     let mut text = String::from(
-        "# omatether MCP API keys: name, SHA-256 of the key, created (unix time).\n\
-         # Manage with `omatether mcp-key add|list|revoke`. Keys themselves are not stored.\n",
+        "# omatether keys: name, SHA-256 of the key, created (unix time).\n\
+         # Manage with `omatether mcp-key` or `omatether web`. Keys themselves are not stored.\n",
     );
     for entry in entries {
         text.push_str(&format!(
@@ -275,7 +291,7 @@ fn save(path: &Path, entries: &[Entry]) -> Result<()> {
 /// Write a whole file, 0600 in a 0700 directory, through a temporary file and
 /// a rename, so a request reading it mid-write sees the old contents or the
 /// new, never half.
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 

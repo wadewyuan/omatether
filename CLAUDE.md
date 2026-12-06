@@ -728,6 +728,75 @@ error. The request cap is 64 MB because of this — base64 is a third bigger
 than the file. Verified end to end: a JPEG and a text file sent over the
 tailnet, opened and read back by a real Claude turn.
 
+## Web (a chat page served from here)
+
+`src/channel/web/`: HTTPS + one WebSocket, the page compiled in
+(`assets/`, no build step). Off unless `OMATETHER_WEB=on`; tailnet
+addresses only (MCP's `bind`), and `OMATETHER_WEB_LAN=on` binds `[::]`
+instead and drops any peer that is not private, link-local, loopback or
+tailnet before TLS. The wildcard is deliberate: a DHCP lease that moves
+under a running `serve` must not break it.
+
+**HTTPS from omatether's own CA, not self-signed, not app-layer crypto.**
+iOS refuses a WebSocket under a certificate it does not trust even after the
+page's warning is tapped through, and a page with a certificate error is not
+a secure context (no home-screen app, no service worker, no push). Encrypting
+in JS over plain HTTP is worse than nothing: `crypto.subtle` is off on an
+insecure page, and anyone on the Wi-Fi can rewrite the page and take the key.
+The CA (`~/.config/omatether/web/ca.{key,crt}`) is **name-constrained**
+(critical) to private/CGNAT/ULA/link-local/loopback IPs and `local`,
+`ts.net`, `localhost` and the hostname, so a leaked `ca.key` cannot MITM a
+public site on the owner's phone. Verified with OpenSSL: a leaf for
+`www.example.com` signed by it fails "permitted subtree violation". Leaves
+are made per *local address the connection arrived on*, cached a week, and
+carry `<host>.local` and the MagicDNS name. **Changing the CA's shape means
+every phone reinstalls it**, so think twice.
+
+**Pairing reuses `mcp_keys` with a different file** (`web-devices`; offers
+go in `web-devices-offers` — `offers_path` keeps `mcp-key-offers` for the
+MCP file). An offer's "node" is the SHA-256 of the normalized code, so the
+offers file never holds a usable code. Ten wrong codes per ten minutes
+locks pairing. The key lives in the page's `localStorage`, rides as the
+first WebSocket frame (browsers cannot set headers on one) and as `Bearer`
+on `/api/upload` and `/api/file/<id>`, and is re-checked against the file on
+every frame and every keepalive, so `web revoke` cuts an open page.
+`localStorage` rather than a cookie because an iOS home-screen app does not
+share Safari's cookie jar.
+
+One chat (`web:owner`) for every paired device; the last 300 messages are
+sent whole on every (re)connect — that is the resync, so a phone that slept
+shows the turn as it is. They are also kept in `web-history.json` beside
+`state.db` (0600, temp+rename), written at most once a second off the
+core's task, so a restart does not empty the page — the owner hit exactly
+that on day one, because every restart (including the ones that deploy a
+change) wiped it. A question still open at the restart comes back marked
+expired: the turn that asked is gone and the core would refuse the tap. A
+damaged file is an empty chat with a warning, never a channel that will
+not start. `markup::to_html` output goes to
+`innerHTML` because that converter escapes everything and emits only its
+own tags and allowlisted link schemes; nothing else in the page builds HTML.
+Strict CSP, `'self'` only.
+
+Verified against a scratch `serve` (isolated `XDG_CONFIG_HOME`, every
+`OMATETHER_*` the live unit exports unset — an agent driven by the live
+service **inherits the bot token**, so a scratch `serve` without `env -u`
+would have been a second Telegram poller): OpenSSL chain checks on the LAN,
+tailnet and loopback addresses; pairing (wrong code, cross-origin refused,
+reuse refused); a real Claude turn over the WebSocket that streamed, raised
+Allow/Deny under `/auto off`, settled to its answer and sent a file back;
+an upload read by a turn; revoke cutting an open socket; the page in
+headless Chrome over CDP. Then on the owner's own phone over the tailnet
+(2026-12-06): CA installed, pairing link, chat working — so the
+name-constrained CA is accepted there. **Unverified:** the LAN path from a
+phone, Android, and how the socket behaves across iOS suspending the page.
+
+The command menu (the `/` button, and suggestions while the message is a
+bare `/word`) comes from `channel::COMMANDS`, the same list Telegram's
+`setMyCommands` registers, sent in the `hello` frame. A command marked as
+taking an argument is filled in on tap; the rest are sent at once, as
+Telegram's menu does. No notifications yet; Web
+Push is the next step and is why `sw.js` exists.
+
 ## Attachments
 
 **A file becomes a path in the prompt, not an upload.** `src/channel/inbox.rs`

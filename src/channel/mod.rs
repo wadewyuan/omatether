@@ -15,12 +15,42 @@ pub mod photon;
 pub mod photon_setup;
 pub mod telegram;
 pub mod telegram_setup;
+pub mod web;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
+
+/// The commands a chat offers as a menu: name, what it does, and whether it
+/// takes an argument (a menu tap on one that does fills it in rather than
+/// sending it). One list, so Telegram's menu and the web page's cannot drift.
+pub const COMMANDS: &[(&str, &str, bool)] = &[
+    ("new", "start a fresh session in this thread", false),
+    ("stop", "interrupt the running turn", false),
+    ("task", "next message starts another task", false),
+    ("tasks", "list tasks and switch", false),
+    ("cd", "set the working directory", true),
+    ("agent", "switch agent (claude, codex, pi, ...)", true),
+    ("model", "which model the agent runs", true),
+    ("attach", "how to take over at a real terminal", false),
+    ("send", "send me a file the agent made", true),
+    ("status", "agent, model, directory, session", false),
+    (
+        "log",
+        "the last turn in full, every tool call included",
+        false,
+    ),
+    ("allow", "approve a pending tool call", false),
+    ("deny", "refuse a pending tool call", true),
+    (
+        "auto",
+        "approve tool calls without asking (on by default)",
+        true,
+    ),
+    ("help", "list commands", false),
+];
 
 /// A channel asking to be tried again in a moment.
 ///
