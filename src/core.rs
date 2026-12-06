@@ -61,6 +61,11 @@ const COALESCE: Duration = Duration::from_millis(600);
 /// extends it and the turn never starts.
 const COALESCE_MAX: Duration = Duration::from_secs(3);
 
+/// How long an unsolicited async wakeup (events arriving with no active
+/// `session/prompt` turn, e.g. a daemon timer or background subagent waking
+/// the session) stays quiet before settling as a finished message.
+const WAKEUP_SETTLE: Duration = Duration::from_secs(4);
+
 /// Tools that require a human decision. Everything else is approved by
 /// omatether without bothering anyone.
 ///
@@ -190,6 +195,9 @@ pub struct Core {
     idle: std::collections::HashSet<ThreadKey>,
     /// Messages collected but not yet sent as a turn. See [`COALESCE`].
     held: HashMap<ThreadKey, Held>,
+    /// Unsolicited async wakeups currently streaming outside any user-initiated
+    /// turn, mapped to when they will settle if no further activity arrives.
+    wakeups: HashMap<ThreadKey, tokio::time::Instant>,
     /// Each thread's last finished turn in full, every tool call included, for
     /// `/log`. Memory only: it is a look back at what just happened, not a
     /// record, and it outlives the session for the same reason `outboxes` do.
@@ -257,6 +265,7 @@ impl Core {
             typing: HashMap::new(),
             idle: std::collections::HashSet::new(),
             held: HashMap::new(),
+            wakeups: HashMap::new(),
             transcripts: HashMap::new(),
             journal,
             progress_sent: HashMap::new(),
@@ -293,6 +302,7 @@ impl Core {
             // notices. `sleep_until` on a far-off instant when nothing is held,
             // rather than an Option, so the branch is always well-formed.
             let release_at = self.next_release();
+            let settle_at = self.next_wakeup();
 
             tokio::select! {
                 Some(message) = inbound.recv() => self.handle_inbound(message).await,
@@ -317,6 +327,12 @@ impl Core {
                 _ = tokio::time::sleep_until(release_at) => {
                     if let Err(e) = self.release_due().await {
                         tracing::error!("releasing a held message: {e:#}");
+                    }
+                }
+
+                _ = tokio::time::sleep_until(settle_at) => {
+                    if let Err(e) = self.settle_due_wakeups().await {
+                        tracing::error!("settling an async wakeup: {e:#}");
                     }
                 }
 
@@ -516,6 +532,100 @@ impl Core {
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))
     }
 
+    /// When the earliest unsolicited async wakeup is due to settle, or far
+    /// enough away to mean "never" while none is open.
+    fn next_wakeup(&self) -> tokio::time::Instant {
+        self.wakeups
+            .values()
+            .copied()
+            .min()
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))
+    }
+
+    fn begin_wakeup(&mut self, key: &ThreadKey) {
+        if let Some(thread) = self.threads.get_mut(key) {
+            thread.renderer.reset();
+        }
+        self.progress_sent.remove(key);
+        self.idle.remove(key);
+        self.wakeups
+            .insert(key.clone(), tokio::time::Instant::now() + WAKEUP_SETTLE);
+        // Start a fresh message so an async wakeup never edits over the
+        // previous finished turn.
+        self.queue(key, OutJob::NewTurn);
+        self.refresh_typing(key);
+    }
+
+    fn touch_wakeup(&mut self, key: &ThreadKey) {
+        if let Some(due) = self.wakeups.get_mut(key) {
+            *due = tokio::time::Instant::now() + WAKEUP_SETTLE;
+        }
+    }
+
+    async fn settle_due_wakeups(&mut self) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        let due: Vec<ThreadKey> = self
+            .wakeups
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+
+        for key in due {
+            let Some(thread) = self.threads.get(&key) else {
+                self.wakeups.remove(&key);
+                continue;
+            };
+            if thread.turn_running {
+                self.wakeups.remove(&key);
+                continue;
+            }
+            // Do not settle while waiting on a human approval or an in-flight
+            // tool call (e.g. a long shell command or subagent inside a wakeup).
+            if thread.pending.is_some() || thread.session.has_active_tools() {
+                self.wakeups.insert(key, now + WAKEUP_SETTLE);
+                continue;
+            }
+            self.settle_wakeup(&key).await?;
+            self.announce_idle(&key);
+        }
+        Ok(())
+    }
+
+    async fn settle_wakeup(&mut self, key: &ThreadKey) -> Result<()> {
+        if self.flush_open_wakeup(key)? {
+            self.run_deferred(key).await?;
+        }
+        Ok(())
+    }
+
+    /// Synchronously flush, journal, and clear an open async wakeup (if any).
+    /// Returns `true` if there was content to finalize.
+    fn flush_open_wakeup(&mut self, key: &ThreadKey) -> Result<bool> {
+        self.wakeups.remove(key);
+        let has_content = match self.threads.get_mut(key) {
+            Some(thread) => {
+                let has = thread.renderer.has_content();
+                if has {
+                    thread.renderer.apply(&AgentEvent::TurnEnd {
+                        ok: true,
+                        detail: None,
+                    });
+                } else {
+                    thread.renderer.reset();
+                }
+                has
+            }
+            None => return Ok(false),
+        };
+        if has_content {
+            self.finalize_turn(key)?;
+        } else {
+            self.stop_typing(key);
+        }
+        Ok(has_content)
+    }
+
     async fn release_due(&mut self) -> Result<()> {
         let now = tokio::time::Instant::now();
         let ready: Vec<ThreadKey> = self
@@ -611,6 +721,12 @@ impl Core {
         }
 
         let agent = self.state(key)?.agent;
+        // If an unsolicited async wakeup was still open in its quiet window,
+        // flush and settle it before clearing the renderer for the new turn so
+        // none of it is lost.
+        if self.wakeups.contains_key(key) {
+            self.flush_open_wakeup(key)?;
+        }
         self.journal.request(key, &agent, record);
 
         let thread = self.threads.get_mut(key).expect("just ensured");
@@ -697,12 +813,14 @@ impl Core {
         self.deferred.remove(key);
 
         self.journal_unfinished(key, "stopped by /stop");
+        self.wakeups.remove(key);
         match self.threads.get_mut(key) {
             Some(thread) => {
                 thread.session.cancel().await?;
                 thread.renderer.reset();
                 thread.turn_running = false;
                 thread.pending = None;
+                self.stop_typing(key);
                 self.say(key, "Stopped.")
             }
             None if dropped => self.say(key, "Dropped that — nothing had started yet."),
@@ -1076,6 +1194,7 @@ impl Core {
         // Whatever ended this session decided what comes next instead.
         self.deferred.remove(key);
         self.journal_unfinished(key, why);
+        self.wakeups.remove(key);
         if let Some(mut thread) = self.threads.remove(key) {
             thread.session.shutdown().await.ok();
         }
@@ -1087,7 +1206,7 @@ impl Core {
         let Some(thread) = self.threads.get(key) else {
             return;
         };
-        if !thread.turn_running {
+        if !thread.turn_running && !self.wakeups.contains_key(key) {
             return;
         }
         let log = thread.renderer.compose_log();
@@ -1389,6 +1508,7 @@ impl Core {
         );
 
         // The agent has the answer and is working again.
+        self.touch_wakeup(key);
         self.refresh_typing(key);
         Ok(())
     }
@@ -1464,6 +1584,23 @@ impl Core {
             _ => {}
         }
 
+        // Unsolicited activity outside a prompt turn (e.g. a daemon timer or
+        // background subagent waking the session) opens its own message and
+        // settles after `WAKEUP_SETTLE` of quiet.
+        if is_wakeup_activity(&event) {
+            let in_turn = self
+                .threads
+                .get(key)
+                .is_some_and(|thread| thread.turn_running);
+            if !in_turn && self.threads.contains_key(key) {
+                if self.wakeups.contains_key(key) {
+                    self.touch_wakeup(key);
+                } else {
+                    self.begin_wakeup(key);
+                }
+            }
+        }
+
         let finished = match self.threads.get_mut(key) {
             Some(thread) => {
                 thread.renderer.apply(&event);
@@ -1475,31 +1612,44 @@ impl Core {
         // A finished turn is flushed immediately rather than waiting out the
         // debounce — the last word should not arrive a second and a half late.
         if finished {
-            self.flush(key);
-            let mut limited = false;
-            if let Some(thread) = self.threads.get_mut(key) {
-                let log = thread.renderer.compose_log();
-                let how = if thread.renderer.failed() {
-                    "failed"
-                } else {
-                    "finished"
-                };
-                self.journal.outcome(key, thread.session.name(), &log, how);
-                if thread.renderer.has_content() {
-                    self.transcripts.insert(key.clone(), log);
-                }
-                thread.renderer.reset();
-                thread.turn_running = false;
-                limited = std::mem::take(&mut thread.limited);
-            }
-            if limited {
-                self.suggest_handoff(key)?;
-            }
-            // Queued behind the last flush, so the indicator comes down as the
-            // reply lands rather than a tick later.
-            self.stop_typing(key);
-            self.run_deferred(key).await?;
+            self.finish_turn(key).await?;
         }
+        Ok(())
+    }
+
+    /// Flush, journal, and clean up a finished turn (or settled async wakeup),
+    /// then run any control op deferred to the end of it.
+    async fn finish_turn(&mut self, key: &ThreadKey) -> Result<()> {
+        self.finalize_turn(key)?;
+        self.run_deferred(key).await?;
+        Ok(())
+    }
+
+    fn finalize_turn(&mut self, key: &ThreadKey) -> Result<()> {
+        self.flush(key);
+        self.wakeups.remove(key);
+        let mut limited = false;
+        if let Some(thread) = self.threads.get_mut(key) {
+            let log = thread.renderer.compose_log();
+            let how = if thread.renderer.failed() {
+                "failed"
+            } else {
+                "finished"
+            };
+            self.journal.outcome(key, thread.session.name(), &log, how);
+            if thread.renderer.has_content() {
+                self.transcripts.insert(key.clone(), log);
+            }
+            thread.renderer.reset();
+            thread.turn_running = false;
+            limited = std::mem::take(&mut thread.limited);
+        }
+        if limited {
+            self.suggest_handoff(key)?;
+        }
+        // Queued behind the last flush, so the indicator comes down as the
+        // reply lands rather than a tick later.
+        self.stop_typing(key);
         Ok(())
     }
 
@@ -1529,6 +1679,8 @@ impl Core {
         tool: String,
         input: serde_json::Value,
     ) -> Result<()> {
+        self.touch_wakeup(key);
+
         // Auto mode: approve everything, and leave the audit line behind. The
         // tool call still shows up in the reply as it happens, so the thread
         // reads as a log of what ran rather than a series of questions.
@@ -1748,7 +1900,9 @@ impl Core {
         let Some(thread) = self.threads.get(key) else {
             return false;
         };
-        if !thread.turn_running || !thread.session.is_busy() || thread.pending.is_some() {
+        let active = (thread.turn_running && thread.session.is_busy())
+            || self.wakeups.contains_key(key);
+        if !active || thread.pending.is_some() {
             return false;
         }
         match self.channel(key) {
@@ -1770,9 +1924,9 @@ impl Core {
         // `turn_running` and not the session's busy flag: some adapters clear
         // that a few events before the turn's last one arrives, and an idle
         // sent then would land ahead of the answer.
-        self.threads
-            .get(key)
-            .is_some_and(|thread| thread.turn_running && thread.pending.is_none())
+        self.threads.get(key).is_some_and(|thread| {
+            (thread.turn_running || self.wakeups.contains_key(key)) && thread.pending.is_none()
+        })
     }
 
     /// Tell the thread's channel it is idle, once per stretch of work.
@@ -1861,7 +2015,9 @@ impl Core {
         let keys: Vec<ThreadKey> = self
             .threads
             .iter()
-            .filter_map(|(key, thread)| thread.turn_running.then_some(key.clone()))
+            .filter_map(|(key, thread)| {
+                (thread.turn_running || self.wakeups.contains_key(key)).then_some(key.clone())
+            })
             .collect();
 
         for key in keys {
@@ -1974,7 +2130,10 @@ impl Core {
         let Some(log) = self
             .threads
             .get(key)
-            .filter(|thread| thread.turn_running && !thread.renderer.is_finished())
+            .filter(|thread| {
+                (thread.turn_running || self.wakeups.contains_key(key))
+                    && !thread.renderer.is_finished()
+            })
             .map(|thread| thread.renderer.compose_log())
         else {
             return;
@@ -2386,6 +2545,7 @@ impl Core {
             .filter(|other| *other != key)
             .any(|other| {
                 self.held.contains_key(other)
+                    || self.wakeups.contains_key(other)
                     || self
                         .threads
                         .get(other)
@@ -2450,7 +2610,12 @@ impl Core {
             return "running";
         }
         match self.threads.get(key) {
-            Some(thread) if thread.turn_running && thread.pending.is_none() => "running",
+            Some(thread)
+                if (thread.turn_running || self.wakeups.contains_key(key))
+                    && thread.pending.is_none() =>
+            {
+                "running"
+            }
             _ => "waiting",
         }
     }
@@ -2612,7 +2777,9 @@ impl Core {
                 // The agent asking is in the middle of a turn, almost always:
                 // it ran this command. Switching now would kill it before it
                 // has finished its reply, so the switch waits for the end.
-                if self.threads.get(key).is_some_and(|t| t.turn_running) {
+                if self.threads.get(key).is_some_and(|t| t.turn_running)
+                    || self.wakeups.contains_key(key)
+                {
                     self.deferred.entry(key.clone()).or_default().push(op);
                     return Ok(Reply::ok(format!(
                         "Queued: {what} when this turn ends. Finish your reply now; \
@@ -2707,6 +2874,19 @@ impl Core {
 /// goes wrong: the agent wrote it. And on a channel that delivers only the
 /// answer, the agent has to know that it is only the answer that arrives, or
 /// it leaves the substance in narration nobody will see.
+/// Whether an agent event represents live output that should open or extend an
+/// unsolicited async wakeup when no user-initiated turn is running.
+fn is_wakeup_activity(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::TextDelta { .. }
+            | AgentEvent::Text { .. }
+            | AgentEvent::Thinking { .. }
+            | AgentEvent::ToolCall { .. }
+            | AgentEvent::Error { .. }
+    )
+}
+
 /// Whether this command is about what is happening right now.
 ///
 /// These three answer the live turn — the interrupt, and the two halves of a
@@ -3876,6 +4056,8 @@ mod tests {
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
         /// Refuse `prompt` the way a session with a turn in flight does.
         refuse_prompt: bool,
+        /// Simulate an in-flight tool call during an unsolicited wakeup.
+        active_tools: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl StubAgent {
@@ -3888,6 +4070,7 @@ mod tests {
                 told: Arc::new(std::sync::Mutex::new(None)),
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 refuse_prompt: false,
+                active_tools: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
 
@@ -3946,6 +4129,9 @@ mod tests {
         }
         fn is_busy(&self) -> bool {
             self.busy
+        }
+        fn has_active_tools(&self) -> bool {
+            self.active_tools.load(std::sync::atomic::Ordering::SeqCst)
         }
         async fn prompt(&mut self, text: &str) -> Result<()> {
             if self.refuse_prompt {
@@ -6165,6 +6351,151 @@ mod tests {
         assert!(refused.text.starts_with("won't send"), "{}", refused.text);
         settle().await;
         assert!(channel.files().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn async_wakeup_opens_a_fresh_message_flushes_and_settles() {
+        let dir = std::env::temp_dir().join(format!("om-wakeup-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::editing();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+        stub_session(&mut core, &key);
+
+        // Previous turn finished and landed in message 0.
+        core.start_turn(&key, "set a timer", "set a timer")
+            .await
+            .unwrap();
+        core.on_agent_event(
+            &key,
+            AgentEvent::TextDelta {
+                text: "Timer set.".into(),
+            },
+        )
+        .await
+        .unwrap();
+        core.on_agent_event(
+            &key,
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        settle().await;
+        assert_eq!(channel.messages(), vec!["Timer set."]);
+
+        // Unsolicited async wakeup arrives while turn_running is false.
+        core.on_agent_event(
+            &key,
+            AgentEvent::TextDelta {
+                text: "Timer fired!".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(core.wakeups.contains_key(&key));
+        assert!(core.is_busy(&key));
+
+        // Mid-wakeup flush streams into a NEW message instead of editing over "Timer set.".
+        core.flush_all();
+        settle().await;
+        assert_eq!(channel.messages(), vec!["Timer set.", "Timer fired!"]);
+
+        // Once quiet window passes, settle_due_wakeups finalizes and records /log.
+        core.wakeups
+            .insert(key.clone(), tokio::time::Instant::now() - Duration::from_secs(1));
+        core.settle_due_wakeups().await.unwrap();
+        settle().await;
+        assert!(!core.wakeups.contains_key(&key));
+        assert!(!core.is_busy(&key));
+        assert_eq!(channel.messages(), vec!["Timer set.", "Timer fired!"]);
+        assert_eq!(
+            core.transcripts.get(&key).map(String::as_str),
+            Some("Timer fired!")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn async_wakeup_delivers_on_write_only_channel_and_waits_for_active_tools() {
+        let dir = std::env::temp_dir().join(format!("om-wakeup-wo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+        stub_session(&mut core, &key);
+
+        let active_tools = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut agent = StubAgent::idle();
+        agent.active_tools = active_tools.clone();
+        core.threads.get_mut(&key).unwrap().session = Box::new(agent);
+
+        core.on_agent_event(
+            &key,
+            AgentEvent::ToolCall {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "pytest"}),
+            },
+        )
+        .await
+        .unwrap();
+        core.on_agent_event(
+            &key,
+            AgentEvent::TextDelta {
+                text: "All tests passed.".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Due time reached, but active tool still running -> must NOT settle yet.
+        core.wakeups
+            .insert(key.clone(), tokio::time::Instant::now() - Duration::from_secs(1));
+        core.settle_due_wakeups().await.unwrap();
+        settle().await;
+        assert!(core.wakeups.contains_key(&key));
+        assert!(channel.messages().is_empty());
+
+        // Tool finishes; next due settle delivers the whole answer on iMessage.
+        active_tools.store(false, std::sync::atomic::Ordering::SeqCst);
+        core.wakeups
+            .insert(key.clone(), tokio::time::Instant::now() - Duration::from_secs(1));
+        core.settle_due_wakeups().await.unwrap();
+        settle().await;
+        assert!(!core.wakeups.contains_key(&key));
+        assert_eq!(channel.messages(), vec!["All tests passed."]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_new_prompt_flushes_an_unsettled_wakeup_before_starting() {
+        let dir = std::env::temp_dir().join(format!("om-wakeup-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+        stub_session(&mut core, &key);
+
+        core.on_agent_event(
+            &key,
+            AgentEvent::TextDelta {
+                text: "Subagent finished.".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(core.wakeups.contains_key(&key));
+
+        // User sends a new prompt before the settle timer fires.
+        core.start_turn(&key, "thanks", "thanks").await.unwrap();
+        settle().await;
+        assert!(!core.wakeups.contains_key(&key));
+        assert!(core.threads[&key].turn_running);
+        assert_eq!(channel.messages(), vec!["Subagent finished."]);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -60,6 +60,15 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// chat message for the answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long `session/close` may take during shutdown before we move on to
+/// closing stdin.
+const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long an ACP child gets to exit cleanly after stdin closes before
+/// SIGKILL. Matches Claude's shutdown window; `agy acp` typically exits in
+/// ~1.5–3s after `session/close` + EOF.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Stderr lines kept for the error that reports a dead agent, so the reason
 /// is in the chat and not only in the journal.
 const STDERR_TAIL: usize = 20;
@@ -267,7 +276,9 @@ struct Question {
 /// State the reader task and the session share.
 struct Shared {
     agent: &'static str,
-    out: mpsc::UnboundedSender<String>,
+    /// `None` once shutdown has closed stdin, so dropping the sole sender ends
+    /// the writer task even while `read_frames` still holds an `Arc<Shared>`.
+    out: Mutex<Option<mpsc::UnboundedSender<String>>>,
     next_id: AtomicU64,
     waiting: Mutex<HashMap<u64, Waiting>>,
     questions: Mutex<HashMap<String, Question>>,
@@ -299,9 +310,27 @@ struct ToolState {
 
 impl Shared {
     fn send(&self, frame: Value) -> Result<()> {
-        self.out
-            .send(frame.to_string())
+        let guard = self.out.lock().unwrap();
+        let Some(out) = guard.as_ref() else {
+            bail!("{} is not running", self.agent);
+        };
+        out.send(frame.to_string())
             .map_err(|_| anyhow!("{} is not running", self.agent))
+    }
+
+    /// Drop the stdin sender so the writer task flushes any queued frames and
+    /// closes the child's stdin (EOF).
+    fn close_stdin(&self) {
+        self.out.lock().unwrap().take();
+    }
+
+    fn has_active_tools(&self) -> bool {
+        self.tools.lock().unwrap().values().any(|state| {
+            matches!(
+                state.frame.get("status").and_then(Value::as_str),
+                None | Some("pending") | Some("in_progress")
+            )
+        })
     }
 
     fn notify(&self, method: &str, params: Value) -> Result<()> {
@@ -346,6 +375,8 @@ pub struct AcpSession {
     shared: Arc<Shared>,
     session_id: String,
     child: tokio::process::Child,
+    /// Whether `initialize` advertised `sessionCapabilities.close`.
+    can_close: bool,
     /// Model ids the agent offered, and how to switch between them.
     models: Vec<String>,
     model_switch: ModelSwitch,
@@ -403,7 +434,7 @@ impl AcpSession {
         let (tx, rx) = mpsc::channel(EVENT_BUFFER);
         let shared = Arc::new(Shared {
             agent,
-            out: out_tx,
+            out: Mutex::new(Some(out_tx)),
             next_id: AtomicU64::new(1),
             waiting: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
@@ -415,8 +446,9 @@ impl AcpSession {
             thinking: AtomicBool::new(false),
         });
 
-        // The writer owns stdin; dropping every sender closes it, which is
-        // how `shutdown` asks the agent to exit.
+        // The writer owns stdin; `Shared::close_stdin` drops the sole sender,
+        // which drains queued frames and closes stdin (EOF) so the child can
+        // clean up subagents and background work before exiting.
         tokio::spawn(async move {
             while let Some(line) = out_rx.recv().await {
                 if stdin.write_all(line.as_bytes()).await.is_err()
@@ -426,6 +458,7 @@ impl AcpSession {
                     break;
                 }
             }
+            stdin.shutdown().await.ok();
         });
         tokio::spawn(read_stderr(stderr, shared.clone()));
         tokio::spawn(read_frames(stdout, shared.clone(), tx.clone()));
@@ -483,12 +516,16 @@ impl AcpSession {
             tracing::info!(target: "omatether::acp", agent, "turned allow_all off");
         }
 
+        let can_close = init
+            .pointer("/agentCapabilities/sessionCapabilities/close")
+            .is_some();
         let (models, current, model_switch) = model_catalog(&session);
         let mut this = Self {
             profile,
             shared,
             session_id: session_id.clone(),
             child,
+            can_close,
             models,
             model_switch,
             default_model: current.clone(),
@@ -1209,11 +1246,16 @@ impl Agent for AcpSession {
         self.shared.busy.load(Ordering::SeqCst)
     }
 
+    fn has_active_tools(&self) -> bool {
+        self.shared.has_active_tools()
+    }
+
     async fn prompt(&mut self, text: &str) -> Result<()> {
         if self.shared.busy.swap(true, Ordering::SeqCst) {
             bail!("a turn is already running — cancel it first");
         }
         self.shared.denied.store(false, Ordering::SeqCst);
+        self.shared.tools.lock().unwrap().clear();
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         self.shared
             .waiting
@@ -1291,9 +1333,7 @@ impl Agent for AcpSession {
     }
 
     async fn cancel(&mut self) -> Result<()> {
-        if !self.shared.busy.load(Ordering::SeqCst) {
-            return Ok(());
-        }
+        let was_busy = self.shared.busy.swap(false, Ordering::SeqCst);
         // The protocol requires open questions be answered `cancelled` once a
         // turn is called off.
         let questions: Vec<Question> = self
@@ -1304,6 +1344,11 @@ impl Agent for AcpSession {
             .drain()
             .map(|(_, q)| q)
             .collect();
+        let had_active_tools = self.shared.has_active_tools();
+        self.shared.tools.lock().unwrap().clear();
+        if !was_busy && questions.is_empty() && !had_active_tools {
+            return Ok(());
+        }
         for question in questions {
             let _ = self.shared.send(json!({
                 "jsonrpc": "2.0",
@@ -1318,17 +1363,46 @@ impl Agent for AcpSession {
                 *silenced = true;
             }
         }
-        self.shared.busy.store(false, Ordering::SeqCst);
         self.shared
             .notify("session/cancel", json!({"sessionId": self.session_id}))
     }
 
     async fn shutdown(&mut self) -> Result<()> {
         self.cancel().await.ok();
-        // Killed, not asked: the conversation is already on disk on the
-        // agent's side (that is what `session/resume` reads), and nothing an
-        // agent does between a cancel and its exit is worth waiting for.
-        self.child.kill().await.ok();
+        // Politely close the session (when supported — `agy acp` advertises
+        // `sessionCapabilities.close` and preserves disk state for resume) and
+        // close stdin so the child can tear down subagents/workspaces cleanly
+        // before falling back to SIGKILL.
+        if self.can_close {
+            let _ = self
+                .shared
+                .request(
+                    "session/close",
+                    json!({"sessionId": self.session_id}),
+                    SHUTDOWN_CLOSE_TIMEOUT,
+                )
+                .await;
+        }
+        self.shared.close_stdin();
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    target: "omatether::acp",
+                    agent = self.profile.name(),
+                    "waiting for exit: {e}"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "omatether::acp",
+                    agent = self.profile.name(),
+                    "did not exit in {}s, killing",
+                    SHUTDOWN_TIMEOUT.as_secs()
+                );
+                self.child.kill().await.ok();
+            }
+        }
         Ok(())
     }
 }
@@ -1449,7 +1523,7 @@ mod tests {
         (
             Arc::new(Shared {
                 agent: "opencode",
-                out,
+                out: Mutex::new(Some(out)),
                 next_id: AtomicU64::new(1),
                 waiting: Mutex::new(HashMap::new()),
                 questions: Mutex::new(HashMap::new()),
@@ -1923,5 +1997,124 @@ Available models:
         assert_eq!(Profile::for_agent("agy"), Some(Profile::Agy));
         assert_eq!(Profile::for_agent("crush"), None);
         assert_eq!(Profile::for_agent("omp"), None);
+    }
+
+    #[test]
+    fn close_stdin_drops_writer_sender_and_refuses_further_sends() {
+        let (s, mut rx) = shared();
+        s.send(json!({"ping": 1})).unwrap();
+        assert!(rx.try_recv().is_ok());
+        s.close_stdin();
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "dropping the sole sender closes stdin"
+        );
+        assert!(s.send(json!({"ping": 2})).is_err());
+    }
+
+    #[test]
+    fn active_tools_tracks_in_progress_until_terminal_status() {
+        let (s, _rx) = shared();
+        assert!(!s.has_active_tools());
+        handle_frame(
+            &s,
+            update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t1",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"command": "sleep 5"}
+            })),
+        );
+        assert!(s.has_active_tools());
+        handle_frame(
+            &s,
+            update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "t1",
+                "status": "completed"
+            })),
+        );
+        assert!(!s.has_active_tools());
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_closes_session_and_exits_on_stdin_eof() {
+        let dir = std::env::temp_dir().join(format!("om-acp-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("closed.txt");
+
+        // Minimal mock ACP child: records `session/close` and exits 0 on EOF.
+        let mut child = Command::new("python3")
+            .arg("-u")
+            .arg("-c")
+            .arg(
+                r#"
+import json, sys
+marker = sys.argv[1]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "session/close":
+        with open(marker, "w") as f:
+            f.write(msg["params"]["sessionId"])
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+with open(marker, "a") as f:
+    f.write(":eof")
+"#,
+            )
+            .arg(&marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (tx, _rx) = mpsc::channel(16);
+        let shared = Arc::new(Shared {
+            agent: "agy",
+            out: Mutex::new(Some(out_tx)),
+            next_id: AtomicU64::new(1),
+            waiting: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
+            busy: AtomicBool::new(false),
+            tools: Mutex::new(HashMap::new()),
+            stderr: Mutex::new(VecDeque::new()),
+            replaying: AtomicBool::new(false),
+            denied: AtomicBool::new(false),
+            thinking: AtomicBool::new(false),
+        });
+        tokio::spawn(async move {
+            while let Some(line) = out_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                    || stdin.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            stdin.shutdown().await.ok();
+        });
+        tokio::spawn(read_frames(stdout, shared.clone(), tx));
+
+        let mut session = AcpSession {
+            profile: Profile::Agy,
+            shared,
+            session_id: "ses_graceful".into(),
+            child,
+            can_close: true,
+            models: Vec::new(),
+            model_switch: ModelSwitch::None,
+            default_model: None,
+        };
+
+        session.shutdown().await.unwrap();
+        let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(recorded, "ses_graceful:eof");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

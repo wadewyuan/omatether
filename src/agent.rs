@@ -80,6 +80,13 @@ pub trait Agent: Send {
     /// True while a turn is in flight.
     fn is_busy(&self) -> bool;
 
+    /// True while a tool call reported by the agent has not reached a terminal
+    /// state (`completed`, `failed`, `cancelled`). Used so an unsolicited
+    /// async wakeup does not settle mid-tool.
+    fn has_active_tools(&self) -> bool {
+        false
+    }
+
     /// Ask the agent to exit, and wait for it briefly.
     async fn shutdown(&mut self) -> Result<()>;
 }
