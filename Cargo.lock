@@ -904,6 +904,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "if-addrs",
+ "libc",
  "qrcode",
  "rcgen",
  "reqwest",

@@ -436,6 +436,18 @@ that does not say why, hence the `enable` first.
 systemd path: through Homebrew that is the `bin/` symlink, which survives
 `brew upgrade`; the Cellar path behind it is versioned and does not.
 
+**`accept` can report a peer address that is not one, and tokio drops the
+connection for it.** First real Mac run (a company Mac with Netskope): every
+phone connection to the web page was reset right after its TLS hello, and
+the log said only `web accept: invalid input parameter`. That string is
+mio's `to_socket_addr` refusing a family that is neither `AF_INET` nor
+`AF_INET6`; mio has already closed the accepted socket by then, so nothing
+of ours ever saw it. `src/channel/listen.rs` accepts with a null address
+and reads the peer with `getpeername` instead, for web and MCP alike.
+**Unverified:** that `getpeername` answers on that Mac. If it does not,
+the warning now says `getpeername failed`, and the cause is below the
+socket API (the network agent), not here.
+
 **No `/etc/hostname` on macOS** — `core::hostname` falls back to `uname -n`
 (`name.local`), once, cached, and warmed in `Core::new` so the spawn never
 happens on the core's task. **The Tailscale CLI is inside the app bundle**

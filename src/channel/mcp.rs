@@ -203,6 +203,13 @@ impl Mcp {
     }
 
     async fn accept(self: Arc<Self>, listener: tokio::net::TcpListener) {
+        let listener = match super::listen::Listener::new(listener) {
+            Ok(listener) => listener,
+            Err(e) => {
+                tracing::warn!("mcp: cannot accept on this listener: {e}");
+                return;
+            }
+        };
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
