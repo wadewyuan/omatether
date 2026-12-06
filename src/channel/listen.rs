@@ -1,16 +1,14 @@
 //! Accepting TCP connections without trusting the address `accept(2)` reports.
 //!
-//! On a macOS machine with a corporate network agent (seen under Netskope),
-//! `accept` returns a working connection with a peer address whose family is
-//! neither IPv4 nor IPv6. mio, under tokio's `TcpListener::accept`, turns that
-//! into a bare `InvalidInput` ("invalid input parameter") and closes the
-//! connection it had just accepted, so every phone got a reset after its TLS
-//! hello and nothing in omatether ever saw the connection.
+//! macOS can hand `accept` a connection that is already shut down, with a
+//! peer address whose family is neither IPv4 nor IPv6. mio, under tokio's
+//! `TcpListener::accept`, reports that only as a bare `InvalidInput`
+//! ("invalid input parameter"), which names nothing.
 //!
 //! So the address is not asked of `accept` at all. It is read afterwards
-//! with `getpeername`, which answers from the connection itself. The
-//! allowlists need a real address, so a connection that cannot name its peer
-//! is still refused, but its error now says which call failed.
+//! with `getpeername`, and a failure there carries the OS's own error. The
+//! allowlists need a real address, so a connection that cannot name its
+//! peer is still refused.
 
 use std::io;
 use std::net::SocketAddr;
