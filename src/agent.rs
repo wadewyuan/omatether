@@ -116,6 +116,7 @@ pub const AGENTS: &[(&str, Backend)] = &[
     ("crush", Backend::Tmux),
     ("grok", Backend::Acp),
     ("copilot", Backend::Acp),
+    ("agy", Backend::Acp),
 ];
 
 /// The launcher the detached tier execs. Omarchy's, not ours: it holds each
@@ -291,7 +292,7 @@ pub fn gating_agents() -> Vec<&'static str> {
 /// Where [`Agent::models`] is what an agent volunteered on its own — Claude
 /// Code's handshake, which only exists while that session is up — this asks
 /// the CLI directly: `codex debug models`, `pi --list-models`, `opencode models`,
-/// `grok models`. Each is local and costs no API call, which is what makes a
+/// `grok models`, `agy models`. Each is local and costs no API call, which is what makes a
 /// list possible before the first turn or after a `/new`. Claude Code and
 /// copilot have no such command, so their answer is how to get one; the error
 /// is worded that way because it is shown to the person who asked.
@@ -395,7 +396,7 @@ mod tests {
         // Gemini Code Assist for individuals", gemini 0.68.0 over ACP), and
         // Omarchy itself maps the name to Antigravity.
         for name in [
-            "pi", "omp", "opencode", "claude", "codex", "crush", "grok", "copilot",
+            "pi", "omp", "opencode", "claude", "codex", "crush", "grok", "copilot", "agy",
         ] {
             assert!(backend_for(name).is_some(), "{name} has no backend");
         }
@@ -426,7 +427,9 @@ mod tests {
                 None => assert!(omarchy),
             }
         }
-        for name in ["claude", "codex", "pi", "opencode", "grok", "copilot"] {
+        for name in [
+            "claude", "codex", "pi", "opencode", "grok", "copilot", "agy",
+        ] {
             assert!(available(name), "{name}");
             assert!(unavailable_reason(name).is_none(), "{name}");
         }
@@ -455,7 +458,9 @@ mod tests {
     fn only_the_agents_omatether_spawns_itself_can_be_told_a_model() {
         // The ones with a command line of our own making. The detached tier
         // runs through omarchy-agent, which has nowhere to put one.
-        for name in ["claude", "codex", "pi", "opencode", "grok", "copilot"] {
+        for name in [
+            "claude", "codex", "pi", "opencode", "grok", "copilot", "agy",
+        ] {
             assert!(takes_model(name), "{name} takes a model");
         }
         for name in ["omp", "crush"] {
@@ -483,7 +488,11 @@ mod tests {
         assert_eq!(backend_for("opencode"), Some(Backend::Acp));
         assert_eq!(backend_for("copilot"), Some(Backend::Acp));
         assert_eq!(backend_for("grok"), Some(Backend::Acp));
-        assert_eq!(gating_agents(), ["claude", "opencode", "grok", "copilot"]);
+        assert_eq!(backend_for("agy"), Some(Backend::Acp));
+        assert_eq!(
+            gating_agents(),
+            ["claude", "opencode", "grok", "copilot", "agy"]
+        );
         for name in gating_agents() {
             assert!(gates(name), "{name}");
         }

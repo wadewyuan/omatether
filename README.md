@@ -46,7 +46,7 @@ you want reachable, turn on *Prevent automatic sleeping when the display is
 off* (on power adapter) in System Settings → Battery → Options.
 
 You need at least one agent CLI on the machine (`claude`, `codex`, `pi`,
-`opencode`, `grok` or `copilot`), plus `node` if you want iMessage and
+`opencode`, `grok`, `copilot` or `agy`), plus `node` if you want iMessage and
 [Tailscale](https://tailscale.com) if you want MCP.
 
 The agent a new thread starts on is `OMATETHER_AGENT` if you set it, else
@@ -92,7 +92,7 @@ message rather than being cut.
 | `/task` | The next message starts another task alongside this one |
 | `/tasks` | List tasks. Tap one in Telegram, or reply with its number |
 | `/cd <path>` | Change the working directory (starts a fresh session) |
-| `/agent <name>` | Switch agent: claude, codex, pi, opencode, copilot, omp, crush, grok. Switching back resumes that agent's conversation |
+| `/agent <name>` | Switch agent: claude, codex, pi, opencode, copilot, omp, crush, grok, agy. Switching back resumes that agent's conversation |
 | `/handoff <name> [what to do]` | Pass the task to another agent with what has happened so far, and start it working |
 | `/model [name]` | List models, or switch without losing the conversation |
 | `/status` | Agent, model, directory, and whether a turn is running |
@@ -144,27 +144,27 @@ like review. Use `/auto off` in a thread to be asked before the agent runs a
 command, edits a file or deletes one. On Telegram you get Allow / Deny
 buttons; on iMessage you reply `/allow` or `/deny`.
 
-Only Claude, opencode, Copilot and Grok can be asked at all:
+Only Claude, opencode, Copilot, Grok and Antigravity (`agy`) can be asked at all:
 
 | Agent | Streams replies | Can ask before a tool call | Model choice |
 |---|---|---|---|
 | `claude` | yes | **yes** | yes |
-| `opencode`, `copilot`, `grok` | yes | **yes** | yes |
+| `opencode`, `copilot`, `grok`, `agy` | yes | **yes** | yes |
 | `codex` | yes | no | yes |
 | `pi` | yes | no | yes |
 | omp, crush (Omarchy only) | no | no | no |
 
-opencode, Copilot and Grok are driven over the
+opencode, Copilot, Grok and Antigravity are driven over the
 [Agent Client Protocol](https://agentclientprotocol.com) (`opencode acp`,
-`copilot --acp`, `grok agent --no-leader stdio`). omatether turns opencode's
+`copilot --acp`, `grok agent --no-leader stdio`, `agy acp`). omatether turns opencode's
 asking on for every tool; a rule in opencode's own config that allows a tool
 still wins. Copilot asks the way it does in a terminal: commands it judges
 read-only, like `ls`, run without a question, and a command you told it to
-always allow stays allowed. Grok starts in ask mode, so a file write is a
-question. `/deny <why>` refuses the call, but ACP has no way to pass the *why*
+always allow stays allowed. Grok starts in ask mode, and agy in its default
+mode, so a file write is a question on both. `/deny <why>` refuses the call, but ACP has no way to pass the *why*
 along, and
 opencode treats a refusal as the end of the turn. Copilot needs `copilot login`
-run once on the machine first; Grok needs to be logged in the same way.
+run once on the machine first; Grok and agy need to be logged in the same way.
 
 > **Codex, Pi, omp and crush run their tools as they decide, and omatether
 > cannot stop them.** Switching to one is one `/agent` away for anyone on the

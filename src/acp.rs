@@ -88,6 +88,13 @@ pub enum Profile {
     /// top-level `grok --rules` does not reach this process. `--no-leader`
     /// keeps a chat turn off a desktop leader that is already running.
     Grok,
+    /// `agy acp` (Antigravity). Starts in mode `default`, which asks before
+    /// edits and commands — so no mode is set, and
+    /// `--dangerously-skip-permissions` is never passed. The brief is
+    /// `_meta.antigravity.systemPrompt.append` on `session/new`, which its
+    /// `initialize` advertises; a bare `_meta.systemPrompt` or `_meta.rules`
+    /// is accepted and ignored (agy 1.5.25, checked with a marker word).
+    Agy,
 }
 
 impl Profile {
@@ -96,6 +103,7 @@ impl Profile {
             "opencode" => Some(Profile::Opencode),
             "copilot" => Some(Profile::Copilot),
             "grok" => Some(Profile::Grok),
+            "agy" => Some(Profile::Agy),
             _ => None,
         }
     }
@@ -105,6 +113,7 @@ impl Profile {
             Profile::Opencode => "opencode",
             Profile::Copilot => "copilot",
             Profile::Grok => "grok",
+            Profile::Agy => "agy",
         }
     }
 
@@ -114,6 +123,8 @@ impl Profile {
             Profile::Copilot => ("copilot", &["--acp"]),
             // Ask mode is the unset default. Never add `--always-approve`.
             Profile::Grok => ("grok", &["agent", "--no-leader", "stdio"]),
+            // Asks in its default mode. Never add `--dangerously-skip-permissions`.
+            Profile::Agy => ("agy", &["acp"]),
         }
     }
 
@@ -147,7 +158,18 @@ impl Profile {
             }
             // No env. `GROK_CONFIG` cannot carry rules or a permission mode,
             // and nothing found in the environment turns ask mode off.
-            Profile::Grok => {}
+            Profile::Grok | Profile::Agy => {}
+        }
+    }
+
+    /// The `_meta` that carries the brief on `session/new`, for an agent
+    /// whose brief is not a file. Appends to the system prompt in both cases;
+    /// neither agent's "replace the prompt" field is used.
+    fn brief_meta(self, brief: &str) -> Option<Value> {
+        match self {
+            Profile::Grok => Some(json!({"rules": brief})),
+            Profile::Agy => Some(json!({"antigravity": {"systemPrompt": {"append": brief}}})),
+            Profile::Opencode | Profile::Copilot => None,
         }
     }
 
@@ -167,7 +189,7 @@ impl Profile {
                 ".github/instructions/omatether.instructions.md",
                 format!("---\napplyTo: \"**\"\n---\n{brief}"),
             )),
-            Profile::Grok => None,
+            Profile::Grok | Profile::Agy => None,
         }
     }
 }
@@ -424,15 +446,19 @@ impl AcpSession {
             .with_context(|| format!("{agent} did not start an ACP session"))?;
 
         let cwd = config.cwd.to_string_lossy().to_string();
-        // A file brief is already on the process. Grok's is `_meta.rules`,
-        // and only on the session that is being created.
-        let rules = if profile.brief_is_a_file() {
+        // A file brief is already on the process. Grok's and agy's ride in
+        // `_meta`, and only on the session that is being created.
+        let meta = if profile.brief_is_a_file() {
             None
         } else {
-            config.brief.as_deref().filter(|text| !text.is_empty())
+            config
+                .brief
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .and_then(|brief| profile.brief_meta(brief))
         };
         let (session_id, session, resumed) =
-            open_session(&shared, &init, &cwd, config.session_id.as_deref(), rules)
+            open_session(&shared, &init, &cwd, config.session_id.as_deref(), meta)
                 .await
                 .map_err(|e| anyhow!("{agent}: {e:#}{}", login_hint(&init, &e)))?;
 
@@ -551,7 +577,7 @@ async fn open_session(
     init: &Value,
     cwd: &str,
     resume: Option<&str>,
-    rules: Option<&str>,
+    meta: Option<Value>,
 ) -> Result<(String, Value, std::result::Result<(), String>)> {
     let caps = init.get("agentCapabilities");
     let can_resume = caps
@@ -592,7 +618,7 @@ async fn open_session(
     let reply = shared
         .request(
             "session/new",
-            new_session_params(cwd, rules),
+            new_session_params(cwd, meta),
             STARTUP_TIMEOUT,
         )
         .await?;
@@ -609,14 +635,15 @@ fn resume_session_params(id: &str, cwd: &str) -> Value {
     json!({"sessionId": id, "cwd": cwd, "mcpServers": []})
 }
 
-/// `session/new`. `rules`, when set, is grok's `_meta.rules`: extra rules
+/// `session/new`. `meta`, when set, is the brief as [`Profile::brief_meta`]
+/// spells it for this agent — for grok `_meta.rules`: extra rules
 /// appended to the system prompt. Nothing else goes in `_meta` — `yoloMode`
 /// and `autoMode` would approve tools without asking, and
 /// `systemPromptOverride` would replace the prompt instead of appending.
-fn new_session_params(cwd: &str, rules: Option<&str>) -> Value {
+fn new_session_params(cwd: &str, meta: Option<Value>) -> Value {
     let mut params = json!({"cwd": cwd, "mcpServers": []});
-    if let Some(rules) = rules {
-        params["_meta"] = json!({"rules": rules});
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
     }
     params
 }
@@ -1341,6 +1368,23 @@ pub async fn list_models(profile: Profile, cwd: &Path) -> Result<Vec<String>> {
             }
             Ok(parse_grok_models(&String::from_utf8_lossy(&output.stdout)))
         }
+        Profile::Agy => {
+            let mut command = Command::new("agy");
+            command.arg("models").current_dir(cwd).kill_on_drop(true);
+            let output = match tokio::time::timeout(Duration::from_secs(20), command.output()).await
+            {
+                Ok(output) => output.context("running `agy models`")?,
+                Err(_) => bail!("`agy models` did not answer within 20s"),
+            };
+            if !output.status.success() {
+                bail!(
+                    "`agy models` exited {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Ok(parse_agy_models(&String::from_utf8_lossy(&output.stdout)))
+        }
         Profile::Copilot => bail!(
             "copilot's model list comes with a live session — send it a message \
              first, and /model will show it"
@@ -1355,6 +1399,19 @@ pub fn parse_model_lines(out: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|line| line.contains('/') && !line.contains(char::is_whitespace))
         .map(String::from)
+        .collect()
+}
+
+/// `agy models`: `<id>\t<display name>` per line, after a "Fetching…" line.
+/// Every id it lists is one `session/set_config_option` takes — the effort
+/// suffix (`claude-opus-5-5-high`) as well as the base the session reports.
+pub fn parse_agy_models(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| {
+            let (id, _name) = line.split_once('\t')?;
+            let id = id.trim();
+            (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
+        })
         .collect()
 }
 
@@ -1744,6 +1801,18 @@ mod tests {
     }
 
     #[test]
+    fn agy_model_lines_keep_the_id_and_drop_the_prose() {
+        // Captured from `agy models` on agy 1.5.25.
+        let out = "Fetching available models...\n\
+gemini-4-neon-high\tGemini 4 Neon (High)\n\
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n";
+        assert_eq!(
+            parse_agy_models(out),
+            ["gemini-4-neon-high", "claude-opus-5-5-low"]
+        );
+    }
+
+    #[test]
     fn grok_model_lines_keep_the_id_and_drop_the_prose() {
         // Captured from `grok models` on grok 1.0.92, plus the mise line that
         // lands on stdout ahead of it.
@@ -1777,7 +1846,7 @@ Available models:
 
     #[test]
     fn grok_rules_ride_on_session_new_and_nowhere_else() {
-        let params = new_session_params("/w", Some("Be brief."));
+        let params = new_session_params("/w", Profile::Grok.brief_meta("Be brief."));
         assert_eq!(params["cwd"], "/w");
         assert_eq!(params["mcpServers"], json!([]));
         assert_eq!(params["_meta"]["rules"], "Be brief.");
@@ -1786,6 +1855,15 @@ Available models:
         assert!(params["_meta"].get("systemPromptOverride").is_none());
 
         assert!(new_session_params("/w", None).get("_meta").is_none());
+
+        // agy reads only its own namespace; `_meta.rules` and a bare
+        // `_meta.systemPrompt` were accepted and ignored (agy 1.5.25).
+        let agy = new_session_params("/w", Profile::Agy.brief_meta("Be brief."));
+        assert_eq!(
+            agy["_meta"]["antigravity"]["systemPrompt"]["append"],
+            "Be brief."
+        );
+        assert!(agy["_meta"].get("rules").is_none());
 
         let resume = resume_session_params("ses", "/w");
         assert_eq!(resume["sessionId"], "ses");
@@ -1798,7 +1876,12 @@ Available models:
     #[tokio::test]
     #[ignore = "runs opencode, copilot and grok; spends a model turn on each"]
     async fn live_brief_is_obeyed() {
-        for profile in [Profile::Opencode, Profile::Copilot, Profile::Grok] {
+        for profile in [
+            Profile::Opencode,
+            Profile::Copilot,
+            Profile::Grok,
+            Profile::Agy,
+        ] {
             let (mut session, mut events) = AcpSession::spawn(Config {
                 profile,
                 cwd: std::env::temp_dir(),
@@ -1832,6 +1915,7 @@ Available models:
         assert_eq!(Profile::for_agent("opencode"), Some(Profile::Opencode));
         assert_eq!(Profile::for_agent("copilot"), Some(Profile::Copilot));
         assert_eq!(Profile::for_agent("grok"), Some(Profile::Grok));
+        assert_eq!(Profile::for_agent("agy"), Some(Profile::Agy));
         assert_eq!(Profile::for_agent("crush"), None);
         assert_eq!(Profile::for_agent("omp"), None);
     }

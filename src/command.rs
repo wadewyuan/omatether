@@ -163,7 +163,7 @@ see each one in the reply as it happens. /auto off puts the gate \
 back for this thread — Allow/Deny before every command, edit and delete.
 
 Not every agent can be gated at all, even with /auto off:
-  claude, opencode, grok, copilot
+  claude, opencode, grok, copilot, agy
                can ask you before commands, edits and deletes
   codex        approves its own tools inside a sandbox
   pi           runs and approves its own tools

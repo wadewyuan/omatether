@@ -302,6 +302,21 @@ resume (`session/resume` with `sessionId`, `cwd`, `mcpServers`, no `_meta`)
 succeeded on 1.0.92 and did not replay the transcript; the reply carried
 `models` and `configOptions` again.
 
+**agy (Antigravity) is `agy acp`**, verified on 1.5.25 by speaking ACP to it
+directly and through `omatether repl --agent agy`. Its default mode asks:
+a shell write raised `session/request_permission` with options `allow` /
+`deny`, and a deny left the file unwritten and finished the turn normally,
+as on copilot. Do not pass `--dangerously-skip-permissions` or set a mode.
+The brief goes in `_meta.antigravity.systemPrompt.append` on `session/new`
+(advertised in `initialize`'s `_meta.antigravity.systemPrompt.append: true`).
+A bare `_meta.systemPrompt` (string or `{append}`) and `_meta.rules` are
+accepted and silently ignored, and only the namespaced one made the reply
+carry the marker word. The model is `configOptions` id `model`. Base ids
+(`claude-opus-5-5`) and the effort-suffixed ids from `agy models`
+(`claude-opus-5-5-high`) are both accepted, and an unknown id is `-32602
+Unknown model ID`. `session/resume` works. **Unverified:** agy from a real
+chat thread.
+
 **The brief is a file for opencode and copilot.** ACP has no system-prompt
 field. It is written under
 `$XDG_STATE_HOME/omatether/brief/<sha256 prefix>/<agent>/` (0700/0600), and
