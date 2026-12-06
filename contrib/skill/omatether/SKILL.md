@@ -1,6 +1,6 @@
 ---
 name: omatether
-description: Manage the omatether chat you are being driven from — start a separate task that runs alongside this one, list the chat's tasks, move the chat to another task, list the agents on this machine, hand this task to another coding agent (claude, codex, pi, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "start a task to look into X", "switch to the other task", "which agents do you have", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
+description: Manage the omatether chat you are being driven from — start a separate task that runs alongside this one, list the chat's tasks, move the chat to another task, change this task's working directory, list the agents on this machine, hand this task to another coding agent (claude, codex, pi, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "start a task to look into X", "switch to the other task", "cd to ~/src/foo", "work in ~/src/foo", "which agents do you have", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
 ---
 
 # omatether — acting on the chat you are in
@@ -42,6 +42,15 @@ Moves the chat to task `n`: the person's next message goes there instead of to
 you. Only do this when they ask to switch.
 
 ```bash
+omatether cd <path>
+```
+Changes **this** task's working directory and starts a fresh session there.
+Because the new session will not have this conversation, only do this when the
+person asks to change directories. It waits until your current turn ends, so
+when it answers "Queued", finish with a short reply confirming the move — this
+session ends after that reply. The person can call it off with /stop.
+
+```bash
 omatether send "<message>"
 omatether send --file <path> "<optional caption>"
 ```
@@ -71,13 +80,13 @@ The person can call it off with /stop.
 
 ## What is not here, on purpose
 
-There is no command to approve tool calls, change approval mode, change
-directory or reset the session. Those stay with the person (`/auto`, `/allow`,
-`/deny`, `/cd`, `/new` in the chat). If asked, tell them which slash command
-to send.
+There is no command to approve tool calls, change approval mode, or reset the
+session. Those stay with the person (`/auto`, `/allow`, `/deny`, `/new` in the
+chat). If asked, tell them which slash command to send.
 
 ## Errors
 
 A refusal exits non-zero with the reason on stderr — an unknown agent, the
-agent that already has the task, a task number that does not exist, or
-omatether not running. Report it in a sentence; do not retry blindly.
+agent that already has the task, a task number that does not exist, a path
+that is not a directory (or already the working directory), or omatether not
+running. Report it in a sentence; do not retry blindly.

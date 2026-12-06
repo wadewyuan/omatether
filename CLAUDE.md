@@ -1076,8 +1076,10 @@ focus; `task switch` does.
 
 **Not on the socket, on purpose:** `/auto`, `/allow`, `/deny` (an agent that
 could approve its own tool calls removes the only gate, and a prompt-injected
-one would use it), and `/cd`, `/new`, which drop the conversation asking. The
-`Op` enum is the allowlist, and a test checks those names do not parse.
+one would use it), and `/new`, which wipes the conversation and journal of the
+session asking. The `Op` enum is the allowlist, and a test checks those names do
+not parse. `/cd` is on the socket and defers to the end of the turn like `agent`
+and `handoff`, so the agent finishes its reply before its session drops.
 
 Agents learn the commands from the skill alone; the brief does not mention
 them (the owner's call — setup installs the skill, so a second copy in every

@@ -123,10 +123,20 @@ enum Mode {
         thread: Option<String>,
     },
 
-    /// The skill that teaches agents `task`, `agent` and `handoff`.
+    /// The skill that teaches agents `task`, `cd`, `agent`, `handoff` and `send`.
     Skill {
         #[command(subcommand)]
         action: SkillAction,
+    },
+
+    /// Change this task's working directory, when the running turn ends
+    /// (starts a fresh session).
+    Cd {
+        /// The directory to work in.
+        path: String,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
     },
 
     /// Switch this task to another agent, when the running turn ends.
@@ -402,6 +412,23 @@ async fn run(args: Args) -> Result<()> {
         Mode::Skill {
             action: SkillAction::Install,
         } => skill::install(&dirs_data_home()),
+        Mode::Cd { path, thread } => {
+            // Absolute here: a relative path means the caller's directory,
+            // which the service cannot know. Leave ~/… and ~ for the service
+            // to expand against HOME.
+            let trimmed = path.trim();
+            let path = if trimmed.is_empty() || trimmed == "~" || trimmed.starts_with("~/") {
+                trimmed.to_string()
+            } else {
+                let p = PathBuf::from(trimmed);
+                std::path::absolute(&p)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            let op = control::Op::Cd { path };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
         Mode::Task { action, thread } => {
             let op = match action {
                 TaskAction::List => control::Op::TaskList,

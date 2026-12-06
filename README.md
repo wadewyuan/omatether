@@ -125,18 +125,18 @@ a task's message (swipe it, or tap and hold, then Reply) sends your message to
 that task and switches to it.
 
 **Or just ask the agent.** "Spin this off as its own task", "switch to the
-other task", "give this to codex": the agent can do these itself with
-`omatether task new|list|switch`, `omatether agent list`, `omatether
+other task", "work in `~/src/foo`", "give this to codex": the agent can do these itself with
+`omatether task new|list|switch`, `omatether cd`, `omatether agent list`, `omatether
 handoff`, `omatether agent` and `omatether send`, which talk to the running
 service over a private socket. `send` reaches you right away, mid-turn or
 when a background job it started finishes, and only in the chat the agent is
 working for. Agents learn these from a skill that `omatether setup`
 installs into `~/.agents/skills` (read by every agent but Claude Code) and
 `~/.claude/skills`; `omatether skill install` does just that step. A new task started this way runs
-alongside, and the chat stays where it was. A handoff or agent switch waits
-for the agent's own turn to end, and `/stop` calls it off. Approving tool
-calls (`/auto`, `/allow`, `/deny`), `/cd` and `/new` are not on offer: those
-stay with you.
+alongside, and the chat stays where it was. A handoff, agent switch or
+directory change waits for the agent's own turn to end, and `/stop` calls it
+off. Approving tool calls (`/auto`, `/allow`, `/deny`) and `/new` are not on
+offer: those stay with you.
 
 Anything else goes to the agent as typed, including its own slash commands,
 so `/review` works.

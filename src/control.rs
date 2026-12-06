@@ -14,8 +14,8 @@
 //!
 //! Deliberately missing: `/auto`, `/allow`, `/deny`. An agent that could
 //! approve its own tool calls would remove the one gate a person has over it,
-//! and a prompt-injected one would be glad of it. `/cd` and `/new` are out
-//! too, for now: both drop the conversation that is asking.
+//! and a prompt-injected one would be glad of it. `/new` is out too, for
+//! now: it wipes the conversation and journal of the session that is asking.
 //!
 //! One JSON object per line each way, one request per connection.
 
@@ -53,6 +53,9 @@ pub enum Op {
     },
     /// Point the chat at task `number`, so the person's next message goes there.
     TaskSwitch { number: u32 },
+    /// Change this task's working directory (starts a fresh session), once
+    /// the running turn ends.
+    Cd { path: String },
     /// The agents this machine can run, and which of them can ask first.
     AgentList,
     /// Switch this task's agent, once the running turn ends.
@@ -240,11 +243,20 @@ mod tests {
                 title: None
             }
         );
+
+        let cd: Request =
+            serde_json::from_str(r#"{"thread":"telegram:1","op":"cd","path":"/tmp"}"#).unwrap();
+        assert_eq!(
+            cd.op,
+            Op::Cd {
+                path: "/tmp".into()
+            }
+        );
     }
 
     #[test]
     fn nothing_that_approves_tools_parses() {
-        for op in ["auto", "allow", "deny", "cd", "new"] {
+        for op in ["auto", "allow", "deny", "new"] {
             let line = format!(r#"{{"thread":"telegram:1","op":"{op}"}}"#);
             assert!(serde_json::from_str::<Request>(&line).is_err(), "{op}");
         }

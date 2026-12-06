@@ -231,9 +231,9 @@ pub struct Core {
     /// in `OMATETHER_THREAD`. A key cannot be parsed back from its spelling
     /// (`mcp:a:b` is ambiguous), and only a spawned agent has the variable.
     spawned: HashMap<String, ThreadKey>,
-    /// A switch or handoff an agent asked for during its own turn, run when
-    /// that turn ends: carrying it out at once would kill the process that
-    /// is still asking.
+    /// A switch, handoff or directory change an agent asked for during its own
+    /// turn, run when that turn ends: carrying it out at once would kill the
+    /// process that is still asking.
     deferred: HashMap<ThreadKey, Vec<control::Op>>,
     agent_tx: mpsc::Sender<(ThreadKey, AgentEvent)>,
     agent_rx: mpsc::Receiver<(ThreadKey, AgentEvent)>,
@@ -2704,6 +2704,51 @@ impl Core {
                 )))
             }
 
+            Op::Cd { path } => {
+                let path = path.trim();
+                if path.is_empty() {
+                    return Ok(Reply::err("say which directory to change to"));
+                }
+                let current_cwd = PathBuf::from(&self.state(key)?.cwd);
+                let mut expanded = expand_home(path);
+                if expanded.is_relative() {
+                    expanded = current_cwd.join(expanded);
+                }
+                expanded = std::path::absolute(&expanded).unwrap_or(expanded);
+                if !expanded.is_dir() {
+                    return Ok(Reply::err(format!(
+                        "not a directory: {}",
+                        expanded.display()
+                    )));
+                }
+                let same = expanded == current_cwd
+                    || expanded
+                        .canonicalize()
+                        .ok()
+                        .zip(current_cwd.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b);
+                if same {
+                    return Ok(Reply::err(format!(
+                        "already working in {}",
+                        current_cwd.display()
+                    )));
+                }
+                let target = expanded.to_string_lossy().to_string();
+                let what = format!("changing directory to {target}");
+                let op = Op::Cd { path: target };
+                if self.threads.get(key).is_some_and(|t| t.turn_running)
+                    || self.wakeups.contains_key(key)
+                {
+                    self.deferred.entry(key.clone()).or_default().push(op);
+                    return Ok(Reply::ok(format!(
+                        "Queued: {what} when this turn ends (new session). Finish your \
+                         reply now; this session ends after it. /stop calls it off."
+                    )));
+                }
+                self.control_switch(key, op).await?;
+                Ok(Reply::ok(format!("Done: {what}.")))
+            }
+
             Op::AgentList => {
                 let current = self.state(key)?.agent;
                 let lines: Vec<String> = agent::available_agents()
@@ -2804,6 +2849,7 @@ impl Core {
         match op {
             control::Op::Agent { name } => self.on_agent(key, &name).await,
             control::Op::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await,
+            control::Op::Cd { path } => self.on_cd(key, &path).await,
             _ => Ok(()),
         }
     }
@@ -3301,6 +3347,11 @@ fn model_label(state: &crate::store::ThreadState) -> &str {
 }
 
 fn expand_home(path: &str) -> PathBuf {
+    if path == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(path));
+    }
     match path.strip_prefix("~/") {
         Some(rest) => match std::env::var_os("HOME") {
             Some(home) => PathBuf::from(home).join(rest),
@@ -5549,6 +5600,7 @@ mod tests {
     #[test]
     fn home_is_expanded_only_at_the_start() {
         std::env::set_var("HOME", "/home/test");
+        assert_eq!(expand_home("~"), PathBuf::from("/home/test"));
         assert_eq!(expand_home("~/src/x"), PathBuf::from("/home/test/src/x"));
         assert_eq!(expand_home("/abs/path"), PathBuf::from("/abs/path"));
         assert_eq!(expand_home("a/~/b"), PathBuf::from("a/~/b"));
@@ -6351,6 +6403,135 @@ mod tests {
         assert!(refused.text.starts_with("won't send"), "{}", refused.text);
         settle().await;
         assert!(channel.files().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cd_mid_turn_waits_for_turn_end_and_stop_calls_it_off() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-cd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let next = dir.join("other");
+        let second = dir.join("second");
+        std::fs::create_dir_all(&next).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let file = dir.join("not-a-dir.txt");
+        std::fs::write(&file, "hi").unwrap();
+
+        let channel = CountingChannel::write_only();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+        let initial_cwd = core.state(&key).unwrap().cwd;
+
+        // Refusals: empty, missing, file, same directory.
+        let empty = ctl(&mut core, &key, control::Op::Cd { path: "  ".into() }).await;
+        assert!(!empty.ok, "{}", empty.text);
+        let missing = ctl(
+            &mut core,
+            &key,
+            control::Op::Cd {
+                path: dir.join("nope").to_string_lossy().into(),
+            },
+        )
+        .await;
+        assert!(
+            !missing.ok && missing.text.contains("not a directory"),
+            "{}",
+            missing.text
+        );
+        let not_dir = ctl(
+            &mut core,
+            &key,
+            control::Op::Cd {
+                path: file.to_string_lossy().into(),
+            },
+        )
+        .await;
+        assert!(
+            !not_dir.ok && not_dir.text.contains("not a directory"),
+            "{}",
+            not_dir.text
+        );
+        let same = ctl(
+            &mut core,
+            &key,
+            control::Op::Cd {
+                path: initial_cwd.clone(),
+            },
+        )
+        .await;
+        assert!(
+            !same.ok && same.text.contains("already working in"),
+            "{}",
+            same.text
+        );
+
+        // Mid-turn cd is queued until the turn ends.
+        stub_session(&mut core, &key);
+        core.on_prompt(&key, "switch to other").await.unwrap();
+        let queued = ctl(
+            &mut core,
+            &key,
+            control::Op::Cd {
+                path: next.to_string_lossy().into(),
+            },
+        )
+        .await;
+        assert!(
+            queued.ok && queued.text.starts_with("Queued"),
+            "{}",
+            queued.text
+        );
+        assert_eq!(
+            core.state(&key).unwrap().cwd,
+            initial_cwd,
+            "not while it runs"
+        );
+
+        core.on_agent_event(
+            &key,
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(core.state(&key).unwrap().cwd, next.to_string_lossy());
+        assert!(core.state(&key).unwrap().session_id.is_none());
+        assert!(!core.threads.contains_key(&key), "old session dropped");
+        assert!(core.deferred.is_empty());
+
+        // /stop calls off a queued cd.
+        stub_session(&mut core, &key);
+        core.on_prompt(&key, "switch to second").await.unwrap();
+        let queued = ctl(
+            &mut core,
+            &key,
+            control::Op::Cd {
+                path: second.to_string_lossy().into(),
+            },
+        )
+        .await;
+        assert!(
+            queued.ok && queued.text.starts_with("Queued"),
+            "{}",
+            queued.text
+        );
+        core.on_stop(&key).await.unwrap();
+        assert!(core.deferred.is_empty());
+        assert_eq!(core.state(&key).unwrap().cwd, next.to_string_lossy());
+
+        // Idle cd runs immediately.
+        let done = ctl(
+            &mut core,
+            &key,
+            control::Op::Cd {
+                path: second.to_string_lossy().into(),
+            },
+        )
+        .await;
+        assert!(done.ok && done.text.starts_with("Done"), "{}", done.text);
+        assert_eq!(core.state(&key).unwrap().cwd, second.to_string_lossy());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 
