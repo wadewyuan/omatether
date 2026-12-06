@@ -1638,6 +1638,14 @@ impl Core {
     /// Both tasks post into the same chat — a task is not a Telegram topic —
     /// so the name is the only thing that keeps their replies apart. A chat
     /// with one task is unlabeled, which is what every chat was before tasks.
+    ///
+    /// So is main, while it is where you are and nothing else is going on.
+    /// Tasks are never closed, so a side task from a fortnight ago would
+    /// otherwise put "[1] main" over every reply for good, in a chat that to
+    /// the person holding the phone has one conversation in it. The heading
+    /// earns its line when replies can interleave — another task running or
+    /// waiting on a question — or when focus is elsewhere; a side task keeps
+    /// its own heading always, since that is what says you are not in main.
     fn label(&mut self, key: &ThreadKey, job: OutJob) -> OutJob {
         let bare = match &job {
             OutJob::Turn(text) | OutJob::Seal(text) | OutJob::Say(text) => text.clone(),
@@ -1645,7 +1653,7 @@ impl Core {
             OutJob::Settle { verdict, .. } => verdict.clone(),
             _ => return job,
         };
-        if !self.chat_is_labeled(key) {
+        if !self.chat_is_labeled(key) || self.main_needs_no_heading(key) {
             return job;
         }
         let titled = prefix_title(&self.task_heading(key), &bare);
@@ -2309,6 +2317,27 @@ impl Core {
             .into_iter()
             .map(|stored| key_from_stored(platform, &stored))
             .collect()
+    }
+
+    /// Main, in focus, with every other task in the chat quiet.
+    fn main_needs_no_heading(&self, key: &ThreadKey) -> bool {
+        if key.task_id.is_some() {
+            return false;
+        }
+        if self.focused_key(&key.platform()).ok().as_ref() != Some(key) {
+            return false;
+        }
+        !self
+            .chat_thread_keys(&key.platform())
+            .iter()
+            .filter(|other| *other != key)
+            .any(|other| {
+                self.held.contains_key(other)
+                    || self
+                        .threads
+                        .get(other)
+                        .is_some_and(|t| t.turn_running || t.pending.is_some())
+            })
     }
 
     fn chat_is_labeled(&mut self, key: &ThreadKey) -> bool {
@@ -5590,8 +5619,31 @@ mod tests {
             "{messages:?}"
         );
         assert!(
-            messages.contains(&"[1] main\nand here".to_string()),
-            "the task in focus needs no directions: {messages:?}"
+            messages.contains(&"and here".to_string()),
+            "main, in focus, with the other task quiet, needs no heading: {messages:?}"
+        );
+
+        // Once the other task has something going, main's replies can
+        // interleave with its, and get their heading back.
+        let now = tokio::time::Instant::now();
+        core.held.insert(
+            task.clone(),
+            Held {
+                parts: vec!["go".into()],
+                files: Vec::new(),
+                due: now + Duration::from_secs(60),
+                limit: now + Duration::from_secs(60),
+            },
+        );
+        core.say(&key, "busy elsewhere").unwrap();
+        core.held.remove(&task);
+        settle().await;
+        assert!(
+            channel
+                .messages()
+                .contains(&"[1] main\nbusy elsewhere".to_string()),
+            "{:?}",
+            channel.messages()
         );
 
         // A channel where replying does nothing is not told to reply.
