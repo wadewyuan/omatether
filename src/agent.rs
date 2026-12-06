@@ -331,6 +331,15 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
     if let Some(reason) = unavailable_reason(&config.agent) {
         bail!("{reason}");
     }
+    // A missing directory fails the spawn with ENOENT, which every adapter
+    // reports as "is it on PATH?" — on a Mac with `claude` sitting right
+    // there in ~/.local/bin. Name the directory instead.
+    if !config.cwd.is_dir() {
+        bail!(
+            "the working directory {} does not exist — create it, or `/cd` to one that does",
+            config.cwd.display()
+        );
+    }
     let backend = backend_for(&config.agent).expect("checked just above");
 
     match backend {
@@ -483,6 +492,23 @@ mod tests {
             assert!(!takes_model(name), "{name} has no way to be told one");
         }
         assert!(!takes_model("emacs"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_working_directory_is_named_not_blamed_on_path() {
+        let cwd = std::env::temp_dir().join(format!("omatether-gone-{}", std::process::id()));
+        let config = SpawnConfig {
+            agent: "claude".into(),
+            cwd: cwd.clone(),
+            session_id: None,
+            model: None,
+            label: "t".into(),
+            brief: None,
+            env: Vec::new(),
+        };
+        let e = spawn(config).await.err().expect("no such directory");
+        assert!(e.to_string().contains(&cwd.display().to_string()), "{e}");
+        assert!(!e.to_string().contains("PATH"), "{e}");
     }
 
     #[tokio::test]
