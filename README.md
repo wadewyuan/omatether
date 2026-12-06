@@ -225,6 +225,21 @@ phone:
 2. **Open the pairing link** (or scan the QR code). The page pairs itself and
    opens the chat.
 
+**On the LAN, a firewall may be in the way.** If the tailnet link works and
+the LAN one just times out, let the port through from your home network:
+
+- **Linux with ufw:** `sudo ufw allow from 192.168.1.0/24 to any port 8743 proto tcp`
+  (your own subnet; `ip -br addr` shows it). firewalld:
+  `sudo firewall-cmd --zone=home --add-port=8743/tcp --permanent && sudo firewall-cmd --reload`.
+- **macOS:** the firewall is off by default and rules are per app, not per
+  port. If it is on, add the `omatether` binary under System Settings ›
+  Network › Firewall › Options (a background service may never show the
+  usual "accept incoming connections?" prompt), and check it again after
+  `brew upgrade` replaces the binary.
+
+Tailscale traffic usually gets through without this, which is why the tailnet
+can work while the LAN does not.
+
 ```bash
 omatether web list            # paired devices, and codes not used yet
 omatether web revoke phone    # unpair; an open page is cut off at once
@@ -386,7 +401,8 @@ launchd doesn't rotate that log; truncate it if it ever gets large
 (`: > ~/Library/Logs/omatether.log`).
 
 It opens no ports unless you turn on MCP or the web page: MCP only on the
-tailnet, the web page on the tailnet and, if you ask, the LAN.
+tailnet, the web page on the tailnet and, if you ask, the LAN (which may need
+a firewall rule; see the web section).
 Telegram is polled from this machine, and the iMessage helper listens on
 localhost only. Every MCP request is logged with the key and device it came
 from (`journalctl --user -u omatether | grep mcp`, or `grep mcp` the log
