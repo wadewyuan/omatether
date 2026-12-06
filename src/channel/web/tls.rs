@@ -107,6 +107,11 @@ impl Tls {
     fn server_config(&self, local: IpAddr) -> Result<rustls::ServerConfig> {
         let leaf = self.leaf(local)?;
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key.serialize_der()));
+        // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange.
+        // ring is kept on purpose: aws-lc-rs needs cmake and a C toolchain
+        // at build time, and this server only ever talks to the owner's
+        // paired devices on the LAN or tailnet.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

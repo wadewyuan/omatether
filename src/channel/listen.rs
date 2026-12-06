@@ -23,7 +23,10 @@ pub struct Listener(AsyncFd<std::net::TcpListener>);
 impl Listener {
     pub fn new(listener: tokio::net::TcpListener) -> io::Result<Self> {
         // `into_std` leaves it non-blocking, which `AsyncFd` needs.
-        Ok(Self(AsyncFd::new(listener.into_std()?)?))
+        let listener = listener.into_std()?;
+        // SAFETY: the listener owns its descriptor, and it is neither closed
+        // nor replaced while the `AsyncFd` holds it.
+        Ok(Self(unsafe { AsyncFd::register(listener) }?))
     }
 
     #[cfg(test)]

@@ -444,9 +444,15 @@ mio's `to_socket_addr` refusing a family that is neither `AF_INET` nor
 `AF_INET6`; mio has already closed the accepted socket by then, so nothing
 of ours ever saw it. `src/channel/listen.rs` accepts with a null address
 and reads the peer with `getpeername` instead, for web and MCP alike.
-**Unverified:** that `getpeername` answers on that Mac. If it does not,
-the warning now says `getpeername failed`, and the cause is below the
-socket API (the network agent), not here.
+On that Mac it did not help: `getpeername` failed with `EINVAL`, which
+macOS documents as "socket has been shut down", and it did so for a
+connection from the Mac to its own LAN address too. So the connection is
+already dead when `accept` returns it — killed underneath us, most likely
+by the macOS application firewall or the Netskope filter, both of which
+act on inbound non-loopback connections. Not resolved; whether
+`https://127.0.0.1:8743/` works on that Mac would tell the two apart from
+a problem in this code. The listener change is kept: it is no worse
+anywhere, and the warning now names the call that failed.
 
 **No `/etc/hostname` on macOS** — `core::hostname` falls back to `uname -n`
 (`name.local`), once, cached, and warmed in `Core::new` so the spawn never

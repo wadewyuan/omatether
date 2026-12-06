@@ -40,7 +40,7 @@ brew install wadewyuan/tap/omatether
 omatether setup
 ```
 
-Anywhere else, build it with `cargo install --path .` from a checkout and run
+Anywhere else, build it with `cargo install --locked --path .` from a checkout and run
 `omatether setup`. It runs as a systemd user service on Linux and a
 LaunchAgent on macOS. A Mac that is asleep can't answer, so if it's a laptop
 you want reachable, turn on *Prevent automatic sleeping when the display is
