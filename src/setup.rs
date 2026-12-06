@@ -43,8 +43,10 @@ pub async fn run() -> Result<()> {
     env.save()?;
     photon(&mut env, &mut prompter).await?;
     env.save()?;
+    web(&mut env, &mut prompter).await?;
+    env.save()?;
 
-    if env.telegram().is_none() && env.photon().is_none() {
+    if !env.any_channel() {
         bail!(
             "no channels configured — serve would refuse to start. Re-run \
              `omatether setup` and answer at least one of them."
@@ -70,6 +72,15 @@ pub async fn run() -> Result<()> {
     }
     if env.photon().is_some() {
         println!("  iMessage: your Photon line (`omatether photon-setup --phone …` shows it)");
+    }
+    if env.switch("OMATETHER_WEB") {
+        println!("  Web: pair your phone with `omatether web pair phone`");
+        if env.switch("OMATETHER_WEB_LAN") && cfg!(target_os = "macos") {
+            println!(
+                "       (if the phone times out on the LAN, allow omatether under System \
+                 Settings › Network › Firewall › Options)"
+            );
+        }
     }
     println!("`{}` watches it work.", log_command());
     Ok(())
@@ -289,6 +300,56 @@ async fn photon(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
     Ok(())
 }
 
+// ---- web -----------------------------------------------------------------
+
+/// The chat page served from this machine. Nothing to validate live: no
+/// credential is involved, and a device is paired afterwards with
+/// `omatether web pair`, once the service is up to serve the page.
+async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
+    println!("Web page served from this machine (optional):");
+
+    if env.switch("OMATETHER_WEB") {
+        let reach = if env.switch("OMATETHER_WEB_LAN") {
+            "LAN and tailnet"
+        } else {
+            "tailnet only"
+        };
+        println!("  ✓ already on, {reach}\n");
+        return Ok(());
+    }
+
+    if !prompter
+        .confirm("  Serve a chat page your phone can open directly?", false)
+        .await?
+    {
+        println!();
+        return Ok(());
+    }
+
+    // Without Tailscale the tailnet half binds nothing, so the LAN is the
+    // only way in and the default flips to match.
+    let tailscale = crate::channel::mcp::tailscale_installed();
+    if !tailscale {
+        println!("  · no Tailscale here, so only the LAN can reach the page");
+    }
+    let lan = prompter
+        .confirm(
+            "  Listen on the LAN too (devices on this Wi-Fi, after pairing)?",
+            !tailscale,
+        )
+        .await?;
+    if !lan && !tailscale {
+        println!("  · with neither the LAN nor Tailscale, nothing can reach it yet");
+    }
+
+    env.set("OMATETHER_WEB", "on");
+    if lan {
+        env.set("OMATETHER_WEB_LAN", "on");
+    }
+    println!();
+    Ok(())
+}
+
 // ---- the env file --------------------------------------------------------
 
 /// `~/.config/omatether/env`, as written by this command: KEY=VALUE lines,
@@ -343,6 +404,27 @@ impl EnvFile {
             self.get("OMATETHER_PHOTON_PROJECT_SECRET")?.to_string(),
             self.get("OMATETHER_PHOTON_ALLOWED_USERS")?.to_string(),
         ))
+    }
+
+    /// An on/off value, spelt as `serve` reads it. Anything not plainly on
+    /// is off here; `serve` is the one that refuses a garbled value.
+    fn switch(&self, key: &str) -> bool {
+        matches!(
+            self.get(key)
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    }
+
+    /// Whether `serve` would have anything to listen on. Mirrors the
+    /// channel list in `main::serve`: a web-only or MCP-only setup is a
+    /// setup, and refusing it left no way to install the service.
+    fn any_channel(&self) -> bool {
+        self.telegram().is_some()
+            || self.photon().is_some()
+            || self.switch("OMATETHER_WEB")
+            || self.switch("OMATETHER_MCP")
     }
 
     /// Written with 600 from the first byte — the contents are a shell on
@@ -765,6 +847,27 @@ mod tests {
         let env = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();
         assert!(env.telegram().is_none());
         assert!(env.photon().is_none());
+    }
+
+    #[test]
+    fn a_web_only_setup_counts_as_a_channel() {
+        // Setup used to demand Telegram or Photon, so a machine meant to be
+        // reached only through the web page could never get its service.
+        let mut env = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();
+        assert!(!env.any_channel());
+        env.set("OMATETHER_WEB", "off");
+        assert!(!env.any_channel());
+        env.set("OMATETHER_WEB", " On ");
+        assert!(env.any_channel());
+
+        let mut mcp = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();
+        mcp.set("OMATETHER_MCP", "1");
+        assert!(mcp.any_channel());
+
+        // Half a Telegram setup is not one: serve would refuse it.
+        let mut half = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();
+        half.set("OMATETHER_TELEGRAM_TOKEN", "123:abc");
+        assert!(!half.any_channel());
     }
 
     #[test]

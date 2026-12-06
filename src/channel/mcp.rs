@@ -903,6 +903,11 @@ pub(super) fn tailscale() -> tokio::process::Command {
 
 const MACOS_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
+/// Whether this machine has a Tailscale CLI at all, on `PATH` or in the app.
+pub(crate) fn tailscale_installed() -> bool {
+    crate::agent::on_path("tailscale") || Path::new(MACOS_APP_CLI).is_file()
+}
+
 fn tailscale_program(on_path: bool, app_cli: bool) -> &'static str {
     if !on_path && app_cli {
         MACOS_APP_CLI

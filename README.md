@@ -74,6 +74,12 @@ its secret and your phone number. Setup registers your number and prints the
 number you text. Each project gets its own line, so a new project means a new
 number to text.
 
+**Web page (optional).** omatether serves its own chat page that your phone
+opens directly; see [Your own chat page](#your-own-chat-page-web). Setup asks whether to
+turn it on, and whether to listen on the LAN (the default when Tailscale is
+not installed). You can skip Telegram and iMessage and use only this. Pair
+the phone afterwards with `omatether web pair phone`.
+
 Only the Telegram user and phone number you give setup can use the bridge. A
 message from anyone else is ignored and never answered.
 
@@ -198,7 +204,8 @@ Wi-Fi, or from anywhere over [Tailscale](https://tailscale.com). It streams
 like Telegram does, has Allow/Deny buttons, and sends files both ways. Add it
 to your home screen and it opens like an app.
 
-It is off until you turn it on. In `~/.config/omatether/env`:
+It is off until you turn it on, either in `omatether setup` or in
+`~/.config/omatether/env`:
 
 ```
 OMATETHER_WEB=on
