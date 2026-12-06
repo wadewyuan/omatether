@@ -42,7 +42,21 @@ getUpdates against a live bot, which steals from the running service.
 
 Two things about that unit are load-bearing. `PATH` is set explicitly, because
 a user service does not source `.bashrc` and would otherwise find neither
-`claude` nor the mise-installed agents nor `node`. And the log filter is
+`claude` nor the mise-installed agents nor `node`. **But that list is only the
+fallback now: `serve` asks the login shell for its `PATH` at startup
+(`config::adopt_login_path`, `$SHELL -l -i -c`, 10s cap) and puts it first.**
+The fixed list went stale twice. The second time, the mise `claude` was
+cleaned up and the unit's `~/.local/bin` (ahead of `/usr/bin`) held a native
+installer's symlink pinned to 2.1.235, so every turn on a new model failed
+with "version 2.1.280 or newer is required" while the shell ran 2.1.337. The
+same list also skipped Omarchy's per-account wrappers in
+`~/.local/state/omarchy/agent-accounts/bin` (claude, codex, grok), so the
+service ran different binaries from the terminal for those three as well.
+The shell is started from a bare `/usr/local/bin:/usr/bin:/bin` PATH, not the
+unit's: Omarchy's login scripts keep whatever order a parent hands them, so
+the first attempt asked under the unit's list and got that list back, stale
+`~/.local/bin` first and still 2.1.235. The journal logs the adopted `PATH` at
+startup. `OMATETHER_LOGIN_PATH=0` turns this off. And the log filter is
 `omatether=info`, which is why every subprocess logs under an
 `omatether::` target — see "diagnostics" below.
 

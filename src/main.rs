@@ -232,11 +232,24 @@ fn main() -> Result<()> {
         Err(e) => tracing::warn!("{e:#}"),
     }
 
+    let args = Args::parse();
+    // Same rule as the env file: before the runtime. Only `serve`, which a
+    // service manager starts with its own fixed PATH; the repl and setup run
+    // from a shell and already have the right one.
+    if matches!(args.command, Mode::Serve { .. }) {
+        if let Some(shell) = config::adopt_login_path() {
+            tracing::info!(
+                "agents are found on {shell}'s PATH: {}",
+                std::env::var("PATH").unwrap_or_default()
+            );
+        }
+    }
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?
-        .block_on(run(Args::parse()))
+        .block_on(run(args))
 }
 
 async fn run(args: Args) -> Result<()> {

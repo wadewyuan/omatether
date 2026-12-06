@@ -86,6 +86,133 @@ pub fn load_into_env(path: &Path) -> Result<Vec<String>> {
     Ok(taken)
 }
 
+/// Put the login shell's `PATH` ahead of the one this process was started with.
+///
+/// A service manager starts `serve` with whatever `PATH` its unit or plist
+/// spells out, and that list goes stale behind the user's back. It did: the
+/// unit put `~/.local/bin` ahead of `/usr/bin`, an agent's own installer had
+/// left a `claude` symlink there pinned to 2.1.235, and once the mise copy that
+/// used to win was cleaned up the service ran that one — which the API then
+/// refused for a newer model ("version 2.1.280 or newer is required"), while
+/// the shell ran 2.1.337. Omarchy's per-account wrappers for claude, codex and
+/// grok were missing from it too. "Whichever `claude` the terminal runs" is the
+/// only answer anyone expects, so that is the list asked for, once, here.
+///
+/// The fixed list is kept behind it rather than dropped: anything only it
+/// names (`~/.opencode/bin`, Homebrew on a Mac) is still found. A shell that
+/// cannot be asked — missing, hung on its rc files, or turned off with
+/// `OMATETHER_LOGIN_PATH=0` — leaves `PATH` as it was, which is how every
+/// version before this one ran.
+///
+/// Same soundness rule as [`load_into_env`]: before the runtime starts.
+/// Returns the shell that answered, for the log.
+pub fn adopt_login_path() -> Option<String> {
+    if std::env::var("OMATETHER_LOGIN_PATH").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let shell = login_shell()?;
+    let login = ask_shell_path(&shell)?;
+    let current = std::env::var("PATH").unwrap_or_default();
+    let merged = merge_paths(&login, &current);
+    if merged != current {
+        std::env::set_var("PATH", &merged);
+    }
+    Some(shell)
+}
+
+/// `$SHELL`, else the passwd entry, else whatever the platform starts with.
+/// A user manager usually sets `SHELL`; launchd does not.
+fn login_shell() -> Option<String> {
+    if let Some(shell) = std::env::var("SHELL").ok().filter(|s| !s.is_empty()) {
+        return Some(shell);
+    }
+    let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
+    if let (Some(user), Ok(passwd)) = (user, std::fs::read_to_string("/etc/passwd")) {
+        for line in passwd.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() >= 7 && fields[0] == user && !fields[6].is_empty() {
+                return Some(fields[6].to_string());
+            }
+        }
+    }
+    ["/bin/zsh", "/bin/bash", "/bin/sh"]
+        .into_iter()
+        .find(|s| Path::new(s).exists())
+        .map(str::to_string)
+}
+
+/// The marker line `ask_shell_path` looks for. rc files print what they like
+/// to stdout (mise's activation line does), so the answer is whatever follows
+/// the last copy of this, not line one.
+const PATH_MARKER: &str = "__OMATETHER_LOGIN_PATH__";
+
+/// Run the shell as a login, interactive one — `.bashrc` is where most people
+/// (and mise, and Omarchy) put `PATH` — and read `PATH` back. `printenv`
+/// rather than `$PATH`, so fish answers in the same shape as sh. Ten seconds,
+/// then it is killed: an rc file waiting on something must not hold the
+/// service's start.
+fn ask_shell_path(shell: &str) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let script = format!("echo; echo {PATH_MARKER}; printenv PATH");
+    // From a bare system PATH, not ours: login scripts keep what a parent put
+    // first (Omarchy's does, on purpose), so a shell started under the unit's
+    // list answered with that list — `~/.local/bin` and its stale `claude`
+    // still ahead of `/usr/bin`. A fresh login is the answer wanted.
+    let mut child = Command::new(shell)
+        .args(["-l", "-i", "-c", &script])
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        let _ = tx.send(out);
+    });
+    let out = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            tracing::warn!("{shell} did not report its PATH within 10s; keeping the unit's");
+            return None;
+        }
+    };
+    let _ = child.wait();
+    parse_shell_path(&out)
+}
+
+fn parse_shell_path(out: &str) -> Option<String> {
+    let mut lines = out.lines();
+    let mut found = None;
+    while let Some(line) = lines.next() {
+        if line.trim() == PATH_MARKER {
+            found = lines.next().map(str::trim).filter(|p| p.contains('/'));
+        }
+    }
+    found.map(str::to_string)
+}
+
+/// `first`'s entries, then `second`'s that it did not already have. Empty and
+/// relative entries are dropped: a relative one resolves against whatever the
+/// working directory is, which for an agent is somebody's repository.
+pub fn merge_paths(first: &str, second: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    first
+        .split(':')
+        .chain(second.split(':'))
+        .filter(|entry| entry.starts_with('/'))
+        .filter(|entry| seen.insert(entry.trim_end_matches('/').to_string()))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// The file is a shell on this machine. Said rather than refused: setup
 /// tightens it on every run, and a service that stops starting over a mode
 /// bit is a worse failure than the warning.
@@ -106,6 +233,28 @@ fn warn_if_readable_by_others(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_login_path_goes_first_and_the_unit_fills_in_behind_it() {
+        // The shape of the bug: the unit's ~/.local/bin (a stale claude) ahead
+        // of /usr/bin, and the shell's account wrappers missing altogether.
+        let unit = "/h/.local/share/mise/shims:/h/.local/bin:/usr/bin:/bin";
+        let login = "/h/.local/state/omarchy/agent-accounts/bin:/usr/bin:/h/.local/bin";
+        assert_eq!(
+            merge_paths(login, unit),
+            "/h/.local/state/omarchy/agent-accounts/bin:/usr/bin:/h/.local/bin:\
+             /h/.local/share/mise/shims:/bin"
+        );
+        assert_eq!(merge_paths("relative::/a/", "/a:/b"), "/a/:/b");
+    }
+
+    #[test]
+    fn the_shell_answer_is_read_past_whatever_the_rc_files_print() {
+        let out = format!("mise activated\n\n{PATH_MARKER}\n/a:/b\n");
+        assert_eq!(parse_shell_path(&out).as_deref(), Some("/a:/b"));
+        assert_eq!(parse_shell_path("no marker here\n/a:/b"), None);
+        assert_eq!(parse_shell_path(&format!("{PATH_MARKER}\n")), None);
+    }
 
     #[test]
     fn the_env_file_reads_the_way_systemd_reads_it() {
