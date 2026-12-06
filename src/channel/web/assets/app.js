@@ -69,7 +69,10 @@ function connect() {
   status("connecting", "wait");
   const sock = new WebSocket(`wss://${location.host}/ws`);
   ws = sock;
-  sock.onopen = () => sock.send(JSON.stringify({ t: "auth", key: key() }));
+  sock.onopen = () => {
+    sock.send(JSON.stringify({ t: "auth", key: key() }));
+    seen();
+  };
   sock.onmessage = (e) => {
     let frame;
     try { frame = JSON.parse(e.data); } catch { return; }
@@ -423,9 +426,19 @@ function start() {
   }
   show("chat");
   connect();
+  drawBell();
+}
+
+// Whether this page is in front of someone. The server only sends a
+// notification when no open page is.
+function seen() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ t: "seen", visible: document.visibilityState === "visible" }));
+  }
 }
 
 document.addEventListener("visibilitychange", () => {
+  seen();
   if (document.visibilityState === "visible" && key()) {
     retry = 0;
     connect();
@@ -434,6 +447,66 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("online", () => { if (key()) { retry = 0; connect(); } });
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+// ---- notifications ---------------------------------------------------------
+
+// On an iPhone this exists only once the page is added to the home screen
+// and opened from there; in Safari itself the bell stays hidden.
+const canPush = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+function b64ToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+async function currentSub() {
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+
+async function drawBell() {
+  if (!canPush || !key()) { $("bell").hidden = true; return; }
+  const on = Notification.permission === "granted" && !!(await currentSub());
+  $("bell").textContent = on ? "🔔" : "🔕";
+  $("bell").title = on ? "Notifications on — tap to turn off" : "Turn on notifications";
+  $("bell").hidden = false;
+}
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key()}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
+}
+
+$("bell").addEventListener("click", async () => {
+  try {
+    const existing = await currentSub();
+    if (existing && Notification.permission === "granted") {
+      await api("/api/push/unsubscribe", { endpoint: existing.endpoint });
+      await existing.unsubscribe();
+    } else {
+      // Asked from the tap itself: iOS refuses a request that is not.
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") throw new Error("Notifications are blocked for this app in Settings.");
+      const res = await fetch("/api/push/key");
+      if (!res.ok) throw new Error((await res.text()).trim());
+      const { key: serverKey } = await res.json();
+      const reg = await navigator.serviceWorker.ready;
+      const sub = existing || await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: b64ToBytes(serverKey),
+      });
+      await api("/api/push/subscribe", sub.toJSON());
+    }
+  } catch (e) {
+    notice(e.message || String(e));
+  }
+  drawBell();
+});
 
 // A pairing link carries its code in the fragment, which never leaves the
 // phone except in the POST that redeems it.

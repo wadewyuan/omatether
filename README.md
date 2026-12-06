@@ -246,8 +246,11 @@ How it is kept private:
 
 All your paired devices share one conversation. The page keeps the last 300
 messages, across restarts too (in `web-history.json` beside the state
-database, readable only by you). There are no notifications yet: you see
-replies while the page is open. The pairing code is a credential for 15
+database, readable only by you). **Notifications:** tap 🔕 in the page's header to turn them on (on an
+iPhone, from the home-screen app; Safari itself cannot). You then get a
+notification when a reply finishes or a question is waiting, but only while
+no page is open in front of you. They travel through your phone maker's
+push service, encrypted so that only your phone can read them. The pairing code is a credential for 15
 minutes, so don't paste it into a chat you share.
 
 ## Other agents on your tailnet (MCP)

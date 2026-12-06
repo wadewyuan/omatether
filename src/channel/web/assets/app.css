@@ -119,3 +119,6 @@ li.mine .meta { color: rgba(255,255,255,.75); }
 #commands li.on { background: var(--code); }
 #commands b { font: 600 15px ui-monospace, monospace; }
 #commands span { display: block; font-size: 13px; color: var(--muted); }
+
+header .right { display: flex; align-items: center; gap: 10px; }
+#bell { background: none; padding: 2px 4px; font-size: 18px; line-height: 1; }

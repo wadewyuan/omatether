@@ -32,12 +32,13 @@
 //! `innerHTML`. Permission questions skip it, as on every channel.
 
 mod page;
+pub mod push;
 pub mod tls;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -92,6 +93,8 @@ pub struct Config {
     pub tls: Arc<tls::Tls>,
     /// Where the chat is kept across restarts. `None` keeps it in memory.
     pub history_file: Option<PathBuf>,
+    /// Web Push, when it could be set up.
+    pub push: Option<Arc<push::Push>>,
 }
 
 /// How long after a change the history is written. A streaming turn edits
@@ -182,6 +185,12 @@ pub struct Web {
     /// Set by every change, cleared by the write that saves it.
     dirty: AtomicBool,
     changed: tokio::sync::Notify,
+    push: Option<Arc<push::Push>>,
+    /// Open pages someone is looking at. A notification is only sent when
+    /// this is zero: whoever is reading the page already sees the reply.
+    visible: AtomicUsize,
+    /// The newest message a notification was sent about.
+    pushed: AtomicU64,
 }
 
 fn thread() -> ThreadKey {
@@ -228,6 +237,9 @@ impl Web {
             history_file: config.history_file.clone(),
             dirty: AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
+            push: config.push.clone(),
+            visible: AtomicUsize::new(0),
+            pushed: AtomicU64::new(next_id.saturating_sub(1)),
         });
         (web, rx)
     }
@@ -424,6 +436,16 @@ impl Web {
                 response
             }
             (Method::POST, "/api/pair") => self.pair(request, peer).await,
+            (Method::GET, "/api/push/key") => match &self.push {
+                Some(push) => json_response(StatusCode::OK, &json!({ "key": push.public_key() })),
+                None => plain(StatusCode::NOT_FOUND, "notifications are not set up here"),
+            },
+            (Method::POST, "/api/push/subscribe" | "/api/push/unsubscribe") => {
+                match self.authenticate(request.headers()) {
+                    Ok(device) => self.subscription(request, &device, &path).await,
+                    Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
+                }
+            }
             (Method::POST, "/api/upload") => match self.authenticate(request.headers()) {
                 Ok(device) => self.upload(request, &device).await,
                 Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
@@ -575,6 +597,113 @@ impl Web {
         json_response(StatusCode::OK, &json!({ "id": id }))
     }
 
+    /// A page turning notifications on or off for itself.
+    async fn subscription(
+        &self,
+        request: Request<Incoming>,
+        device: &str,
+        path: &str,
+    ) -> Response<Full<Bytes>> {
+        let Some(push) = &self.push else {
+            return plain(StatusCode::NOT_FOUND, "notifications are not set up here");
+        };
+        let body = match Limited::new(request.into_body(), 8192).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large"),
+        };
+        let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let field = |pointer: &str| {
+            value
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let result = if path.ends_with("/unsubscribe") {
+            push.unsubscribe(&field("/endpoint"))
+        } else {
+            push.subscribe(push::Subscription {
+                device: device.to_string(),
+                endpoint: field("/endpoint"),
+                p256dh: field("/keys/p256dh"),
+                auth: field("/keys/auth"),
+            })
+        };
+        match result {
+            Ok(()) => {
+                tracing::info!(%device, "web: notifications {}", if path.ends_with("/unsubscribe") { "off" } else { "on" });
+                json_response(StatusCode::OK, &json!({ "ok": true }))
+            }
+            Err(e) => plain(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        }
+    }
+
+    /// Tell the phone what the chat ended on, if nobody is looking at it.
+    fn notify(&self) {
+        let Some(push) = self.push.clone() else {
+            return;
+        };
+        if self.visible.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let (id, title, body) = {
+            let state = self.state.lock().unwrap();
+            let Some(last) = state.msgs.back() else {
+                return;
+            };
+            let (title, body) = match &last.body {
+                // Nothing came back yet; a notification would only echo.
+                Body::Mine { .. } => return,
+                Body::Question {
+                    text, answer: None, ..
+                } => (
+                    "Waiting for your approval",
+                    text.lines().take(3).collect::<Vec<_>>().join(" "),
+                ),
+                Body::Question { .. } => return,
+                Body::Text { html } | Body::Choices { html, .. } => {
+                    ("omatether", push::plain_text(html))
+                }
+                Body::File { name, caption, .. } => (
+                    "omatether sent a file",
+                    if caption.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}: {caption}")
+                    },
+                ),
+            };
+            (last.id, title, body)
+        };
+        if self.pushed.fetch_max(id, Ordering::AcqRel) >= id {
+            return;
+        }
+        let payload = push::payload(title, &body);
+        let devices = self.devices_file.clone();
+        tokio::spawn(async move {
+            let paired: Vec<String> = crate::mcp_keys::load(&devices)
+                .map(|keys| keys.into_iter().map(|k| k.name).collect())
+                .unwrap_or_default();
+            for sub in push.subscriptions() {
+                // An unpaired device stops hearing from this machine too.
+                if !paired.contains(&sub.device) {
+                    let _ = push.unsubscribe(&sub.endpoint);
+                    continue;
+                }
+                match push.send(&sub, &payload).await {
+                    Ok(push::Sent::Ok) => {
+                        tracing::info!(device = %sub.device, "web: notification sent")
+                    }
+                    Ok(push::Sent::Gone) => {
+                        tracing::info!(device = %sub.device, "web: subscription expired; dropped");
+                        let _ = push.unsubscribe(&sub.endpoint);
+                    }
+                    Err(e) => tracing::warn!(device = %sub.device, "web: notification: {e:#}"),
+                }
+            }
+        });
+    }
+
     async fn file(&self, id: &str) -> Response<Full<Bytes>> {
         let Some((path, mime)) = self.state.lock().unwrap().files.get(id).cloned() else {
             return plain(StatusCode::NOT_FOUND, "no such file");
@@ -675,6 +804,7 @@ impl Web {
         }
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
+        let mut visible = false;
 
         loop {
             tokio::select! {
@@ -697,6 +827,23 @@ impl Web {
                             let _ = tx.send(Message::Text(frame.into())).await;
                             break;
                         }
+                        // Whether this page is in front of someone, so a
+                        // notification is not sent to a phone already showing it.
+                        if let Some(on) = serde_json::from_str::<Value>(text.as_str())
+                            .ok()
+                            .filter(|v| v.get("t").and_then(Value::as_str) == Some("seen"))
+                            .map(|v| v.get("visible").and_then(Value::as_bool).unwrap_or(false))
+                        {
+                            if on != visible {
+                                visible = on;
+                                if on {
+                                    self.visible.fetch_add(1, Ordering::AcqRel);
+                                } else {
+                                    self.visible.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            continue;
+                        }
                         if let Err(e) = self.on_frame(&device, text.as_str()).await {
                             let frame = json!({ "t": "error", "text": format!("{e:#}") }).to_string();
                             if tx.send(Message::Text(frame.into())).await.is_err() {
@@ -715,6 +862,9 @@ impl Web {
                     }
                 }
             }
+        }
+        if visible {
+            self.visible.fetch_sub(1, Ordering::AcqRel);
         }
         let _ = tx.close().await;
         tracing::info!(%peer, %device, "web: disconnected");
@@ -979,6 +1129,10 @@ impl Channel for Web {
         }))
     }
 
+    async fn idle(&self, _thread: &ThreadKey) {
+        self.notify();
+    }
+
     async fn typing(&self, _thread: &ThreadKey, on: bool) -> Result<()> {
         self.state.lock().unwrap().typing = on;
         let _ = self
@@ -1142,6 +1296,7 @@ mod tests {
             devices_file: dir.join("web-devices"),
             tls,
             history_file: None,
+            push: None,
         });
         (web, rx, dir)
     }
@@ -1333,6 +1488,7 @@ mod tests {
             devices_file: dir.join("web-devices"),
             tls,
             history_file: Some(dir.join("web-history.json")),
+            push: None,
         };
         let (first, _rx) = Web::new(&config);
         first

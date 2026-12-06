@@ -447,6 +447,18 @@ async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::
         },
         tls.fingerprint()
     );
+    // Notifications are a nicety: a key that cannot be made or read costs
+    // them, not the channel.
+    let push = match web::push::Push::load(
+        &web::tls::default_dir().join("vapid.key"),
+        &state_dir.join("web-push.json"),
+    ) {
+        Ok(push) => Some(Arc::new(push)),
+        Err(e) => {
+            tracing::warn!("web: notifications off: {e:#}");
+            None
+        }
+    };
     let devices_file = web::devices_path();
     match mcp_keys::load(&devices_file) {
         Ok(keys) if keys.is_empty() => {
@@ -462,6 +474,7 @@ async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::
         devices_file,
         tls: Arc::new(tls),
         history_file: Some(state_dir.join("web-history.json")),
+        push,
     }))
 }
 

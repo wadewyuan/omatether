@@ -794,8 +794,35 @@ The command menu (the `/` button, and suggestions while the message is a
 bare `/word`) comes from `channel::COMMANDS`, the same list Telegram's
 `setMyCommands` registers, sent in the `hello` frame. A command marked as
 taking an argument is filled in on tap; the rest are sent at once, as
-Telegram's menu does. No notifications yet; Web
-Push is the next step and is why `sw.js` exists.
+Telegram's menu does.
+
+**Web Push is `web/push.rs`, on `ring`, no push crate** — VAPID is an ES256
+JWT and the payload is RFC 8291 `aes128gcm`, and ring has every primitive;
+the crates bring OpenSSL or a second HTTP stack. The VAPID key is
+`~/.config/omatether/web/vapid.key` (0600, base64 PKCS#8); subscriptions
+are `web-push.json` beside `state.db`, tagged with the device that made
+them and dropped when that device is unpaired or the service answers
+404/410. Endpoints are allowlisted to Apple/Google/Mozilla/Microsoft push
+hosts, since a subscription is a URL this machine POSTs to. A notification
+goes on `Channel::idle` — the core's "done with what this thread sent",
+which also fires for a waiting question — about the newest message, only
+if it is not the person's own, only once per message (`pushed`), and only
+when **no open page reports itself visible** (`{"t":"seen"}` frames on
+connect and `visibilitychange`); a page in front of someone already shows
+the reply. `JWT sub` is the project URL: Apple rejects a token without one,
+and the owner's address does not belong in it. The payload (a 240-char
+preview) is end-to-end encrypted to the phone; the push service sees only
+that something was sent.
+
+Verified: a headless Chrome subscribed through the bell to a real FCM
+endpoint, and FCM accepted the send (2xx), so the VAPID token is right; the
+encryption was decrypted by an independent Node implementation written
+from the RFC (`cargo test -- --ignored push_interop` prints a body to
+check). **Unverified:** a notification arriving on a phone — headless
+Chrome holds no push connection, so nothing was shown there — and whether
+Apple's push service accepts a subscription from a page served under a
+user-installed CA. On an iPhone the bell appears only in the home-screen
+app (iOS 16.4+), never in Safari itself.
 
 ## Attachments
 
