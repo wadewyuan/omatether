@@ -170,6 +170,8 @@ pub struct ClaudeSession {
     replies: RepliesMap,
     /// What the CLI said it would accept, captured from the handshake reply.
     models: Vec<ModelChoice>,
+    /// What this session is running, resolved from the handshake or `set_model`.
+    current_model: Option<String>,
     next_request: u64,
 }
 
@@ -262,6 +264,7 @@ impl ClaudeSession {
             pending,
             replies,
             models: Vec::new(),
+            current_model: None,
             next_request: 0,
         };
 
@@ -295,7 +298,12 @@ impl ClaudeSession {
             })?;
 
         match confirmed {
-            Ok(models) => session.models = models,
+            Ok(models) => {
+                let target = config.model.as_deref().unwrap_or("default");
+                session.current_model =
+                    resolve_model(&models, target).or_else(|| config.model.clone());
+                session.models = models;
+            }
             Err(reason) => bail!(
                 "`claude` refused omatether's PreToolUse hook, so no tool call \
                  would ever be routed here for a decision: {reason}"
@@ -481,7 +489,13 @@ impl Agent for ClaudeSession {
         // Say what will actually run rather than what was typed. The catalog
         // came from this session's own handshake, so `opus` resolves to the id
         // this CLI would have resolved it to, not one assumed here.
-        Ok(resolve_model(&self.models, model.unwrap_or("default")))
+        let resolved = resolve_model(&self.models, model.unwrap_or("default"));
+        self.current_model = resolved.clone().or_else(|| model.map(String::from));
+        Ok(resolved)
+    }
+
+    fn current_model(&self) -> Option<String> {
+        self.current_model.clone()
     }
 
     fn models(&self) -> Vec<String> {
@@ -660,6 +674,50 @@ fn error_text(response: &Value) -> String {
         Some(other) => other.to_string(),
         None => "unspecified".to_string(),
     }
+}
+
+/// Read Claude Code's configured model from env or settings files without
+/// spawning a session: `ANTHROPIC_MODEL`, then `<cwd>/.claude/settings.local.json`,
+/// `<cwd>/.claude/settings.json`, `~/.claude/settings.json`.
+pub fn configured_model(cwd: &std::path::Path) -> Option<String> {
+    if let Ok(model) = std::env::var("ANTHROPIC_MODEL") {
+        let model = model.trim();
+        if !model.is_empty() {
+            return Some(model.to_string());
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    configured_model_from_paths(cwd, home.as_deref())
+}
+
+fn configured_model_from_paths(
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Option<String> {
+    let mut candidates = vec![
+        cwd.join(".claude").join("settings.local.json"),
+        cwd.join(".claude").join("settings.json"),
+    ];
+    if let Some(home) = home {
+        candidates.push(home.join(".claude").join("settings.json"));
+    }
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(model) = parsed
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            return Some(model.to_string());
+        }
+    }
+    None
 }
 
 /// The model list the CLI volunteers in its handshake reply, if it does.
@@ -918,5 +976,44 @@ mod tests {
             "response": { "subtype": "success", "request_id": "omatether-1" }
         });
         assert_eq!(handshake_outcome(&interrupt, INIT_REQUEST_ID), None);
+    }
+
+    #[test]
+    fn configured_model_prefers_project_over_user_settings() {
+        let root = std::env::temp_dir().join(format!("om-claude-cfg-{}", std::process::id()));
+        let cwd = root.join("proj");
+        let home = root.join("home");
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"model":"claude-user"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured_model_from_paths(&cwd, Some(&home)).as_deref(),
+            Some("claude-user")
+        );
+
+        std::fs::write(
+            cwd.join(".claude/settings.json"),
+            r#"{"model":"claude-proj"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured_model_from_paths(&cwd, Some(&home)).as_deref(),
+            Some("claude-proj")
+        );
+
+        std::fs::write(
+            cwd.join(".claude/settings.local.json"),
+            r#"{"model":"claude-local"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured_model_from_paths(&cwd, Some(&home)).as_deref(),
+            Some("claude-local")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

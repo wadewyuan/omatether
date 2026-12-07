@@ -1323,10 +1323,16 @@ async fn handle_input(
                     // does. The error is the answer: the tmux tier takes no
                     // model at all, and claude's list comes with the session
                     // the repl always has.
+                    let mut current = session.current_model();
                     let offered = session.models();
                     let offered = if offered.is_empty() {
-                        match crate::agent::list_models(agent, dir).await {
-                            Ok(list) => list,
+                        match crate::agent::probe_models(agent, dir, None).await {
+                            Ok(catalog) => {
+                                if current.is_none() {
+                                    current = catalog.current;
+                                }
+                                catalog.models
+                            }
                             Err(e) => {
                                 println!("[model] no list to show — {e:#}");
                                 return Ok(false);
@@ -1335,6 +1341,9 @@ async fn handle_input(
                     } else {
                         offered
                     };
+                    if let Some(model) = current {
+                        println!("[model] running {model}");
+                    }
                     println!("[model] offers {}", offered.join(", "));
                     return Ok(false);
                 }

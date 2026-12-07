@@ -33,7 +33,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, ModelCatalog};
 use crate::event::AgentEvent;
 
 const EVENT_BUFFER: usize = 256;
@@ -259,13 +259,35 @@ async fn read_events(
     busy.store(false, Ordering::SeqCst);
 }
 
-/// The models `codex debug models` says it will take, from the CLI itself
-/// rather than a copy kept here. Local and unauthenticated — verified against
-/// 0.153.4 with no `codex login`, so a thread that has never had a turn can
-/// still be told what is available. The mise shim that resolves `codex`
-/// prints its activation line to stdout first, so the catalog is the first
-/// line that opens with a brace, the same rule the pi adapter applies.
-pub async fn list_models(cwd: &Path) -> Result<Vec<String>> {
+/// Probe both Codex's active default model and its model catalog without
+/// starting a turn. Reads `<cwd>/.codex/config.toml` / `$CODEX_HOME/config.toml`
+/// / `~/.codex/config.toml` for the configured `model`, falling back to any
+/// `is_default` entry in `codex debug models`.
+pub async fn probe_models(cwd: &Path, requested: Option<&str>) -> Result<ModelCatalog> {
+    let mut catalog = debug_models(cwd, Duration::from_secs(20)).await?;
+    catalog.current = requested
+        .map(String::from)
+        .or_else(|| configured_model(cwd))
+        .or(catalog.current);
+    Ok(catalog)
+}
+
+/// Fast default-model lookup for `/new`: checks config.toml first (<1ms) and
+/// only invokes `codex debug models` if no model is configured.
+pub async fn probe_default_model(cwd: &Path, requested: Option<&str>) -> Option<String> {
+    if let Some(req) = requested {
+        return Some(req.to_string());
+    }
+    if let Some(model) = configured_model(cwd) {
+        return Some(model);
+    }
+    debug_models(cwd, Duration::from_secs(5))
+        .await
+        .ok()
+        .and_then(|c| c.current)
+}
+
+async fn debug_models(cwd: &Path, timeout: Duration) -> Result<ModelCatalog> {
     let mut command = Command::new("codex");
     command
         .arg("debug")
@@ -273,16 +295,78 @@ pub async fn list_models(cwd: &Path) -> Result<Vec<String>> {
         .current_dir(cwd)
         .kill_on_drop(true);
 
-    let output = match tokio::time::timeout(Duration::from_secs(20), command.output()).await {
+    let output = match tokio::time::timeout(timeout, command.output()).await {
         Ok(output) => output.context("running `codex debug models`")?,
-        Err(_) => bail!("`codex debug models` did not answer within 20s"),
+        Err(_) => bail!(
+            "`codex debug models` did not answer within {}s",
+            timeout.as_secs()
+        ),
     };
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         bail!("`codex debug models` exited {}: {err}", output.status);
     }
 
-    parse_model_catalog(&String::from_utf8_lossy(&output.stdout))
+    parse_model_catalog_info(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Read top-level `model = "..."` from Codex's config.toml files.
+pub fn configured_model(cwd: &Path) -> Option<String> {
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+    configured_model_from_paths(cwd, codex_home.as_deref())
+}
+
+fn configured_model_from_paths(cwd: &Path, codex_home: Option<&Path>) -> Option<String> {
+    let mut candidates = vec![cwd.join(".codex").join("config.toml")];
+    if let Some(dir) = codex_home {
+        candidates.push(dir.join("config.toml"));
+    }
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Some(model) = parse_toml_top_level_model(&raw) {
+                return Some(model);
+            }
+        }
+    }
+    None
+}
+
+/// Extract a top-level `model = "..."` (or `'...'`) from a TOML file, stopping
+/// before the first `[table]` header.
+pub fn parse_toml_top_level_model(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "model" {
+            continue;
+        }
+        let val = val.trim();
+        if let Some(rest) = val.strip_prefix('"') {
+            let end = rest.find('"')?;
+            let model = rest[..end].trim();
+            if !model.is_empty() {
+                return Some(model.to_string());
+            }
+        } else if let Some(rest) = val.strip_prefix('\'') {
+            let end = rest.find('\'')?;
+            let model = rest[..end].trim();
+            if !model.is_empty() {
+                return Some(model.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Arguments for one `codex exec` turn.
@@ -334,11 +418,9 @@ fn developer_instructions(brief: &str) -> String {
     format!("developer_instructions={quoted}")
 }
 
-/// The slugs the catalog lists. `visibility: "hide"` are the ones codex keeps
-/// out of its own model picker, and a slug nobody would pick from chat is the
-/// kind of thing that belongs there. If the field ever goes away, the whole
-/// catalog is the honest fallback rather than nothing.
-pub fn parse_model_catalog(out: &str) -> Result<Vec<String>> {
+/// Parse both the visible slugs and any `is_default: true` entry from
+/// `codex debug models` JSON output.
+pub fn parse_model_catalog_info(out: &str) -> Result<ModelCatalog> {
     let line = out
         .lines()
         .find(|line| line.trim_start().starts_with('{'))
@@ -352,17 +434,34 @@ pub fn parse_model_catalog(out: &str) -> Result<Vec<String>> {
 
     let mut listed: Vec<String> = Vec::new();
     let mut all: Vec<String> = Vec::new();
+    let mut default_model: Option<String> = None;
     for model in models {
         let slug = match model.get("slug").and_then(Value::as_str) {
             Some(slug) if !slug.is_empty() => slug.to_string(),
             _ => continue,
         };
+        if default_model.is_none() && model.get("is_default").and_then(Value::as_bool) == Some(true)
+        {
+            default_model = Some(slug.clone());
+        }
         all.push(slug.clone());
         if model.get("visibility").and_then(Value::as_str) == Some("list") {
             listed.push(slug);
         }
     }
-    Ok(if listed.is_empty() { all } else { listed })
+    Ok(ModelCatalog {
+        current: default_model,
+        models: if listed.is_empty() { all } else { listed },
+    })
+}
+
+/// The slugs the catalog lists. `visibility: "hide"` are the ones codex keeps
+/// out of its own model picker, and a slug nobody would pick from chat is the
+/// kind of thing that belongs there. If the field ever goes away, the whole
+/// catalog is the honest fallback rather than nothing.
+#[cfg(test)]
+pub fn parse_model_catalog(out: &str) -> Result<Vec<String>> {
+    parse_model_catalog_info(out).map(|c| c.models)
 }
 
 /// Turn one Codex frame into zero or more normalized events.
@@ -640,5 +739,35 @@ mod tests {
     fn a_stream_with_no_catalog_says_so() {
         let e = parse_model_catalog("mise … tools: codex@0.153.4\n").unwrap_err();
         assert!(e.to_string().contains("no JSON"), "{e}");
+    }
+
+    #[test]
+    fn top_level_toml_model_is_read_and_table_keys_are_ignored() {
+        let raw = r#"
+# comment
+model_provider = "local"
+model = "strata-qwen4-35b-a3b"
+
+[profiles.fast]
+model = "should-not-override"
+"#;
+        assert_eq!(
+            parse_toml_top_level_model(raw).as_deref(),
+            Some("strata-qwen4-35b-a3b")
+        );
+
+        let under_table = "[profiles.fast]\nmodel = \"nested\"\n";
+        assert_eq!(parse_toml_top_level_model(under_table), None);
+    }
+
+    #[test]
+    fn catalog_default_model_is_extracted_when_marked() {
+        let out = "{\"models\":[\
+            {\"slug\":\"gpt-5\",\"visibility\":\"list\",\"is_default\":false},\
+            {\"slug\":\"gpt-6\",\"visibility\":\"list\",\"is_default\":true}\
+        ]}";
+        let info = parse_model_catalog_info(out).unwrap();
+        assert_eq!(info.current.as_deref(), Some("gpt-6"));
+        assert_eq!(info.models, vec!["gpt-5", "gpt-6"]);
     }
 }

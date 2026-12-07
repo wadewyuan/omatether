@@ -177,6 +177,27 @@ struct PendingPermission {
     question: String,
 }
 
+/// How [`Core`] probes an agent for its default model and model catalog before
+/// a session has run a turn.
+#[derive(Clone)]
+enum ModelProbe {
+    /// Production: ask the agent's CLI/config and prewarm a live session when
+    /// an agent has no standalone model-list command (`claude`, `copilot`).
+    Live,
+    /// Unit tests: never invoke external CLIs or read real home configs.
+    #[cfg(test)]
+    Disabled,
+    /// Unit tests: deterministic probe response.
+    #[cfg(test)]
+    Stub(
+        Arc<
+            dyn Fn(&str, &std::path::Path, Option<&str>) -> Result<agent::ModelCatalog>
+                + Send
+                + Sync,
+        >,
+    ),
+}
+
 pub struct Core {
     store: Store,
     /// Where a permission question's tool input goes when it is too long to
@@ -263,6 +284,11 @@ pub struct Core {
     deferred: HashMap<ThreadKey, Vec<control::Op>>,
     agent_tx: mpsc::Sender<(ThreadKey, AgentEvent)>,
     agent_rx: mpsc::Receiver<(ThreadKey, AgentEvent)>,
+    /// Background `/model` probes report discovered default models back here
+    /// so `/status` sees them without waiting for the first turn.
+    model_probe_tx: mpsc::UnboundedSender<(ThreadKey, String, String)>,
+    model_probe_rx: mpsc::UnboundedReceiver<(ThreadKey, String, String)>,
+    model_probe: ModelProbe,
 }
 
 impl Core {
@@ -275,6 +301,7 @@ impl Core {
         state_dir: PathBuf,
     ) -> Self {
         let (agent_tx, agent_rx) = mpsc::channel(256);
+        let (model_probe_tx, model_probe_rx) = mpsc::unbounded_channel();
         // Pay for the lookup now, not inside the first /attach.
         hostname();
         let journal = Journal::new(state_dir.join("journal"));
@@ -307,6 +334,9 @@ impl Core {
             deferred: HashMap::new(),
             agent_tx,
             agent_rx,
+            model_probe_tx,
+            model_probe_rx,
+            model_probe: ModelProbe::Live,
         }
     }
 
@@ -350,6 +380,15 @@ impl Core {
                         tracing::error!("handling agent event: {e:#}");
                     }
                     self.announce_idle(&key);
+                }
+
+                Some((key, agent_name, model)) = self.model_probe_rx.recv() => {
+                    if let Ok(mut state) = self.state(&key) {
+                        if state.agent == agent_name && state.model.is_none() {
+                            state.model = Some(model);
+                            let _ = self.store.put(&state);
+                        }
+                    }
                 }
 
                 _ = tokio::time::sleep_until(release_at) => {
@@ -972,6 +1011,15 @@ impl Core {
         self.store.put(&state)?;
         self.labeled.insert(chat, false);
 
+        if agent::takes_model(&state.agent) {
+            if let Some(model) = self.resolve_default_model(&platform, &state).await {
+                if state.model.as_deref() != Some(model.as_str()) {
+                    state.model = Some(model);
+                    self.store.put(&state)?;
+                }
+            }
+        }
+
         let prefix = match closed_count {
             0 => String::new(),
             1 => "Closed 1 subtask. ".to_string(),
@@ -987,6 +1035,58 @@ impl Core {
             ),
         )?;
         Ok(platform)
+    }
+
+    /// Best-effort lookup of the model this thread's agent will run, so
+    /// `/new`, `/agent` and `/status` report the model right away rather than
+    /// deferring it until the first turn.
+    async fn resolve_default_model(
+        &mut self,
+        key: &ThreadKey,
+        state: &crate::store::ThreadState,
+    ) -> Option<String> {
+        if let Some(model) = self
+            .threads
+            .get(key)
+            .and_then(|t| t.session.current_model())
+        {
+            return Some(model);
+        }
+        let cwd = PathBuf::from(&state.cwd);
+        match &self.model_probe {
+            ModelProbe::Live => {
+                if let Some(model) = agent::probe_default_model(
+                    &state.agent,
+                    &cwd,
+                    state.requested_model.as_deref(),
+                )
+                .await
+                {
+                    return Some(model);
+                }
+                // Only fall back to prewarming a live handshake when neither
+                // settings nor a prior turn named a model and the directory
+                // exists — e.g. Claude/Copilot with no configured `model`.
+                if state.model.is_none()
+                    && state.requested_model.is_none()
+                    && agent::supports_session_prewarm(&state.agent)
+                    && cwd.is_dir()
+                    && self.ensure_thread(key).await.is_ok()
+                {
+                    return self
+                        .threads
+                        .get(key)
+                        .and_then(|t| t.session.current_model());
+                }
+                None
+            }
+            #[cfg(test)]
+            ModelProbe::Disabled => None,
+            #[cfg(test)]
+            ModelProbe::Stub(probe) => probe(&state.agent, &cwd, state.requested_model.as_deref())
+                .ok()
+                .and_then(|c| c.current),
+        }
     }
 
     async fn on_stop(&mut self, key: &ThreadKey) -> Result<()> {
@@ -1023,7 +1123,14 @@ impl Core {
     }
 
     async fn on_status(&mut self, key: &ThreadKey) -> Result<()> {
-        let state = self.state(key)?;
+        let mut state = self.state(key)?;
+
+        if state.model.is_none() && agent::takes_model(&state.agent) {
+            if let Some(model) = self.resolve_default_model(key, &state).await {
+                state.model = Some(model);
+                self.store.put(&state)?;
+            }
+        }
 
         let (running, awaiting, live_agent) = match self.threads.get(key) {
             Some(thread) => (
@@ -1380,6 +1487,7 @@ impl Core {
                 switch.from
             ));
         }
+        note.push_str(&format!("\nmodel {}", model_label(&state)));
         note.push_str(&switch_warning(name));
         self.say(key, &note)
     }
@@ -1534,6 +1642,13 @@ impl Core {
         state.requested_model = parked.as_ref().and_then(|p| p.requested_model.clone());
         self.store.put(&state)?;
 
+        if state.model.is_none() && agent::takes_model(&state.agent) {
+            if let Some(model) = self.resolve_default_model(key, &state).await {
+                state.model = Some(model);
+                self.store.put(&state)?;
+            }
+        }
+
         self.journal
             .note(key, &format!("switched from {from} to {name}"));
 
@@ -1580,7 +1695,7 @@ impl Core {
         let mut state = self.state(key)?;
 
         let wanted = match want {
-            ModelRequest::Report => return self.report_model(key, &state),
+            ModelRequest::Report => return self.report_model(key, state).await,
             ModelRequest::Reset => None,
             // Never a valid name in any of the three vocabularies, and the
             // shape of a sentence typed at a command: "/model use opus please".
@@ -1647,26 +1762,17 @@ impl Core {
 
     /// What `/model` says when asked nothing: what is running, and what else
     /// this agent has said it will take.
-    fn report_model(&mut self, key: &ThreadKey, state: &crate::store::ThreadState) -> Result<()> {
-        let mut note = match state.model.as_deref().or(state.requested_model.as_deref()) {
-            Some(model) => format!("{} is running {model}.", state.agent),
-            None => format!(
-                "{} has not said which model it runs; it reports one on the \
-                 first turn.",
-                state.agent
-            ),
-        };
-
-        // Worth saying when they differ, and only then: it is the difference
-        // between what runs now and what the next session will ask for.
-        match &state.requested_model {
-            Some(asked) if Some(asked.as_str()) != state.model.as_deref() => {
-                note.push_str(&format!(" Asked for: {asked}."));
-            }
-            _ => {}
-        }
-
+    async fn report_model(
+        &mut self,
+        key: &ThreadKey,
+        mut state: crate::store::ThreadState,
+    ) -> Result<()> {
         if !agent::takes_model(&state.agent) {
+            let mut note = format_model_header(
+                &state.agent,
+                state.model.as_deref(),
+                state.requested_model.as_deref(),
+            );
             note.push_str(
                 "\n\nThis one launches through omarchy-agent, which takes no \
                  model, so /model cannot change it from here.",
@@ -1674,40 +1780,129 @@ impl Core {
             return self.say(key, &note);
         }
 
-        note.push_str("\n\n/model <name> switches; /model default hands the choice back.");
-
-        // A list the agent volunteered first — for claude that is the one that
-        // names what this session actually runs, and it is only there while the
-        // session is up. A list hard-coded here would rot against the agent
-        // that knows.
-        let offered = self
-            .threads
-            .get(key)
-            .map(|thread| thread.session.models())
-            .unwrap_or_default();
-        if !offered.is_empty() {
-            note.push_str(&format!("\nIt offers: {}", offered.join(", ")));
-            return self.say(key, &note);
+        // Agents whose CLIs have no standalone model-list command (Claude Code,
+        // Copilot) report both their current model and full catalog during the
+        // session handshake (no prompt / no token spend). Prewarm the live
+        // session on first `/model` so the first check answers completely.
+        if !self.threads.contains_key(key)
+            && matches!(self.model_probe, ModelProbe::Live)
+            && agent::needs_session_for_models(&state.agent)
+        {
+            match self.ensure_thread(key).await {
+                Ok(()) => {}
+                Err(e) => {
+                    let cwd = PathBuf::from(&state.cwd);
+                    if state.model.is_none() {
+                        state.model = agent::probe_default_model(
+                            &state.agent,
+                            &cwd,
+                            state.requested_model.as_deref(),
+                        )
+                        .await;
+                    }
+                    let mut note = format_model_header(
+                        &state.agent,
+                        state.model.as_deref(),
+                        state.requested_model.as_deref(),
+                    );
+                    note.push_str(
+                        "\n\n/model <name> switches; /model default hands the choice back.",
+                    );
+                    note.push_str(&format!("\n{e:#}"));
+                    return self.say(key, &note);
+                }
+            }
         }
 
-        // Nothing volunteered, so ask the CLI — on a task of its own. Asking
-        // means waiting on a process, and this is the core's loop: waiting
-        // here stops every other thread's events and flushes for as long as it
-        // takes, which on the timeout path is twenty seconds. The finished
-        // note goes out through the same outbox everything else does, so it is
-        // still one message rather than two.
+        // A live session that volunteered its catalog (Claude, ACP) already has
+        // both what is running and what else it accepts.
+        if let Some(thread) = self.threads.get(key) {
+            let live_model = thread.session.current_model();
+            let offered = thread.session.models();
+            if let Some(model) = live_model {
+                if state.model.as_deref() != Some(model.as_str()) {
+                    state.model = Some(model);
+                    self.store.put(&state)?;
+                }
+            }
+            if !offered.is_empty() {
+                let mut note = format_model_header(
+                    &state.agent,
+                    state.model.as_deref(),
+                    state.requested_model.as_deref(),
+                );
+                note.push_str(
+                    "\n\n/model <name> switches; /model default hands the choice back.",
+                );
+                note.push_str(&format!("\nIt offers: {}", offered.join(", ")));
+                return self.say(key, &note);
+            }
+        }
+
+        // Nothing volunteered from a live session, so probe the CLI — on a task
+        // of its own so a slow process never stalls other threads. Probing gets
+        // both the active default model and the offered list before formatting
+        // the single reply.
+        let heading = (self.chat_is_labeled(key) && !self.main_needs_no_heading(key))
+            .then(|| self.task_heading(key));
         let Some(outbox) = self.outbox(key).cloned() else {
             return Ok(());
         };
+        let key_clone = key.clone();
         let name = state.agent.clone();
         let cwd = PathBuf::from(&state.cwd);
+        let stored_model = state.model.clone();
+        let requested_model = state.requested_model.clone();
+        let probe_mode = self.model_probe.clone();
+        let probe_tx = self.model_probe_tx.clone();
+
         tokio::spawn(async move {
-            match agent::list_models(&name, &cwd).await {
-                Ok(list) => note.push_str(&format!("\nIt offers: {}", list.join(", "))),
+            let probed = match probe_mode {
+                ModelProbe::Live => {
+                    agent::probe_models(&name, &cwd, requested_model.as_deref()).await
+                }
+                #[cfg(test)]
+                ModelProbe::Disabled => {
+                    if agent::needs_session_for_models(&name) {
+                        Err(anyhow::anyhow!(
+                            "{name}'s model list comes with a live session — send it a message \
+                             first, and /model will show it"
+                        ))
+                    } else {
+                        Err(anyhow::anyhow!("model probing disabled in test"))
+                    }
+                }
+                #[cfg(test)]
+                ModelProbe::Stub(probe) => probe(&name, &cwd, requested_model.as_deref()),
+            };
+
+            let (discovered, tail) = match probed {
+                Ok(catalog) => {
+                    if let Some(ref model) = catalog.current {
+                        if stored_model.is_none() {
+                            let _ = probe_tx.send((key_clone, name.clone(), model.clone()));
+                        }
+                    }
+                    let tail = if catalog.models.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nIt offers: {}", catalog.models.join(", "))
+                    };
+                    (catalog.current, tail)
+                }
                 // `{e:#}` and not `{e}`: the outermost context is the command
                 // that was run, and the reason it failed is behind it.
-                Err(e) => note.push_str(&format!("\n{e:#}")),
-            }
+                Err(e) => (None, format!("\n{e:#}")),
+            };
+
+            let effective = stored_model.as_deref().or(discovered.as_deref());
+            let mut note = format_model_header(&name, effective, requested_model.as_deref());
+            note.push_str("\n\n/model <name> switches; /model default hands the choice back.");
+            note.push_str(&tail);
+            let note = match heading {
+                Some(h) => prefix_title(&h, &note),
+                None => note,
+            };
             outbox.queue(OutJob::Say(note));
         });
         Ok(())
@@ -3974,6 +4169,25 @@ fn work_dir() -> Option<PathBuf> {
     }
 }
 
+/// First line of a `/model` report: what is running, plus `Asked for:` when
+/// what `/model` asked for differs from what the agent resolved it to.
+fn format_model_header(agent: &str, model: Option<&str>, requested: Option<&str>) -> String {
+    let mut note = match model.or(requested) {
+        Some(model) => format!("{agent} is running {model}."),
+        None => format!(
+            "{agent} has not said which model it runs; it reports one on the \
+             first turn."
+        ),
+    };
+    match requested {
+        Some(asked) if Some(asked) != model => {
+            note.push_str(&format!(" Asked for: {asked}."));
+        }
+        _ => {}
+    }
+    note
+}
+
 /// What to call this thread's model in a message sent when no agent process
 /// exists to ask — which is every `/new`, and `/status` on an idle thread.
 ///
@@ -4992,14 +5206,16 @@ mod tests {
     }
 
     fn core_with(channel: Arc<CountingChannel>, dir: &std::path::Path) -> Core {
-        Core::new(
+        let mut core = Core::new(
             Store::in_memory().unwrap(),
             vec![channel],
             PathBuf::from("/tmp"),
             "claude".into(),
             dir.to_path_buf(),
             dir.join("state"),
-        )
+        );
+        core.model_probe = ModelProbe::Disabled;
+        core
     }
 
     fn fake_key() -> ThreadKey {
@@ -5762,6 +5978,167 @@ mod tests {
         let last = sent.last().unwrap();
         assert!(last.contains("live session"), "how to get the list: {last}");
         assert!(!last.contains("It offers"), "nothing was offered: {last}");
+    }
+
+    #[tokio::test]
+    async fn first_model_check_reports_probed_current_model_and_catalog() {
+        let dir = std::env::temp_dir().join(format!("sb-model-probe-{}", std::process::id()));
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        core.model_probe = ModelProbe::Stub(Arc::new(|agent, _cwd, _req| {
+            assert_eq!(agent, "pi");
+            Ok(agent::ModelCatalog {
+                current: Some("llama-swap/strata-qwen4-35b-a3b".into()),
+                models: vec![
+                    "llama-swap/gemma-4-26b".into(),
+                    "llama-swap/strata-qwen4-35b-a3b".into(),
+                ],
+            })
+        }));
+
+        let mut state = core.state(&key).unwrap();
+        state.agent = "pi".into();
+        state.model = None;
+        core.store.put(&state).unwrap();
+
+        core.on_model(&key, ModelRequest::Report).await.unwrap();
+        settle().await;
+
+        let sent = channel.sent.lock().unwrap().clone();
+        let last = sent.last().unwrap();
+        assert!(
+            last.contains("pi is running llama-swap/strata-qwen4-35b-a3b."),
+            "current model reported on first /model: {last}"
+        );
+        assert!(
+            last.contains("It offers: llama-swap/gemma-4-26b, llama-swap/strata-qwen4-35b-a3b"),
+            "offered list reported on first /model: {last}"
+        );
+        assert!(!last.contains("first turn"), "should not defer: {last}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn new_session_reports_probed_model_agent_and_directory() {
+        let dir = std::env::temp_dir().join(format!("sb-new-probe-{}", std::process::id()));
+        let work = dir.join("Work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        core.fresh_cwd = Some(work.clone());
+        core.model_probe = ModelProbe::Stub(Arc::new(|agent, _cwd, _req| {
+            assert_eq!(agent, "opencode");
+            Ok(agent::ModelCatalog {
+                current: Some("llama-swap/strata-qwen4-35b-a3b".into()),
+                models: vec!["llama-swap/strata-qwen4-35b-a3b".into()],
+            })
+        }));
+
+        let mut state = core.state(&key).unwrap();
+        state.agent = "opencode".into();
+        state.model = None;
+        core.store.put(&state).unwrap();
+
+        core.on_new(&key).await.unwrap();
+        settle().await;
+
+        let after = core.state(&key).unwrap();
+        assert_eq!(
+            after.model.as_deref(),
+            Some("llama-swap/strata-qwen4-35b-a3b"),
+            "probed model persisted for /status"
+        );
+        let sent = channel.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("opencode"), "agent: {}", sent[0]);
+        assert!(sent[0].contains(&*work.to_string_lossy()), "dir: {}", sent[0]);
+        assert!(
+            sent[0].contains("llama-swap/strata-qwen4-35b-a3b"),
+            "model: {}",
+            sent[0]
+        );
+        assert!(!sent[0].contains("first turn"), "{}", sent[0]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn agent_switch_reports_probed_model_and_status_sees_it() {
+        let dir = std::env::temp_dir().join(format!("sb-agent-probe-{}", std::process::id()));
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        core.model_probe = ModelProbe::Stub(Arc::new(|agent, _cwd, _req| {
+            assert_eq!(agent, "codex");
+            Ok(agent::ModelCatalog {
+                current: Some("gpt-5.4".into()),
+                models: vec!["gpt-5.4".into()],
+            })
+        }));
+
+        let mut state = core.state(&key).unwrap();
+        state.model = Some("claude-opus-5".into());
+        core.store.put(&state).unwrap();
+
+        core.on_agent(&key, "codex").await.unwrap();
+        settle().await;
+
+        assert_eq!(core.state(&key).unwrap().model.as_deref(), Some("gpt-5.4"));
+        let sent = channel.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("Now using codex"), "{}", sent[0]);
+        assert!(sent[0].contains("model gpt-5.4"), "{}", sent[0]);
+        assert!(!sent[0].contains("first turn"), "{}", sent[0]);
+
+        core.on_status(&key).await.unwrap();
+        settle().await;
+
+        let sent = channel.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("agent    codex"), "{}", sent[1]);
+        assert!(sent[1].contains("model    gpt-5.4"), "{}", sent[1]);
+        assert!(!sent[1].contains("first turn"), "{}", sent[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn status_probes_model_when_unset() {
+        let dir = std::env::temp_dir().join(format!("sb-status-probe-{}", std::process::id()));
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        core.model_probe = ModelProbe::Stub(Arc::new(|agent, _cwd, _req| {
+            assert_eq!(agent, "pi");
+            Ok(agent::ModelCatalog {
+                current: Some("llama-swap/strata-qwen4-35b-a3b".into()),
+                models: vec!["llama-swap/strata-qwen4-35b-a3b".into()],
+            })
+        }));
+
+        let mut state = core.state(&key).unwrap();
+        state.agent = "pi".into();
+        state.model = None;
+        state.requested_model = None;
+        core.store.put(&state).unwrap();
+
+        core.on_status(&key).await.unwrap();
+        settle().await;
+
+        assert_eq!(
+            core.state(&key).unwrap().model.as_deref(),
+            Some("llama-swap/strata-qwen4-35b-a3b")
+        );
+        let sent = channel.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("model    llama-swap/strata-qwen4-35b-a3b"),
+            "{}",
+            sent[0]
+        );
+        assert!(!sent[0].contains("first turn"), "{}", sent[0]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

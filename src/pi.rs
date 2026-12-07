@@ -41,12 +41,12 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, ModelCatalog};
 use crate::event::AgentEvent;
 
 const EVENT_BUFFER: usize = 256;
@@ -223,6 +223,7 @@ async fn read_events(
 ) {
     let mut lines = BufReader::new(stdout).lines();
     let mut ended = false;
+    let mut reported_model: Option<String> = None;
 
     while let Ok(Some(line)) = lines.next_line().await {
         if cancelled.load(Ordering::SeqCst) {
@@ -258,6 +259,30 @@ async fn read_events(
         if frame.get("type").and_then(Value::as_str) == Some("session") {
             if let Some(id) = frame.get("id").and_then(Value::as_str) {
                 *session_id.lock().await = Some(id.to_string());
+            }
+        }
+
+        // Pi's `session` frame carries no model, while its assistant
+        // `message_start` / `message_end` frames carry `provider` and `model`.
+        // Report it once per turn (or if it changes) so `/model` and `/status`
+        // know what actually ran.
+        if let Some(model) = assistant_message_model(&frame) {
+            if reported_model.as_deref() != Some(model.as_str()) {
+                if let Some(id) = session_id.lock().await.clone() {
+                    reported_model = Some(model.clone());
+                    if tx
+                        .send(AgentEvent::Ready {
+                            session_id: id,
+                            model: Some(model),
+                            cwd: None,
+                            tools: Vec::new(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
             }
         }
 
@@ -423,6 +448,178 @@ fn normalize_tool_name(name: &str) -> String {
         "write" => "Write".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Extract `provider/model` (or `model`) from an assistant `message_start` or
+/// `message_end` frame, when present.
+pub fn assistant_message_model(frame: &Value) -> Option<String> {
+    let kind = frame.get("type").and_then(Value::as_str)?;
+    if !matches!(kind, "message_start" | "message_end") {
+        return None;
+    }
+    let msg = frame.get("message")?;
+    if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let id = msg
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let provider = msg
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(match provider {
+        Some(p) if !id.contains('/') => format!("{p}/{id}"),
+        _ => id.to_string(),
+    })
+}
+
+/// Ask `pi --mode rpc --no-session` for both the active model (`get_state`)
+/// and available models (`get_available_models`) in one fast local process,
+/// with no LLM call and no session file created. Falls back to
+/// `pi --list-models` if RPC does not return a list.
+pub async fn probe_models(cwd: &Path, requested: Option<&str>) -> Result<ModelCatalog> {
+    let rpc = run_rpc_probe(
+        cwd,
+        requested,
+        "{\"type\":\"get_state\"}\n{\"type\":\"get_available_models\"}\n",
+        Duration::from_secs(20),
+    )
+    .await;
+
+    if let Ok(mut catalog) = rpc {
+        if !catalog.models.is_empty() {
+            if catalog.current.is_none() {
+                catalog.current = requested.map(String::from);
+            }
+            return Ok(catalog);
+        }
+        let models = list_models(cwd).await?;
+        return Ok(ModelCatalog {
+            current: catalog.current.or_else(|| requested.map(String::from)),
+            models,
+        });
+    }
+
+    let models = list_models(cwd).await?;
+    Ok(ModelCatalog {
+        current: requested.map(String::from),
+        models,
+    })
+}
+
+/// Fast active-model lookup for `/new` via `pi --mode rpc --no-session`
+/// (`get_state` only, no LLM call, no session saved).
+pub async fn probe_default_model(cwd: &Path, requested: Option<&str>) -> Option<String> {
+    run_rpc_probe(
+        cwd,
+        requested,
+        "{\"type\":\"get_state\"}\n",
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()
+    .and_then(|c| c.current)
+    .or_else(|| requested.map(String::from))
+}
+
+async fn run_rpc_probe(
+    cwd: &Path,
+    requested: Option<&str>,
+    requests: &str,
+    timeout: Duration,
+) -> Result<ModelCatalog> {
+    let mut command = Command::new("pi");
+    command
+        .args(["--mode", "rpc", "--no-session"])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(model) = requested {
+        command.args(["--model", model]);
+    }
+
+    let mut child = command
+        .spawn()
+        .context("spawning `pi --mode rpc --no-session`")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(requests.as_bytes()).await.ok();
+        stdin.shutdown().await.ok();
+    }
+
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(output) => output.context("running `pi --mode rpc --no-session`")?,
+        Err(_) => bail!(
+            "`pi --mode rpc --no-session` did not answer within {}s",
+            timeout.as_secs()
+        ),
+    };
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "`pi --mode rpc --no-session` exited {}: {err}",
+            output.status
+        );
+    }
+
+    Ok(parse_rpc_probe(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Parse `get_state` and `get_available_models` response frames from
+/// `pi --mode rpc --no-session` stdout (ignoring non-JSON shim lines).
+pub fn parse_rpc_probe(out: &str) -> ModelCatalog {
+    let format_entry = |obj: &Value| -> Option<String> {
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let provider = obj
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(match provider {
+            Some(p) if !id.contains('/') => format!("{p}/{id}"),
+            _ => id.to_string(),
+        })
+    };
+
+    let mut current = None;
+    let mut models = Vec::new();
+    for raw in out.lines() {
+        let line = raw.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if frame.get("type").and_then(Value::as_str) != Some("response")
+            || frame.get("success").and_then(Value::as_bool) != Some(true)
+        {
+            continue;
+        }
+        match frame.get("command").and_then(Value::as_str) {
+            Some("get_state") => {
+                if let Some(model) = frame.pointer("/data/model").and_then(format_entry) {
+                    current = Some(model);
+                }
+            }
+            Some("get_available_models") => {
+                if let Some(list) = frame.pointer("/data/models").and_then(Value::as_array) {
+                    models = list.iter().filter_map(format_entry).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    ModelCatalog { current, models }
 }
 
 /// The models `pi --list-models` says it will take, from the CLI itself
@@ -690,5 +887,44 @@ mod tests {
         let out = "mise ~/.config/mise/config.toml tools: pi@0.85.1\n\
                    provider     model\n";
         assert!(parse_model_list(out).is_empty());
+    }
+
+    #[test]
+    fn rpc_probe_reads_current_and_available_models() {
+        let out = "mise ~/.config/mise/config.toml tools: pi@1.8.0\n\
+            {\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"model\":{\"id\":\"strata-qwen4-35b-a3b\",\"provider\":\"llama-swap\"}}}\n\
+            {\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"gemma-4-26b\",\"provider\":\"llama-swap\"},{\"id\":\"strata-qwen4-35b-a3b\",\"provider\":\"llama-swap\"}]}}\n";
+        let catalog = parse_rpc_probe(out);
+        assert_eq!(
+            catalog.current.as_deref(),
+            Some("llama-swap/strata-qwen4-35b-a3b")
+        );
+        assert_eq!(
+            catalog.models,
+            vec!["llama-swap/gemma-4-26b", "llama-swap/strata-qwen4-35b-a3b"]
+        );
+    }
+
+    #[test]
+    fn assistant_message_reports_active_model() {
+        let assistant = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "provider": "llama-swap",
+                "model": "strata-qwen4-35b-a3b",
+                "content": []
+            }
+        });
+        assert_eq!(
+            assistant_message_model(&assistant).as_deref(),
+            Some("llama-swap/strata-qwen4-35b-a3b")
+        );
+
+        let user = json!({
+            "type": "message_end",
+            "message": { "role": "user", "model": "ignored", "content": [] }
+        });
+        assert_eq!(assistant_message_model(&user), None);
     }
 }

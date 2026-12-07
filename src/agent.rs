@@ -65,11 +65,16 @@ pub trait Agent: Send {
         bail!("{} cannot be told which model to run", self.name())
     }
 
+    /// The model this live session is running, when it has reported one.
+    fn current_model(&self) -> Option<String> {
+        None
+    }
+
     /// Model names this agent has said it accepts, if it ever said.
     ///
     /// Empty is "it did not say", not "there are none". Claude Code
     /// volunteers its catalog in the handshake; codex and pi volunteer
-    /// nothing, and the way to ask their CLIs is [`list_models`].
+    /// nothing, and the way to ask their CLIs is [`probe_models`].
     fn models(&self) -> Vec<String> {
         Vec::new()
     }
@@ -298,6 +303,83 @@ pub fn gating_agents() -> Vec<&'static str> {
         .collect()
 }
 
+/// What an agent's CLI or handshake reported about its models without
+/// spending a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelCatalog {
+    /// The model the agent would run right now (its default, or the resolved
+    /// form of the model `/model` asked for), when known.
+    pub current: Option<String>,
+    /// Model names the agent offers.
+    pub models: Vec<String>,
+}
+
+/// Whether this agent keeps a long-lived session that reports its model
+/// catalog during startup handshake (no prompt / no token spend).
+pub fn supports_session_prewarm(agent: &str) -> bool {
+    matches!(
+        backend_for(agent),
+        Some(Backend::Claude) | Some(Backend::Acp)
+    )
+}
+
+/// Whether this agent's CLI has no standalone "list models" command, so a live
+/// session handshake is the only way to obtain its model list.
+pub fn needs_session_for_models(agent: &str) -> bool {
+    matches!(backend_for(agent), Some(Backend::Claude))
+        || matches!(
+            crate::acp::Profile::for_agent(agent),
+            Some(crate::acp::Profile::Copilot)
+        )
+}
+
+/// Ask the agent's CLI for both its current model and its model catalog,
+/// without starting a conversation session.
+pub async fn probe_models(
+    agent: &str,
+    cwd: &Path,
+    requested: Option<&str>,
+) -> Result<ModelCatalog> {
+    match backend_for(agent) {
+        Some(Backend::Codex) => crate::codex::probe_models(cwd, requested).await,
+        Some(Backend::Pi) => crate::pi::probe_models(cwd, requested).await,
+        Some(Backend::Claude) => bail!(
+            "claude's model list comes with a live session — send it a message \
+             first, and /model will show it"
+        ),
+        Some(Backend::Acp) => match crate::acp::Profile::for_agent(agent) {
+            Some(profile) => crate::acp::probe_models(profile, cwd, requested).await,
+            None => bail!("{agent} has no ACP profile"),
+        },
+        Some(Backend::Tmux) => bail!("{agent} runs through omarchy-agent, which takes no model"),
+        None => bail!("unknown agent '{agent}'"),
+    }
+}
+
+/// Best-effort lightweight lookup of the model `agent` would run in `cwd`
+/// without starting a conversation session (used by `/new` and `/model`).
+pub async fn probe_default_model(
+    agent: &str,
+    cwd: &Path,
+    requested: Option<&str>,
+) -> Option<String> {
+    if !cwd.is_dir() {
+        return None;
+    }
+    match backend_for(agent) {
+        Some(Backend::Codex) => crate::codex::probe_default_model(cwd, requested).await,
+        Some(Backend::Pi) => crate::pi::probe_default_model(cwd, requested).await,
+        Some(Backend::Claude) => requested
+            .map(String::from)
+            .or_else(|| crate::claude::configured_model(cwd)),
+        Some(Backend::Acp) => match crate::acp::Profile::for_agent(agent) {
+            Some(profile) => crate::acp::probe_default_model(profile, cwd, requested).await,
+            None => None,
+        },
+        Some(Backend::Tmux) | None => None,
+    }
+}
+
 /// Ask the agent's CLI for its model catalog, without a session.
 ///
 /// Where [`Agent::models`] is what an agent volunteered on its own — Claude
@@ -307,21 +389,9 @@ pub fn gating_agents() -> Vec<&'static str> {
 /// list possible before the first turn or after a `/new`. Claude Code and
 /// copilot have no such command, so their answer is how to get one; the error
 /// is worded that way because it is shown to the person who asked.
+#[cfg(test)]
 pub async fn list_models(agent: &str, cwd: &Path) -> Result<Vec<String>> {
-    match backend_for(agent) {
-        Some(Backend::Codex) => crate::codex::list_models(cwd).await,
-        Some(Backend::Pi) => crate::pi::list_models(cwd).await,
-        Some(Backend::Claude) => bail!(
-            "claude's model list comes with a live session — send it a message \
-             first, and /model will show it"
-        ),
-        Some(Backend::Acp) => match crate::acp::Profile::for_agent(agent) {
-            Some(profile) => crate::acp::list_models(profile, cwd).await,
-            None => bail!("{agent} has no ACP profile"),
-        },
-        Some(Backend::Tmux) => bail!("{agent} runs through omarchy-agent, which takes no model"),
-        None => bail!("unknown agent '{agent}'"),
-    }
+    probe_models(agent, cwd, None).await.map(|c| c.models)
 }
 
 /// Start an agent, whichever backend drives it.
@@ -546,5 +616,35 @@ mod tests {
         assert_eq!(backend_for("codex"), Some(Backend::Codex));
         assert_eq!(backend_for("pi"), Some(Backend::Pi));
         assert_eq!(backend_for("omp"), Some(Backend::Tmux));
+    }
+
+    #[tokio::test]
+    #[ignore = "runs local CLIs (pi, opencode, codex, grok, agy) without spending a turn"]
+    async fn live_probe_models_reports_current_and_list() {
+        let cwd = std::env::current_dir().unwrap();
+        for agent in ["pi", "opencode", "codex", "grok", "agy"] {
+            if !on_path(agent) {
+                continue;
+            }
+            let catalog = probe_models(agent, &cwd, None)
+                .await
+                .unwrap_or_else(|e| panic!("{agent} probe_models failed: {e:#}"));
+            let default = probe_default_model(agent, &cwd, None).await;
+            eprintln!(
+                "[{agent}] current={:?} default={:?} count={}",
+                catalog.current,
+                default,
+                catalog.models.len()
+            );
+            assert!(
+                catalog.current.is_some(),
+                "{agent} should report current model"
+            );
+            assert!(
+                !catalog.models.is_empty(),
+                "{agent} should report model list"
+            );
+            assert_eq!(catalog.current, default, "{agent} current vs default");
+        }
     }
 }

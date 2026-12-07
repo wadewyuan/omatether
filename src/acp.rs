@@ -46,7 +46,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, ModelCatalog};
 use crate::event::{AgentEvent, Decision};
 
 const EVENT_BUFFER: usize = 256;
@@ -383,6 +383,8 @@ pub struct AcpSession {
     /// What the agent ran before anyone asked, so `/model default` can go
     /// back to it — ACP has no "unset".
     default_model: Option<String>,
+    /// What this session is currently running.
+    current_model: Option<String>,
 }
 
 /// How this agent takes a model change, learned from its session reply.
@@ -529,6 +531,7 @@ impl AcpSession {
             models,
             model_switch,
             default_model: current.clone(),
+            current_model: current.clone(),
         };
 
         // A model asked for earlier and accepted then. Not fatal if it is
@@ -549,6 +552,7 @@ impl AcpSession {
                 }
             }
         }
+        this.current_model = model.clone();
 
         if let Some(failed) = resumed.err() {
             let _ = tx
@@ -604,6 +608,7 @@ impl AcpSession {
         if !models.is_empty() {
             self.models = models;
         }
+        self.current_model = current.clone().or_else(|| Some(model.to_string()));
         Ok(current)
     }
 }
@@ -1328,6 +1333,10 @@ impl Agent for AcpSession {
         self.switch_model(&target).await
     }
 
+    fn current_model(&self) -> Option<String> {
+        self.current_model.clone()
+    }
+
     fn models(&self) -> Vec<String> {
         self.models.clone()
     }
@@ -1407,16 +1416,29 @@ impl Agent for AcpSession {
     }
 }
 
-/// The models opencode and grok will take, from `opencode models` and
-/// `grok models` — local, no session needed. Copilot has no such command, so
-/// its list comes with a session.
-pub async fn list_models(profile: Profile, cwd: &Path) -> Result<Vec<String>> {
+/// The models opencode, grok and agy will take — plus their configured default
+/// model when the CLI or settings report one — without starting an ACP session.
+/// Copilot has no such command, so its catalog comes with a session.
+pub async fn probe_models(
+    profile: Profile,
+    cwd: &Path,
+    requested: Option<&str>,
+) -> Result<ModelCatalog> {
     match profile {
         Profile::Opencode => {
-            let mut command = Command::new("opencode");
-            command.arg("models").current_dir(cwd).kill_on_drop(true);
-            let output = match tokio::time::timeout(Duration::from_secs(20), command.output()).await
-            {
+            let mut list_cmd = Command::new("opencode");
+            list_cmd.arg("models").current_dir(cwd).kill_on_drop(true);
+            let list_fut = tokio::time::timeout(Duration::from_secs(20), list_cmd.output());
+
+            let cfg_fut = async {
+                if requested.is_some() {
+                    return None;
+                }
+                opencode_config_model(cwd, Duration::from_secs(10)).await
+            };
+
+            let (list_res, cfg_model) = tokio::join!(list_fut, cfg_fut);
+            let output = match list_res {
                 Ok(output) => output.context("running `opencode models`")?,
                 Err(_) => bail!("`opencode models` did not answer within 20s"),
             };
@@ -1427,7 +1449,10 @@ pub async fn list_models(profile: Profile, cwd: &Path) -> Result<Vec<String>> {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            Ok(parse_model_lines(&String::from_utf8_lossy(&output.stdout)))
+            Ok(ModelCatalog {
+                current: requested.map(String::from).or(cfg_model),
+                models: parse_model_lines(&String::from_utf8_lossy(&output.stdout)),
+            })
         }
         Profile::Grok => {
             let mut command = Command::new("grok");
@@ -1444,7 +1469,11 @@ pub async fn list_models(profile: Profile, cwd: &Path) -> Result<Vec<String>> {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            Ok(parse_grok_models(&String::from_utf8_lossy(&output.stdout)))
+            let mut catalog = parse_grok_catalog(&String::from_utf8_lossy(&output.stdout));
+            if let Some(req) = requested {
+                catalog.current = Some(req.to_string());
+            }
+            Ok(catalog)
         }
         Profile::Agy => {
             let mut command = Command::new("agy");
@@ -1461,13 +1490,156 @@ pub async fn list_models(profile: Profile, cwd: &Path) -> Result<Vec<String>> {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            Ok(parse_agy_models(&String::from_utf8_lossy(&output.stdout)))
+            let entries = parse_agy_entries(&String::from_utf8_lossy(&output.stdout));
+            let current = requested
+                .map(|req| resolve_agy_model(&entries, req))
+                .or_else(|| {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    agy_configured_model(home.as_deref())
+                        .map(|raw| resolve_agy_model(&entries, &raw))
+                });
+            Ok(ModelCatalog {
+                current,
+                models: entries.into_iter().map(|(id, _)| id).collect(),
+            })
         }
         Profile::Copilot => bail!(
             "copilot's model list comes with a live session — send it a message \
              first, and /model will show it"
         ),
     }
+}
+
+/// Fast default-model lookup for `/new` without starting an ACP session.
+pub async fn probe_default_model(
+    profile: Profile,
+    cwd: &Path,
+    requested: Option<&str>,
+) -> Option<String> {
+    if let Some(req) = requested {
+        return Some(req.to_string());
+    }
+    match profile {
+        Profile::Opencode => opencode_config_model(cwd, Duration::from_secs(5)).await,
+        Profile::Grok => {
+            let mut command = Command::new("grok");
+            command.arg("models").current_dir(cwd).kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+                .await
+                .ok()?
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            parse_grok_catalog(&String::from_utf8_lossy(&output.stdout)).current
+        }
+        Profile::Agy => {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let raw = agy_configured_model(home.as_deref())?;
+            if !raw.contains(char::is_whitespace) {
+                return Some(raw);
+            }
+            // Settings stores the display name ("Gemini 4 Neon (High)"); map it
+            // back to the canonical model id via `agy models` when possible.
+            let mut command = Command::new("agy");
+            command.arg("models").current_dir(cwd).kill_on_drop(true);
+            if let Ok(Ok(output)) =
+                tokio::time::timeout(Duration::from_secs(5), command.output()).await
+            {
+                if output.status.success() {
+                    let entries = parse_agy_entries(&String::from_utf8_lossy(&output.stdout));
+                    return Some(resolve_agy_model(&entries, &raw));
+                }
+            }
+            Some(raw)
+        }
+        Profile::Copilot => {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            copilot_configured_model(home.as_deref())
+        }
+    }
+}
+
+async fn opencode_config_model(cwd: &Path, timeout: Duration) -> Option<String> {
+    let mut command = Command::new("opencode");
+    command
+        .args(["debug", "config"])
+        .current_dir(cwd)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_opencode_config_model(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Extract the active default model from `opencode debug config` JSON output.
+/// Handles both object (`{"providerID": "p", "model": "m"}`) and string
+/// (`"p/m"`) shapes across merged config documents.
+pub fn parse_opencode_config_model(out: &str) -> Option<String> {
+    let start = out.find(['[', '{'])?;
+    let parsed: Value = serde_json::from_str(&out[start..]).ok()?;
+    let extract = |obj: &Value| -> Option<String> {
+        let model = obj.get("model")?;
+        if let Some(s) = model.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        let provider = model
+            .get("providerID")
+            .or_else(|| model.get("provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let id = model
+            .get("model")
+            .or_else(|| model.get("modelID"))
+            .or_else(|| model.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(match provider {
+            Some(p) => format!("{p}/{id}"),
+            None => id.to_string(),
+        })
+    };
+
+    if let Some(list) = parsed.as_array() {
+        let mut found = None;
+        for entry in list {
+            if let Some(model) = entry.get("info").and_then(extract).or_else(|| extract(entry)) {
+                found = Some(model);
+            }
+        }
+        return found;
+    }
+    extract(&parsed)
+}
+
+fn agy_configured_model(home: Option<&Path>) -> Option<String> {
+    let path = home?.join(".gemini/antigravity-cli/settings.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn copilot_configured_model(home: Option<&Path>) -> Option<String> {
+    let path = home?.join(".copilot/config.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 /// `provider/model`, one per line. Anything with a space in it is not a model
@@ -1481,37 +1653,75 @@ pub fn parse_model_lines(out: &str) -> Vec<String> {
 }
 
 /// `agy models`: `<id>\t<display name>` per line, after a "Fetching…" line.
-/// Every id it lists is one `session/set_config_option` takes — the effort
-/// suffix (`claude-opus-5-5-high`) as well as the base the session reports.
-pub fn parse_agy_models(out: &str) -> Vec<String> {
+fn parse_agy_entries(out: &str) -> Vec<(String, String)> {
     out.lines()
         .filter_map(|line| {
-            let (id, _name) = line.split_once('\t')?;
+            let (id, name) = line.split_once('\t')?;
             let id = id.trim();
-            (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
+            (!id.is_empty() && !id.contains(char::is_whitespace))
+                .then(|| (id.to_string(), name.trim().to_string()))
         })
         .collect()
+}
+
+fn resolve_agy_model(entries: &[(String, String)], raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((id, _)) = entries
+        .iter()
+        .find(|(id, name)| id == trimmed || name.eq_ignore_ascii_case(trimmed))
+    {
+        return id.clone();
+    }
+    trimmed.to_string()
+}
+
+/// `agy models`: `<id>\t<display name>` per line, after a "Fetching…" line.
+/// Every id it lists is one `session/set_config_option` takes — the effort
+/// suffix (`claude-opus-5-5-high`) as well as the base the session reports.
+#[cfg(test)]
+pub fn parse_agy_models(out: &str) -> Vec<String> {
+    parse_agy_entries(out)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Parse both the default model and full model list from `grok models`.
+pub fn parse_grok_catalog(out: &str) -> ModelCatalog {
+    let mut current = None;
+    let mut models = Vec::new();
+    for raw in out.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("Default model:") {
+            let name = rest.trim();
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                current = Some(name.to_string());
+            }
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("* ").or_else(|| line.strip_prefix("- ")) else {
+            continue;
+        };
+        let rest = rest.trim();
+        let is_default = line.starts_with("* ") || rest.ends_with(" (default)");
+        let name = rest.strip_suffix(" (default)").unwrap_or(rest).trim();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            continue;
+        }
+        if is_default && current.is_none() {
+            current = Some(name.to_string());
+        }
+        models.push(name.to_string());
+    }
+    ModelCatalog { current, models }
 }
 
 /// A model line from `grok models`: `* grok-4.7 (default)` or `- grok-4.6`.
 /// The login prose and a mise activation line are neither, so this does not
 /// assume the payload is line one. `(default)` is a marker, not part of the id.
+#[cfg(test)]
 pub fn parse_grok_models(out: &str) -> Vec<String> {
-    out.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let rest = line
-                .strip_prefix("* ")
-                .or_else(|| line.strip_prefix("- "))?;
-            let name = rest.trim();
-            let name = name.strip_suffix(" (default)").unwrap_or(name);
-            if name.is_empty() || name.contains(char::is_whitespace) {
-                None
-            } else {
-                Some(name.to_string())
-            }
-        })
-        .collect()
+    parse_grok_catalog(out).models
 }
 
 #[cfg(test)]
@@ -2110,11 +2320,54 @@ with open(marker, "a") as f:
             models: Vec::new(),
             model_switch: ModelSwitch::None,
             default_model: None,
+            current_model: None,
         };
 
         session.shutdown().await.unwrap();
         let recorded = std::fs::read_to_string(&marker).unwrap();
         assert_eq!(recorded, "ses_graceful:eof");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_debug_config_extracts_active_model() {
+        let out = r#"mise ~/.config/mise/config.toml tools: opencode@2.4.5
+[
+  {"type":"document","path":"/home/u/.config/opencode/opencode.json","info":{"model":{"providerID":"llama-swap","model":"strata-qwen4-35b-a3b"}}},
+  {"type":"directory","path":"/home/u/.config/opencode","info":{}}
+]"#;
+        assert_eq!(
+            parse_opencode_config_model(out).as_deref(),
+            Some("llama-swap/strata-qwen4-35b-a3b")
+        );
+
+        let string_shape = r#"[{"type":"document","info":{"model":"opencode/big-pickle"}}]"#;
+        assert_eq!(
+            parse_opencode_config_model(string_shape).as_deref(),
+            Some("opencode/big-pickle")
+        );
+    }
+
+    #[test]
+    fn grok_models_extracts_default_and_list() {
+        let out = "You are not authenticated.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6\n";
+        let catalog = parse_grok_catalog(out);
+        assert_eq!(catalog.current.as_deref(), Some("grok-4.7"));
+        assert_eq!(catalog.models, vec!["grok-4.7", "grok-4.6"]);
+    }
+
+    #[test]
+    fn agy_display_name_resolves_to_model_id() {
+        let entries = parse_agy_entries(
+            "Fetching...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n",
+        );
+        assert_eq!(
+            resolve_agy_model(&entries, "Gemini 4 Neon (High)"),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(
+            resolve_agy_model(&entries, "gemini-4-neon-low"),
+            "gemini-4-neon-low"
+        );
     }
 }
