@@ -32,6 +32,8 @@ pub enum Command {
     },
     /// Read or change the model the agent runs.
     Model(ModelRequest),
+    /// Read or change the reasoning/thinking effort level.
+    Effort(EffortRequest),
     /// Get the line to type to take over at a real terminal.
     Attach,
     /// Hand a file on this machine to the chat.
@@ -64,6 +66,17 @@ pub enum ModelRequest {
     /// `/model <name>` — run this one from now on.
     Set(String),
     /// `/model default` — back to whatever the agent picks for itself.
+    Reset,
+}
+
+/// What `/effort` was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortRequest {
+    /// `/effort` — what is running, and what levels are offered.
+    Report,
+    /// `/effort <level>` — run at this effort level from now on.
+    Set(String),
+    /// `/effort default` / `reset` / `auto` — back to the agent's default.
     Reset,
 }
 
@@ -109,6 +122,11 @@ pub fn parse(text: &str) -> Command {
             // Not lowercased: a model id is the agent's to spell, not ours.
             _ => ModelRequest::Set(rest.to_string()),
         }),
+        "/effort" => Command::Effort(match rest.to_ascii_lowercase().as_str() {
+            "" => EffortRequest::Report,
+            "default" | "reset" | "auto" => EffortRequest::Reset,
+            _ => EffortRequest::Set(rest.to_string()),
+        }),
         "/attach" => Command::Attach,
         "/send" => Command::Send(rest.to_string()),
         "/log" => Command::Log,
@@ -141,6 +159,7 @@ omatether — your coding agent, over chat
                pass this task to another agent with what has happened so
                far and start it working — for when one hits its usage limit
 /model [name]  which model the agent runs (/model default to undo)
+/effort [lvl]  reasoning effort level (/effort default to undo)
 /attach        how to take over at a real terminal
 /send <path>   have the bridge send you a file it made
 /status        agent, model, directory, session, whether a turn is running
@@ -276,6 +295,25 @@ mod tests {
         // that does nothing in --print mode — so passing this through would
         // land a message that silently accomplishes nothing.
         assert!(matches!(parse("/model haiku"), Command::Model(_)));
+    }
+
+    #[test]
+    fn effort_reads_sets_and_resets() {
+        assert_eq!(parse("/effort"), Command::Effort(EffortRequest::Report));
+        assert_eq!(
+            parse("/effort high"),
+            Command::Effort(EffortRequest::Set("high".into()))
+        );
+        assert_eq!(
+            parse("/effort default"),
+            Command::Effort(EffortRequest::Reset)
+        );
+        assert_eq!(
+            parse("/effort RESET"),
+            Command::Effort(EffortRequest::Reset)
+        );
+        assert_eq!(parse("/effort auto"), Command::Effort(EffortRequest::Reset));
+        assert!(HELP.contains("/effort"));
     }
 
     #[test]

@@ -36,9 +36,10 @@ pub const COMMANDS: &[(&str, &str, bool)] = &[
     ("cd", "set the working directory", true),
     ("agent", "switch agent (claude, codex, pi, ...)", true),
     ("model", "which model the agent runs", true),
+    ("effort", "reasoning effort level", true),
     ("attach", "how to take over at a real terminal", false),
     ("send", "send me a file the agent made", true),
-    ("status", "agent, model, directory, session", false),
+    ("status", "agent, model, effort, directory, session", false),
     (
         "log",
         "the last turn in full, every tool call included",

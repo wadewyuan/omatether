@@ -46,10 +46,31 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-use crate::agent::{Agent, ModelCatalog};
+use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::AgentEvent;
 
 const EVENT_BUFFER: usize = 256;
+
+/// Valid `--thinking` values accepted by Pi (`pi --help`). Pi only logs a
+/// stderr warning on unknown levels rather than exiting non-zero, so we check
+/// against this list up front.
+pub const VALID_THINKING_LEVELS: &[&str] = &[
+    "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+pub fn validate_thinking_level(level: &str) -> Result<String> {
+    let trimmed = level.trim();
+    if let Some(&canonical) = VALID_THINKING_LEVELS
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(canonical.to_string());
+    }
+    bail!(
+        "pi does not accept effort '{trimmed}' — valid values: {}",
+        VALID_THINKING_LEVELS.join(", ")
+    )
+}
 
 pub struct Config {
     pub cwd: PathBuf,
@@ -58,6 +79,8 @@ pub struct Config {
     /// `--model`, or `None` to let Pi pick. Pi's own vocabulary: a pattern, a
     /// `provider/id`, or either with a `:<thinking>` suffix.
     pub model: Option<String>,
+    /// `--thinking`, or `None` to let Pi pick.
+    pub effort: Option<String>,
     /// `--append-system-prompt`: see [`crate::agent::SpawnConfig::brief`].
     pub brief: Option<String>,
     /// Set on the agent's process: `OMATETHER_THREAD` and `OMATETHER_CTL`,
@@ -73,6 +96,7 @@ pub struct PiSession {
     /// Passed to every turn's process; see the Codex adapter's note on why it
     /// is a plain field.
     model: Option<String>,
+    effort: Option<String>,
     brief: Option<String>,
     env: Vec<(String, String)>,
     events: mpsc::Sender<AgentEvent>,
@@ -92,6 +116,7 @@ impl PiSession {
                 cwd: config.cwd,
                 session_id: Arc::new(Mutex::new(config.session_id)),
                 model: config.model,
+                effort: config.effort,
                 brief: config.brief,
                 env: config.env,
                 events: tx,
@@ -139,6 +164,9 @@ impl Agent for PiSession {
         }
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
+        }
+        if let Some(effort) = &self.effort {
+            command.arg("--thinking").arg(effort);
         }
         // Every turn is its own process, so every turn is told.
         if let Some(brief) = &self.brief {
@@ -194,6 +222,28 @@ impl Agent for PiSession {
     async fn set_model(&mut self, model: Option<&str>) -> Result<Option<String>> {
         self.model = model.map(String::from);
         Ok(None)
+    }
+
+    async fn set_effort(&mut self, effort: Option<&str>) -> Result<Option<String>> {
+        match effort {
+            None => {
+                self.effort = None;
+                Ok(None)
+            }
+            Some(level) => {
+                let canonical = validate_thinking_level(level)?;
+                self.effort = Some(canonical.clone());
+                Ok(Some(canonical))
+            }
+        }
+    }
+
+    fn current_effort(&self) -> Option<String> {
+        self.effort.clone().or_else(configured_effort)
+    }
+
+    fn efforts(&self) -> Vec<String> {
+        VALID_THINKING_LEVELS.iter().map(|s| (*s).into()).collect()
     }
 
     async fn cancel(&mut self) -> Result<()> {
@@ -477,58 +527,105 @@ pub fn assistant_message_model(frame: &Value) -> Option<String> {
     })
 }
 
-/// Ask `pi --mode rpc --no-session` for both the active model (`get_state`)
-/// and available models (`get_available_models`) in one fast local process,
-/// with no LLM call and no session file created. Falls back to
+/// Ask `pi --mode rpc --no-session` for both the active model/thinking level
+/// (`get_state`) and available models (`get_available_models`) in one fast
+/// local process, with no LLM call and no session file created. Falls back to
 /// `pi --list-models` if RPC does not return a list.
-pub async fn probe_models(cwd: &Path, requested: Option<&str>) -> Result<ModelCatalog> {
+pub async fn probe_models(
+    cwd: &Path,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+) -> Result<ModelCatalog> {
     let rpc = run_rpc_probe(
         cwd,
-        requested,
+        requested_model,
+        requested_effort,
         "{\"type\":\"get_state\"}\n{\"type\":\"get_available_models\"}\n",
         Duration::from_secs(20),
     )
     .await;
 
     if let Ok(mut catalog) = rpc {
+        if catalog.current.is_none() {
+            catalog.current = requested_model.map(String::from);
+        }
+        if catalog.current_effort.is_none() {
+            catalog.current_effort = requested_effort
+                .map(String::from)
+                .or_else(configured_effort);
+        }
         if !catalog.models.is_empty() {
-            if catalog.current.is_none() {
-                catalog.current = requested.map(String::from);
-            }
             return Ok(catalog);
         }
         let models = list_models(cwd).await?;
-        return Ok(ModelCatalog {
-            current: catalog.current.or_else(|| requested.map(String::from)),
-            models,
-        });
+        catalog.models = models;
+        return Ok(catalog);
     }
 
     let models = list_models(cwd).await?;
     Ok(ModelCatalog {
-        current: requested.map(String::from),
+        current: requested_model.map(String::from),
         models,
+        current_effort: requested_effort
+            .map(String::from)
+            .or_else(configured_effort),
+        efforts: VALID_THINKING_LEVELS.iter().map(|s| (*s).into()).collect(),
     })
 }
 
-/// Fast active-model lookup for `/new` via `pi --mode rpc --no-session`
-/// (`get_state` only, no LLM call, no session saved).
-pub async fn probe_default_model(cwd: &Path, requested: Option<&str>) -> Option<String> {
-    run_rpc_probe(
+/// Fast active-model and effort lookup for `/new` and `/status` via
+/// `pi --mode rpc --no-session` (`get_state` only, no LLM call, no session
+/// saved).
+pub async fn probe_defaults(
+    cwd: &Path,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+) -> ActiveDefaults {
+    if let Ok(catalog) = run_rpc_probe(
         cwd,
-        requested,
+        requested_model,
+        requested_effort,
         "{\"type\":\"get_state\"}\n",
         Duration::from_secs(5),
     )
     .await
-    .ok()
-    .and_then(|c| c.current)
-    .or_else(|| requested.map(String::from))
+    {
+        return ActiveDefaults {
+            model: catalog.current.or_else(|| requested_model.map(String::from)),
+            effort: catalog
+                .current_effort
+                .or_else(|| requested_effort.map(String::from))
+                .or_else(configured_effort),
+        };
+    }
+    ActiveDefaults {
+        model: requested_model.map(String::from),
+        effort: requested_effort
+            .map(String::from)
+            .or_else(configured_effort),
+    }
+}
+
+/// Fallback reading `defaultThinkingLevel` from Pi's `settings.json`.
+pub fn configured_effort() -> Option<String> {
+    let dir = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi/agent")))?;
+    let raw = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get("defaultThinkingLevel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 async fn run_rpc_probe(
     cwd: &Path,
-    requested: Option<&str>,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
     requests: &str,
     timeout: Duration,
 ) -> Result<ModelCatalog> {
@@ -540,8 +637,11 @@ async fn run_rpc_probe(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(model) = requested {
+    if let Some(model) = requested_model {
         command.args(["--model", model]);
+    }
+    if let Some(effort) = requested_effort {
+        command.args(["--thinking", effort]);
     }
 
     let mut child = command
@@ -592,6 +692,8 @@ pub fn parse_rpc_probe(out: &str) -> ModelCatalog {
 
     let mut current = None;
     let mut models = Vec::new();
+    let mut current_effort = None;
+    let mut reasoning_supported = true;
     for raw in out.lines() {
         let line = raw.trim();
         if !line.starts_with('{') {
@@ -610,6 +712,20 @@ pub fn parse_rpc_probe(out: &str) -> ModelCatalog {
                 if let Some(model) = frame.pointer("/data/model").and_then(format_entry) {
                     current = Some(model);
                 }
+                if let Some(level) = frame
+                    .pointer("/data/thinkingLevel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    current_effort = Some(level.to_string());
+                }
+                if let Some(supports) = frame
+                    .pointer("/data/model/reasoning")
+                    .and_then(Value::as_bool)
+                {
+                    reasoning_supported = supports;
+                }
             }
             Some("get_available_models") => {
                 if let Some(list) = frame.pointer("/data/models").and_then(Value::as_array) {
@@ -619,7 +735,17 @@ pub fn parse_rpc_probe(out: &str) -> ModelCatalog {
             _ => {}
         }
     }
-    ModelCatalog { current, models }
+    let efforts = if reasoning_supported {
+        VALID_THINKING_LEVELS.iter().map(|s| (*s).into()).collect()
+    } else {
+        Vec::new()
+    };
+    ModelCatalog {
+        current,
+        models,
+        current_effort,
+        efforts,
+    }
 }
 
 /// The models `pi --list-models` says it will take, from the CLI itself
@@ -892,7 +1018,7 @@ mod tests {
     #[test]
     fn rpc_probe_reads_current_and_available_models() {
         let out = "mise ~/.config/mise/config.toml tools: pi@1.8.0\n\
-            {\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"model\":{\"id\":\"strata-qwen4-35b-a3b\",\"provider\":\"llama-swap\"}}}\n\
+            {\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"model\":{\"id\":\"strata-qwen4-35b-a3b\",\"provider\":\"llama-swap\",\"reasoning\":true},\"thinkingLevel\":\"high\"}}\n\
             {\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"gemma-4-26b\",\"provider\":\"llama-swap\"},{\"id\":\"strata-qwen4-35b-a3b\",\"provider\":\"llama-swap\"}]}}\n";
         let catalog = parse_rpc_probe(out);
         assert_eq!(
@@ -903,6 +1029,14 @@ mod tests {
             catalog.models,
             vec!["llama-swap/gemma-4-26b", "llama-swap/strata-qwen4-35b-a3b"]
         );
+        assert_eq!(catalog.current_effort.as_deref(), Some("high"));
+        assert!(catalog.efforts.contains(&"max".to_string()));
+    }
+
+    #[test]
+    fn thinking_level_validation_rejects_unknown_values() {
+        assert_eq!(validate_thinking_level("HIGH").unwrap(), "high");
+        assert!(validate_thinking_level("bogus").is_err());
     }
 
     #[test]

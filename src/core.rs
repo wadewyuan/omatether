@@ -19,7 +19,7 @@ use crate::agent::{self, Agent};
 use crate::channel::{
     inbox, Attachment, Audience, Channel, Inbound, InboundKind, TaskPick, ThreadKey,
 };
-use crate::command::{self, Command, ModelRequest};
+use crate::command::{self, Command, EffortRequest, ModelRequest};
 use crate::control;
 use crate::event::{AgentEvent, Decision};
 use crate::journal::{self, Journal};
@@ -284,10 +284,10 @@ pub struct Core {
     deferred: HashMap<ThreadKey, Vec<control::Op>>,
     agent_tx: mpsc::Sender<(ThreadKey, AgentEvent)>,
     agent_rx: mpsc::Receiver<(ThreadKey, AgentEvent)>,
-    /// Background `/model` probes report discovered default models back here
-    /// so `/status` sees them without waiting for the first turn.
-    model_probe_tx: mpsc::UnboundedSender<(ThreadKey, String, String)>,
-    model_probe_rx: mpsc::UnboundedReceiver<(ThreadKey, String, String)>,
+    /// Background `/model` and `/effort` probes report discovered defaults back
+    /// here so `/status` sees them without waiting for the first turn.
+    model_probe_tx: mpsc::UnboundedSender<(ThreadKey, String, Option<String>, Option<String>)>,
+    model_probe_rx: mpsc::UnboundedReceiver<(ThreadKey, String, Option<String>, Option<String>)>,
     model_probe: ModelProbe,
 }
 
@@ -382,11 +382,21 @@ impl Core {
                     self.announce_idle(&key);
                 }
 
-                Some((key, agent_name, model)) = self.model_probe_rx.recv() => {
+                Some((key, agent_name, model, effort)) = self.model_probe_rx.recv() => {
                     if let Ok(mut state) = self.state(&key) {
-                        if state.agent == agent_name && state.model.is_none() {
-                            state.model = Some(model);
-                            let _ = self.store.put(&state);
+                        if state.agent == agent_name {
+                            let mut dirty = false;
+                            if state.model.is_none() && model.is_some() {
+                                state.model = model;
+                                dirty = true;
+                            }
+                            if state.effort.is_none() && effort.is_some() {
+                                state.effort = effort;
+                                dirty = true;
+                            }
+                            if dirty {
+                                let _ = self.store.put(&state);
+                            }
                         }
                     }
                 }
@@ -816,6 +826,7 @@ impl Core {
             Command::Agent(name) => self.on_agent(key, &name).await?,
             Command::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await?,
             Command::Model(want) => self.on_model(key, want).await?,
+            Command::Effort(want) => self.on_effort(key, want).await?,
             Command::Attach => self.on_attach(key).await?,
             Command::Send(path) => self.on_send(key, &path).await?,
             Command::Log => self.on_log(key)?,
@@ -992,6 +1003,8 @@ impl Core {
         // Forget the agent's handle rather than inventing one: the next turn
         // starts a conversation and the agent tells us what to call it.
         state.session_id = None;
+        state.effort = None;
+        state.requested_effort = None;
         // And start where an agent launched from Omarchy starts (or wherever
         // OMATETHER_WORK_DIR says), rather than
         // wherever the last session happened to leave this thread. `/new` is
@@ -1012,11 +1025,22 @@ impl Core {
         self.labeled.insert(chat, false);
 
         if agent::takes_model(&state.agent) {
-            if let Some(model) = self.resolve_default_model(&platform, &state).await {
+            let defaults = self.resolve_defaults(&platform, &state).await;
+            let mut dirty = false;
+            if let Some(model) = defaults.model {
                 if state.model.as_deref() != Some(model.as_str()) {
                     state.model = Some(model);
-                    self.store.put(&state)?;
+                    dirty = true;
                 }
+            }
+            if let Some(effort) = defaults.effort {
+                if state.effort.as_deref() != Some(effort.as_str()) {
+                    state.effort = Some(effort);
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.store.put(&state)?;
             }
         }
 
@@ -1037,32 +1061,33 @@ impl Core {
         Ok(platform)
     }
 
-    /// Best-effort lookup of the model this thread's agent will run, so
-    /// `/new`, `/agent` and `/status` report the model right away rather than
-    /// deferring it until the first turn.
-    async fn resolve_default_model(
+    /// Best-effort lookup of the model and effort this thread's agent will run,
+    /// so `/new`, `/agent` and `/status` report them right away rather than
+    /// deferring until the first turn.
+    async fn resolve_defaults(
         &mut self,
         key: &ThreadKey,
         state: &crate::store::ThreadState,
-    ) -> Option<String> {
-        if let Some(model) = self
-            .threads
-            .get(key)
-            .and_then(|t| t.session.current_model())
-        {
-            return Some(model);
+    ) -> agent::ActiveDefaults {
+        if let Some(thread) = self.threads.get(key) {
+            let model = thread.session.current_model();
+            let effort = thread.session.current_effort();
+            if model.is_some() || effort.is_some() {
+                return agent::ActiveDefaults { model, effort };
+            }
         }
         let cwd = PathBuf::from(&state.cwd);
         match &self.model_probe {
             ModelProbe::Live => {
-                if let Some(model) = agent::probe_default_model(
+                let mut defaults = agent::probe_defaults(
                     &state.agent,
                     &cwd,
                     state.requested_model.as_deref(),
+                    state.requested_effort.as_deref(),
                 )
-                .await
-                {
-                    return Some(model);
+                .await;
+                if defaults.model.is_some() {
+                    return defaults;
                 }
                 // Only fall back to prewarming a live handshake when neither
                 // settings nor a prior turn named a model and the directory
@@ -1073,19 +1098,24 @@ impl Core {
                     && cwd.is_dir()
                     && self.ensure_thread(key).await.is_ok()
                 {
-                    return self
-                        .threads
-                        .get(key)
-                        .and_then(|t| t.session.current_model());
+                    if let Some(thread) = self.threads.get(key) {
+                        defaults.model = thread.session.current_model();
+                        if defaults.effort.is_none() {
+                            defaults.effort = thread.session.current_effort();
+                        }
+                    }
                 }
-                None
+                defaults
             }
             #[cfg(test)]
-            ModelProbe::Disabled => None,
+            ModelProbe::Disabled => agent::ActiveDefaults::default(),
             #[cfg(test)]
             ModelProbe::Stub(probe) => probe(&state.agent, &cwd, state.requested_model.as_deref())
-                .ok()
-                .and_then(|c| c.current),
+                .map(|c| agent::ActiveDefaults {
+                    model: c.current,
+                    effort: c.current_effort,
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -1125,9 +1155,18 @@ impl Core {
     async fn on_status(&mut self, key: &ThreadKey) -> Result<()> {
         let mut state = self.state(key)?;
 
-        if state.model.is_none() && agent::takes_model(&state.agent) {
-            if let Some(model) = self.resolve_default_model(key, &state).await {
-                state.model = Some(model);
+        if (state.model.is_none() || state.effort.is_none()) && agent::takes_model(&state.agent) {
+            let defaults = self.resolve_defaults(key, &state).await;
+            let mut dirty = false;
+            if state.model.is_none() && defaults.model.is_some() {
+                state.model = defaults.model;
+                dirty = true;
+            }
+            if state.effort.is_none() && defaults.effort.is_some() {
+                state.effort = defaults.effort;
+                dirty = true;
+            }
+            if dirty {
                 self.store.put(&state)?;
             }
         }
@@ -1628,6 +1667,8 @@ impl Core {
                     session_id: state.session_id.clone(),
                     model: state.model.clone(),
                     requested_model: state.requested_model.clone(),
+                    effort: state.effort.clone(),
+                    requested_effort: state.requested_effort.clone(),
                     seen: self.journal.len(key),
                 },
             )?;
@@ -1640,11 +1681,22 @@ impl Core {
         state.session_id = parked.as_ref().and_then(|p| p.session_id.clone());
         state.model = parked.as_ref().and_then(|p| p.model.clone());
         state.requested_model = parked.as_ref().and_then(|p| p.requested_model.clone());
+        state.effort = parked.as_ref().and_then(|p| p.effort.clone());
+        state.requested_effort = parked.as_ref().and_then(|p| p.requested_effort.clone());
         self.store.put(&state)?;
 
-        if state.model.is_none() && agent::takes_model(&state.agent) {
-            if let Some(model) = self.resolve_default_model(key, &state).await {
-                state.model = Some(model);
+        if (state.model.is_none() || state.effort.is_none()) && agent::takes_model(&state.agent) {
+            let defaults = self.resolve_defaults(key, &state).await;
+            let mut dirty = false;
+            if state.model.is_none() && defaults.model.is_some() {
+                state.model = defaults.model;
+                dirty = true;
+            }
+            if state.effort.is_none() && defaults.effort.is_some() {
+                state.effort = defaults.effort;
+                dirty = true;
+            }
+            if dirty {
                 self.store.put(&state)?;
             }
         }
@@ -1692,45 +1744,56 @@ impl Core {
     /// Claude Code changes it on the live session, and the two agents that run
     /// a process per turn simply pass a different flag to the next one.
     async fn on_model(&mut self, key: &ThreadKey, want: ModelRequest) -> Result<()> {
+        let state = self.state(key)?;
+        if matches!(want, ModelRequest::Report) {
+            return self.report_model(key, state).await;
+        }
+        match self.apply_model_change(key, want).await? {
+            Ok(note) | Err(note) => self.say(key, &note),
+        }
+    }
+
+    async fn apply_model_change(
+        &mut self,
+        key: &ThreadKey,
+        want: ModelRequest,
+    ) -> Result<std::result::Result<String, String>> {
         let mut state = self.state(key)?;
 
         let wanted = match want {
-            ModelRequest::Report => return self.report_model(key, state).await,
+            ModelRequest::Report => unreachable!("handled by caller"),
             ModelRequest::Reset => None,
-            // Never a valid name in any of the three vocabularies, and the
+            // Never a valid name in any of the vocabularies, and the
             // shape of a sentence typed at a command: "/model use opus please".
             ModelRequest::Set(name) if name.split_whitespace().count() > 1 => {
-                let note = format!(
+                return Ok(Err(format!(
                     "Usage: /model <name>\n\nNo model is called '{name}'. \
                      /model on its own says what is running."
-                );
-                return self.say(key, &note);
+                )));
             }
             ModelRequest::Set(name) => Some(name),
         };
 
         if !agent::takes_model(&state.agent) {
-            let note = format!(
+            return Ok(Err(format!(
                 "{} runs through omarchy-agent, which takes no model. Set it in \
                  {}'s own config, or /attach and change it there. /agent claude, \
                  codex, pi, opencode or copilot for one that can be told from here.",
                 state.agent, state.agent
-            );
-            return self.say(key, &note);
+            )));
         }
 
         // Tell the session, when one is up. This is also the only place a name
         // is checked: Claude Code answers a bad one with a reason, while
         // `--model` at spawn takes anything and fails a turn later instead.
-        let confirmed = match self.threads.get_mut(key) {
+        let (confirmed, live_effort) = match self.threads.get_mut(key) {
             Some(thread) => match thread.session.set_model(wanted.as_deref()).await {
-                Ok(resolved) => Some(resolved),
+                Ok(resolved) => (Some(resolved), Some(thread.session.current_effort())),
                 Err(e) => {
-                    let note = format!("{} would not take that: {e}", state.agent);
-                    return self.say(key, &note);
+                    return Ok(Err(format!("{} would not take that: {e}", state.agent)));
                 }
             },
-            None => None,
+            None => (None, None),
         };
 
         // What the agent resolved it to, else what was typed, else nothing —
@@ -1739,13 +1802,26 @@ impl Core {
         let checked = confirmed.is_some();
         state.model = confirmed.flatten().or_else(|| wanted.clone());
         state.requested_model = wanted.clone();
+        if let Some(effort) = live_effort {
+            state.effort = effort;
+        }
         self.store.put(&state)?;
 
+        let effort_display = state
+            .effort
+            .as_deref()
+            .or(state.requested_effort.as_deref());
         let mut note = match (&wanted, &state.model) {
-            (Some(_), Some(model)) => {
-                format!("From the next turn, {} runs {model}.", state.agent)
-            }
-            (None, Some(model)) => format!("{} picks its own model again ({model}).", state.agent),
+            (Some(_), Some(model)) => format!(
+                "From the next turn, {} runs {}.",
+                state.agent,
+                format_model_and_effort(model, effort_display)
+            ),
+            (None, Some(model)) => format!(
+                "{} picks its own model again ({}).",
+                state.agent,
+                format_model_and_effort(model, effort_display)
+            ),
             (_, None) => format!("{} picks its own model again.", state.agent),
         };
 
@@ -1757,7 +1833,297 @@ impl Core {
                  does not know it, the next turn is where that shows up.",
             );
         }
-        self.say(key, &note)
+        Ok(Ok(note))
+    }
+
+    /// Read or change the reasoning/thinking effort level for this thread.
+    async fn on_effort(&mut self, key: &ThreadKey, want: EffortRequest) -> Result<()> {
+        let state = self.state(key)?;
+        if matches!(want, EffortRequest::Report) {
+            return self.report_effort(key, state).await;
+        }
+        match self.apply_effort_change(key, want).await? {
+            Ok(note) | Err(note) => self.say(key, &note),
+        }
+    }
+
+    async fn apply_effort_change(
+        &mut self,
+        key: &ThreadKey,
+        want: EffortRequest,
+    ) -> Result<std::result::Result<String, String>> {
+        let mut state = self.state(key)?;
+
+        let wanted = match want {
+            EffortRequest::Report => unreachable!("handled by caller"),
+            EffortRequest::Reset => None,
+            EffortRequest::Set(level) if level.split_whitespace().count() > 1 => {
+                return Ok(Err(format!(
+                    "Usage: /effort <level>\n\nNo effort level is called '{level}'. \
+                     /effort on its own says what is running."
+                )));
+            }
+            EffortRequest::Set(level) => Some(level),
+        };
+
+        if !agent::takes_effort(&state.agent) {
+            return Ok(Err(format!(
+                "{} runs through omarchy-agent, which takes no effort level. \
+                 /agent claude, codex, pi, opencode, grok or agy for one that can \
+                 be told from here.",
+                state.agent
+            )));
+        }
+
+        // For long-lived sessions (Claude, ACP) in live mode, prewarm so the
+        // agent validates and applies the effort level immediately rather than
+        // accepting an unverified string.
+        if !self.threads.contains_key(key)
+            && matches!(self.model_probe, ModelProbe::Live)
+            && agent::supports_session_prewarm(&state.agent)
+            && PathBuf::from(&state.cwd).is_dir()
+        {
+            if let Err(e) = self.ensure_thread(key).await {
+                return Ok(Err(format!("could not start {}: {e:#}", state.agent)));
+            }
+        }
+
+        let resolved = match self.threads.get_mut(key) {
+            Some(thread) => match thread.session.set_effort(wanted.as_deref()).await {
+                Ok(resolved) => {
+                    if let Some(model) = thread.session.current_model() {
+                        state.model = Some(model);
+                    }
+                    resolved
+                }
+                Err(e) => {
+                    return Ok(Err(format!("{} would not take that: {e}", state.agent)));
+                }
+            },
+            None => match wanted.as_deref() {
+                Some(level) => match agent::backend_for(&state.agent) {
+                    Some(agent::Backend::Pi) => match crate::pi::validate_thinking_level(level) {
+                        Ok(canonical) => Some(canonical),
+                        Err(e) => {
+                            return Ok(Err(format!("{} would not take that: {e}", state.agent)));
+                        }
+                    },
+                    Some(agent::Backend::Codex) if matches!(self.model_probe, ModelProbe::Live) => {
+                        let cwd = PathBuf::from(&state.cwd);
+                        let active_model = state
+                            .model
+                            .as_deref()
+                            .or(state.requested_model.as_deref());
+                        match crate::codex::validate_effort(&cwd, active_model, level).await {
+                            Ok(canonical) => Some(canonical),
+                            Err(e) => {
+                                return Ok(Err(format!(
+                                    "{} would not take that: {e}",
+                                    state.agent
+                                )));
+                            }
+                        }
+                    }
+                    _ => Some(level.to_string()),
+                },
+                None => {
+                    let cwd = PathBuf::from(&state.cwd);
+                    if matches!(self.model_probe, ModelProbe::Live) && cwd.is_dir() {
+                        agent::probe_defaults(
+                            &state.agent,
+                            &cwd,
+                            state.requested_model.as_deref(),
+                            None,
+                        )
+                        .await
+                        .effort
+                    } else {
+                        None
+                    }
+                }
+            },
+        };
+
+        state.requested_effort = wanted.as_ref().map(|_| {
+            resolved
+                .clone()
+                .unwrap_or_else(|| wanted.clone().unwrap_or_default())
+        });
+        state.effort = resolved.clone();
+        self.store.put(&state)?;
+
+        let model_name = state
+            .model
+            .as_deref()
+            .or(state.requested_model.as_deref());
+        let note = match (&wanted, &state.effort) {
+            (Some(_), Some(effort)) => match model_name {
+                Some(m) => format!(
+                    "From the next turn, {} runs {}.",
+                    state.agent,
+                    format_model_and_effort(m, Some(effort))
+                ),
+                None => format!("From the next turn, {} effort is {effort}.", state.agent),
+            },
+            (None, Some(effort)) => match model_name {
+                Some(m) => format!(
+                    "{} is back on its default effort ({}).",
+                    state.agent,
+                    format_model_and_effort(m, Some(effort))
+                ),
+                None => format!("{} is back on its default effort ({effort}).", state.agent),
+            },
+            (_, None) => format!("{} is back on its default effort.", state.agent),
+        };
+        Ok(Ok(note))
+    }
+
+    async fn report_effort(
+        &mut self,
+        key: &ThreadKey,
+        mut state: crate::store::ThreadState,
+    ) -> Result<()> {
+        if !agent::takes_effort(&state.agent) {
+            let note = format!(
+                "{} runs through omarchy-agent, which takes no effort level.",
+                state.agent
+            );
+            return self.say(key, &note);
+        }
+
+        if !self.threads.contains_key(key)
+            && matches!(self.model_probe, ModelProbe::Live)
+            && agent::supports_session_prewarm(&state.agent)
+            && PathBuf::from(&state.cwd).is_dir()
+        {
+            if let Err(e) = self.ensure_thread(key).await {
+                let mut note = format_effort_header(
+                    &state.agent,
+                    state.model.as_deref().or(state.requested_model.as_deref()),
+                    state.effort.as_deref(),
+                    state.requested_effort.as_deref(),
+                );
+                note.push_str(
+                    "\n\n/effort <level> switches; /effort default hands the choice back.",
+                );
+                note.push_str(&format!("\n{e:#}"));
+                return self.say(key, &note);
+            }
+        }
+
+        if let Some(thread) = self.threads.get(key) {
+            let live_model = thread.session.current_model();
+            let live_effort = thread.session.current_effort();
+            let offered = thread.session.efforts();
+            let mut dirty = false;
+            if let Some(model) = live_model {
+                if state.model.as_deref() != Some(model.as_str()) {
+                    state.model = Some(model);
+                    dirty = true;
+                }
+            }
+            if let Some(effort) = live_effort {
+                if state.effort.as_deref() != Some(effort.as_str()) {
+                    state.effort = Some(effort);
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.store.put(&state)?;
+            }
+            if !offered.is_empty() || agent::supports_session_prewarm(&state.agent) {
+                let mut note = format_effort_header(
+                    &state.agent,
+                    state.model.as_deref().or(state.requested_model.as_deref()),
+                    state.effort.as_deref(),
+                    state.requested_effort.as_deref(),
+                );
+                if offered.is_empty() {
+                    note.push_str("\n\nThis model does not expose configurable effort levels.");
+                } else {
+                    note.push_str(
+                        "\n\n/effort <level> switches; /effort default hands the choice back.",
+                    );
+                    note.push_str(&format!("\nIt offers: {}", offered.join(", ")));
+                }
+                return self.say(key, &note);
+            }
+        }
+
+        let heading = (self.chat_is_labeled(key) && !self.main_needs_no_heading(key))
+            .then(|| self.task_heading(key));
+        let Some(outbox) = self.outbox(key).cloned() else {
+            return Ok(());
+        };
+        let key_clone = key.clone();
+        let name = state.agent.clone();
+        let cwd = PathBuf::from(&state.cwd);
+        let stored_model = state.model.clone();
+        let requested_model = state.requested_model.clone();
+        let stored_effort = state.effort.clone();
+        let requested_effort = state.requested_effort.clone();
+        let probe_mode = self.model_probe.clone();
+        let probe_tx = self.model_probe_tx.clone();
+
+        tokio::spawn(async move {
+            let probed = match probe_mode {
+                ModelProbe::Live => {
+                    agent::probe_models(
+                        &name,
+                        &cwd,
+                        requested_model.as_deref(),
+                        requested_effort.as_deref(),
+                    )
+                    .await
+                }
+                #[cfg(test)]
+                ModelProbe::Disabled => Err(anyhow::anyhow!("effort probing disabled in test")),
+                #[cfg(test)]
+                ModelProbe::Stub(probe) => probe(&name, &cwd, requested_model.as_deref()),
+            };
+
+            let (discovered_model, discovered_effort, tail) = match probed {
+                Ok(catalog) => {
+                    if (stored_model.is_none() && catalog.current.is_some())
+                        || (stored_effort.is_none() && catalog.current_effort.is_some())
+                    {
+                        let _ = probe_tx.send((
+                            key_clone,
+                            name.clone(),
+                            catalog.current.clone(),
+                            catalog.current_effort.clone(),
+                        ));
+                    }
+                    let tail = if catalog.efforts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nIt offers: {}", catalog.efforts.join(", "))
+                    };
+                    (catalog.current, catalog.current_effort, tail)
+                }
+                Err(e) => (None, None, format!("\n{e:#}")),
+            };
+
+            let effective_model = stored_model
+                .as_deref()
+                .or(discovered_model.as_deref())
+                .or(requested_model.as_deref());
+            let effective_effort = stored_effort.as_deref().or(discovered_effort.as_deref());
+            let mut note = format_effort_header(
+                &name,
+                effective_model,
+                effective_effort,
+                requested_effort.as_deref(),
+            );
+            note.push_str("\n\n/effort <level> switches; /effort default hands the choice back.");
+            note.push_str(&tail);
+            let note = match heading {
+                Some(h) => prefix_title(&h, &note),
+                None => note,
+            };
+            outbox.queue(OutJob::Say(note));
+        });
+        Ok(())
     }
 
     /// What `/model` says when asked nothing: what is running, and what else
@@ -1772,6 +2138,7 @@ impl Core {
                 &state.agent,
                 state.model.as_deref(),
                 state.requested_model.as_deref(),
+                state.effort.as_deref().or(state.requested_effort.as_deref()),
             );
             note.push_str(
                 "\n\nThis one launches through omarchy-agent, which takes no \
@@ -1792,18 +2159,26 @@ impl Core {
                 Ok(()) => {}
                 Err(e) => {
                     let cwd = PathBuf::from(&state.cwd);
-                    if state.model.is_none() {
-                        state.model = agent::probe_default_model(
+                    if state.model.is_none() || state.effort.is_none() {
+                        let defaults = agent::probe_defaults(
                             &state.agent,
                             &cwd,
                             state.requested_model.as_deref(),
+                            state.requested_effort.as_deref(),
                         )
                         .await;
+                        if state.model.is_none() {
+                            state.model = defaults.model;
+                        }
+                        if state.effort.is_none() {
+                            state.effort = defaults.effort;
+                        }
                     }
                     let mut note = format_model_header(
                         &state.agent,
                         state.model.as_deref(),
                         state.requested_model.as_deref(),
+                        state.effort.as_deref().or(state.requested_effort.as_deref()),
                     );
                     note.push_str(
                         "\n\n/model <name> switches; /model default hands the choice back.",
@@ -1818,18 +2193,30 @@ impl Core {
         // both what is running and what else it accepts.
         if let Some(thread) = self.threads.get(key) {
             let live_model = thread.session.current_model();
+            let live_effort = thread.session.current_effort();
             let offered = thread.session.models();
+            let mut dirty = false;
             if let Some(model) = live_model {
                 if state.model.as_deref() != Some(model.as_str()) {
                     state.model = Some(model);
-                    self.store.put(&state)?;
+                    dirty = true;
                 }
+            }
+            if let Some(effort) = live_effort {
+                if state.effort.as_deref() != Some(effort.as_str()) {
+                    state.effort = Some(effort);
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.store.put(&state)?;
             }
             if !offered.is_empty() {
                 let mut note = format_model_header(
                     &state.agent,
                     state.model.as_deref(),
                     state.requested_model.as_deref(),
+                    state.effort.as_deref().or(state.requested_effort.as_deref()),
                 );
                 note.push_str(
                     "\n\n/model <name> switches; /model default hands the choice back.",
@@ -1853,13 +2240,21 @@ impl Core {
         let cwd = PathBuf::from(&state.cwd);
         let stored_model = state.model.clone();
         let requested_model = state.requested_model.clone();
+        let stored_effort = state.effort.clone();
+        let requested_effort = state.requested_effort.clone();
         let probe_mode = self.model_probe.clone();
         let probe_tx = self.model_probe_tx.clone();
 
         tokio::spawn(async move {
             let probed = match probe_mode {
                 ModelProbe::Live => {
-                    agent::probe_models(&name, &cwd, requested_model.as_deref()).await
+                    agent::probe_models(
+                        &name,
+                        &cwd,
+                        requested_model.as_deref(),
+                        requested_effort.as_deref(),
+                    )
+                    .await
                 }
                 #[cfg(test)]
                 ModelProbe::Disabled => {
@@ -1876,27 +2271,41 @@ impl Core {
                 ModelProbe::Stub(probe) => probe(&name, &cwd, requested_model.as_deref()),
             };
 
-            let (discovered, tail) = match probed {
+            let (discovered_model, discovered_effort, tail) = match probed {
                 Ok(catalog) => {
-                    if let Some(ref model) = catalog.current {
-                        if stored_model.is_none() {
-                            let _ = probe_tx.send((key_clone, name.clone(), model.clone()));
-                        }
+                    if (stored_model.is_none() && catalog.current.is_some())
+                        || (stored_effort.is_none() && catalog.current_effort.is_some())
+                    {
+                        let _ = probe_tx.send((
+                            key_clone,
+                            name.clone(),
+                            catalog.current.clone(),
+                            catalog.current_effort.clone(),
+                        ));
                     }
                     let tail = if catalog.models.is_empty() {
                         String::new()
                     } else {
                         format!("\nIt offers: {}", catalog.models.join(", "))
                     };
-                    (catalog.current, tail)
+                    (catalog.current, catalog.current_effort, tail)
                 }
                 // `{e:#}` and not `{e}`: the outermost context is the command
                 // that was run, and the reason it failed is behind it.
-                Err(e) => (None, format!("\n{e:#}")),
+                Err(e) => (None, None, format!("\n{e:#}")),
             };
 
-            let effective = stored_model.as_deref().or(discovered.as_deref());
-            let mut note = format_model_header(&name, effective, requested_model.as_deref());
+            let effective = stored_model.as_deref().or(discovered_model.as_deref());
+            let effective_effort = stored_effort
+                .as_deref()
+                .or(discovered_effort.as_deref())
+                .or(requested_effort.as_deref());
+            let mut note = format_model_header(
+                &name,
+                effective,
+                requested_model.as_deref(),
+                effective_effort,
+            );
             note.push_str("\n\n/model <name> switches; /model default hands the choice back.");
             note.push_str(&tail);
             let note = match heading {
@@ -2311,16 +2720,24 @@ impl Core {
                 session_id, model, ..
             } if !session_id.is_empty() => {
                 let mut state = self.state(key)?;
+                let live_effort = self
+                    .threads
+                    .get(key)
+                    .and_then(|t| t.session.current_effort());
                 let changed = state.session_id.as_deref() != Some(session_id.as_str())
                     // Only when the agent said something. A `None` here means
                     // "this adapter does not report a model", not "the model
                     // went away", and must not erase what a claude session
                     // already told us.
-                    || (model.is_some() && state.model != *model);
+                    || (model.is_some() && state.model != *model)
+                    || (live_effort.is_some() && state.effort != live_effort);
                 if changed {
                     state.session_id = Some(session_id.clone());
                     if model.is_some() {
                         state.model = model.clone();
+                    }
+                    if live_effort.is_some() {
+                        state.effort = live_effort;
                     }
                     self.store.put(&state)?;
                 }
@@ -3255,6 +3672,8 @@ impl Core {
             agent: parent.agent,
             model: None,
             requested_model: parent.requested_model,
+            effort: None,
+            requested_effort: parent.requested_effort,
             auto: parent.auto,
             title: Some(title.clone()),
         })?;
@@ -3657,6 +4076,263 @@ impl Core {
                 self.control_switch(key, op).await?;
                 Ok(Reply::ok(format!("Done: {what}.")))
             }
+
+            Op::ModelReport => {
+                let state = self.state(key)?;
+                if !agent::takes_model(&state.agent) {
+                    return Ok(Reply::err(format!(
+                        "{} runs through omarchy-agent, which takes no model",
+                        state.agent
+                    )));
+                }
+                let (mut active_model, mut active_effort, mut offered) = match self.threads.get(key)
+                {
+                    Some(thread) => (
+                        thread.session.current_model().or(state.model.clone()),
+                        thread.session.current_effort().or(state.effort.clone()),
+                        thread.session.models(),
+                    ),
+                    None => (state.model.clone(), state.effort.clone(), Vec::new()),
+                };
+                if offered.is_empty() {
+                    let cwd = PathBuf::from(&state.cwd);
+                    let probed = match &self.model_probe {
+                        ModelProbe::Live => {
+                            agent::probe_models(
+                                &state.agent,
+                                &cwd,
+                                state.requested_model.as_deref(),
+                                state.requested_effort.as_deref(),
+                            )
+                            .await
+                            .ok()
+                        }
+                        #[cfg(test)]
+                        ModelProbe::Disabled => None,
+                        #[cfg(test)]
+                        ModelProbe::Stub(probe) => {
+                            probe(&state.agent, &cwd, state.requested_model.as_deref()).ok()
+                        }
+                    };
+                    if let Some(catalog) = probed {
+                        if active_model.is_none() {
+                            active_model = catalog.current;
+                        }
+                        if active_effort.is_none() {
+                            active_effort = catalog.current_effort;
+                        }
+                        offered = catalog.models;
+                    }
+                }
+                let mut note = format_model_header(
+                    &state.agent,
+                    active_model.as_deref(),
+                    state.requested_model.as_deref(),
+                    active_effort
+                        .as_deref()
+                        .or(state.requested_effort.as_deref()),
+                );
+                if !offered.is_empty() {
+                    note.push_str(&format!("\nAvailable: {}", offered.join(", ")));
+                }
+                Ok(Reply::ok(note))
+            }
+
+            Op::Model { name } => {
+                let state = self.state(key)?;
+                if !agent::takes_model(&state.agent) {
+                    return Ok(Reply::err(format!(
+                        "{} runs through omarchy-agent, which takes no model",
+                        state.agent
+                    )));
+                }
+                let want = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => ModelRequest::Reset,
+                    Some(s)
+                        if s.eq_ignore_ascii_case("default")
+                            || s.eq_ignore_ascii_case("reset") =>
+                    {
+                        ModelRequest::Reset
+                    }
+                    Some(s) if s.split_whitespace().count() > 1 => {
+                        return Ok(Reply::err(format!("no model is called '{s}'")));
+                    }
+                    Some(s) => ModelRequest::Set(s.to_string()),
+                };
+                let normalized = match &want {
+                    ModelRequest::Reset => None,
+                    ModelRequest::Set(s) => Some(s.clone()),
+                    ModelRequest::Report => unreachable!(),
+                };
+                if self.threads.get(key).is_some_and(|t| t.turn_running)
+                    || self.wakeups.contains_key(key)
+                {
+                    let what = match &normalized {
+                        Some(m) => format!("switching {} model to {m}", state.agent),
+                        None => format!("resetting {} model to default", state.agent),
+                    };
+                    self.deferred
+                        .entry(key.clone())
+                        .or_default()
+                        .push(Op::Model { name: normalized });
+                    return Ok(Reply::ok(format!(
+                        "Queued: {what} when this turn ends. Your session stays open and \
+                         uses it from the next turn. /stop calls it off."
+                    )));
+                }
+                match self.apply_model_change(key, want).await? {
+                    Ok(note) => {
+                        self.say(key, &note)?;
+                        Ok(Reply::ok(note))
+                    }
+                    Err(err) => Ok(Reply::err(err)),
+                }
+            }
+
+            Op::EffortReport => {
+                let state = self.state(key)?;
+                if !agent::takes_effort(&state.agent) {
+                    return Ok(Reply::err(format!(
+                        "{} runs through omarchy-agent, which takes no effort level",
+                        state.agent
+                    )));
+                }
+                let (mut active_model, mut active_effort, mut offered) = match self.threads.get(key)
+                {
+                    Some(thread) => (
+                        thread.session.current_model().or(state.model.clone()),
+                        thread.session.current_effort().or(state.effort.clone()),
+                        thread.session.efforts(),
+                    ),
+                    None => (state.model.clone(), state.effort.clone(), Vec::new()),
+                };
+                if offered.is_empty() && !self.threads.contains_key(key) {
+                    let cwd = PathBuf::from(&state.cwd);
+                    let probed = match &self.model_probe {
+                        ModelProbe::Live => {
+                            agent::probe_models(
+                                &state.agent,
+                                &cwd,
+                                state.requested_model.as_deref(),
+                                state.requested_effort.as_deref(),
+                            )
+                            .await
+                            .ok()
+                        }
+                        #[cfg(test)]
+                        ModelProbe::Disabled => None,
+                        #[cfg(test)]
+                        ModelProbe::Stub(probe) => {
+                            probe(&state.agent, &cwd, state.requested_model.as_deref()).ok()
+                        }
+                    };
+                    if let Some(catalog) = probed {
+                        if active_model.is_none() {
+                            active_model = catalog.current;
+                        }
+                        if active_effort.is_none() {
+                            active_effort = catalog.current_effort;
+                        }
+                        offered = catalog.efforts;
+                    }
+                }
+                let mut note = format_effort_header(
+                    &state.agent,
+                    active_model
+                        .as_deref()
+                        .or(state.requested_model.as_deref()),
+                    active_effort.as_deref(),
+                    state.requested_effort.as_deref(),
+                );
+                if !offered.is_empty() {
+                    note.push_str(&format!("\nAvailable: {}", offered.join(", ")));
+                }
+                Ok(Reply::ok(note))
+            }
+
+            Op::Effort { level } => {
+                let state = self.state(key)?;
+                if !agent::takes_effort(&state.agent) {
+                    return Ok(Reply::err(format!(
+                        "{} runs through omarchy-agent, which takes no effort level",
+                        state.agent
+                    )));
+                }
+                let want = match level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => EffortRequest::Reset,
+                    Some(s)
+                        if s.eq_ignore_ascii_case("default")
+                            || s.eq_ignore_ascii_case("reset")
+                            || s.eq_ignore_ascii_case("auto") =>
+                    {
+                        EffortRequest::Reset
+                    }
+                    Some(s) if s.split_whitespace().count() > 1 => {
+                        return Ok(Reply::err(format!("no effort level is called '{s}'")));
+                    }
+                    Some(s) => EffortRequest::Set(s.to_string()),
+                };
+                let normalized = match &want {
+                    EffortRequest::Reset => None,
+                    EffortRequest::Set(s) => {
+                        // Validate upfront against any known catalog so typos
+                        // fail immediately even when queued mid-turn.
+                        if let Some(thread) = self.threads.get(key) {
+                            let offered = thread.session.efforts();
+                            if !offered.is_empty() {
+                                match offered.iter().find(|e| e.eq_ignore_ascii_case(s)) {
+                                    Some(matched) => Some(matched.clone()),
+                                    None => {
+                                        return Ok(Reply::err(format!(
+                                            "{} does not accept effort '{s}' — available: {}",
+                                            state.agent,
+                                            offered.join(", ")
+                                        )));
+                                    }
+                                }
+                            } else {
+                                Some(s.clone())
+                            }
+                        } else if matches!(agent::backend_for(&state.agent), Some(agent::Backend::Pi))
+                        {
+                            match crate::pi::validate_thinking_level(s) {
+                                Ok(canonical) => Some(canonical),
+                                Err(e) => return Ok(Reply::err(e.to_string())),
+                            }
+                        } else {
+                            Some(s.clone())
+                        }
+                    }
+                    EffortRequest::Report => unreachable!(),
+                };
+                if self.threads.get(key).is_some_and(|t| t.turn_running)
+                    || self.wakeups.contains_key(key)
+                {
+                    let what = match &normalized {
+                        Some(lvl) => format!("setting {} effort to {lvl}", state.agent),
+                        None => format!("resetting {} effort to default", state.agent),
+                    };
+                    self.deferred
+                        .entry(key.clone())
+                        .or_default()
+                        .push(Op::Effort { level: normalized });
+                    return Ok(Reply::ok(format!(
+                        "Queued: {what} when this turn ends. Your session stays open and \
+                         uses it from the next turn. /stop calls it off."
+                    )));
+                }
+                let final_want = match normalized {
+                    Some(lvl) => EffortRequest::Set(lvl),
+                    None => EffortRequest::Reset,
+                };
+                match self.apply_effort_change(key, final_want).await? {
+                    Ok(note) => {
+                        self.say(key, &note)?;
+                        Ok(Reply::ok(note))
+                    }
+                    Err(err) => Ok(Reply::err(err)),
+                }
+            }
         }
     }
 
@@ -3673,6 +4349,20 @@ impl Core {
             control::Op::Agent { name } => self.on_agent(key, &name).await,
             control::Op::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await,
             control::Op::Cd { path } => self.on_cd(key, &path).await,
+            control::Op::Model { name } => {
+                let want = match name {
+                    Some(n) => ModelRequest::Set(n),
+                    None => ModelRequest::Reset,
+                };
+                self.on_model(key, want).await
+            }
+            control::Op::Effort { level } => {
+                let want = match level {
+                    Some(l) => EffortRequest::Set(l),
+                    None => EffortRequest::Reset,
+                };
+                self.on_effort(key, want).await
+            }
             control::Op::TaskClose { numbers } => {
                 let platform = key.platform();
                 if let Ok((closed, returned_to_main)) = self.close_tasks(&platform, &numbers).await {
@@ -3723,6 +4413,7 @@ impl Core {
             // ran /model has to keep letting the agent choose, rather than
             // pinning itself to whatever it happened to default to once.
             model: state.requested_model.clone(),
+            effort: state.requested_effort.clone(),
             label: key.to_string(),
             brief,
             env,
@@ -4169,11 +4860,25 @@ fn work_dir() -> Option<PathBuf> {
     }
 }
 
-/// First line of a `/model` report: what is running, plus `Asked for:` when
-/// what `/model` asked for differs from what the agent resolved it to.
-fn format_model_header(agent: &str, model: Option<&str>, requested: Option<&str>) -> String {
+/// Compact `model (effort)` display when an effort level is known.
+fn format_model_and_effort(model: &str, effort: Option<&str>) -> String {
+    match effort.filter(|e| !e.is_empty()) {
+        Some(effort) => format!("{model} ({effort})"),
+        None => model.to_string(),
+    }
+}
+
+/// First line of a `/model` report: what is running (with compact effort when
+/// known), plus `Asked for:` when what `/model` asked for differs from what the
+/// agent resolved it to.
+fn format_model_header(
+    agent: &str,
+    model: Option<&str>,
+    requested: Option<&str>,
+    effort: Option<&str>,
+) -> String {
     let mut note = match model.or(requested) {
-        Some(model) => format!("{agent} is running {model}."),
+        Some(model) => format!("{agent} is running {}.", format_model_and_effort(model, effort)),
         None => format!(
             "{agent} has not said which model it runs; it reports one on the \
              first turn."
@@ -4188,18 +4893,47 @@ fn format_model_header(agent: &str, model: Option<&str>, requested: Option<&str>
     note
 }
 
-/// What to call this thread's model in a message sent when no agent process
-/// exists to ask — which is every `/new`, and `/status` on an idle thread.
-///
-/// The reported name first: it is the resolved one (`claude-opus-5` for an
-/// `opus` that was asked for), and it is what actually ran. What was asked for
-/// is the fallback for the agents that never report anything.
-fn model_label(state: &crate::store::ThreadState) -> &str {
-    state
+/// First line of an `/effort` report.
+fn format_effort_header(
+    agent: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    requested_effort: Option<&str>,
+) -> String {
+    let effective = effort.or(requested_effort);
+    let mut note = match (model, effective) {
+        (Some(m), Some(e)) => format!("{agent} is running {}.", format_model_and_effort(m, Some(e))),
+        (None, Some(e)) => format!("{agent} effort is {e}."),
+        (Some(m), None) => format!("{agent} is running {m} (default effort)."),
+        (None, None) => format!("{agent} is using its default effort level."),
+    };
+    match requested_effort {
+        Some(asked) if effort.is_some() && Some(asked) != effort => {
+            note.push_str(&format!(" Asked for: {asked}."));
+        }
+        _ => {}
+    }
+    note
+}
+
+/// What to call this thread's model (and effort, when known) in a message sent
+/// when no agent process exists to ask — `/new`, `/agent`, and `/status`.
+fn model_label(state: &crate::store::ThreadState) -> String {
+    let model = state
         .model
         .as_deref()
-        .or(state.requested_model.as_deref())
-        .unwrap_or("(reported on the first turn)")
+        .or(state.requested_model.as_deref());
+    let effort = state
+        .effort
+        .as_deref()
+        .or(state.requested_effort.as_deref());
+    match model {
+        Some(model) => format_model_and_effort(model, effort),
+        None => match effort {
+            Some(effort) => format!("(reported on the first turn) ({effort})"),
+            None => "(reported on the first turn)".to_string(),
+        },
+    }
 }
 
 fn expand_home(path: &str) -> PathBuf {
@@ -4959,6 +5693,11 @@ mod tests {
         /// What it offers, and what it was last told, for asserting on both.
         offers: Vec<String>,
         told: Arc<std::sync::Mutex<Option<Option<String>>>>,
+        /// Effort simulation for `/effort` tests.
+        current_effort: Option<String>,
+        effort_offers: Vec<String>,
+        effort_refuses: Option<String>,
+        told_effort: Arc<std::sync::Mutex<Option<Option<String>>>>,
         /// Every prompt it was given, which is the only place the composed
         /// text of a turn can be read back.
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
@@ -4976,6 +5715,10 @@ mod tests {
                 refuses: None,
                 offers: Vec::new(),
                 told: Arc::new(std::sync::Mutex::new(None)),
+                current_effort: None,
+                effort_offers: Vec::new(),
+                effort_refuses: None,
+                told_effort: Arc::new(std::sync::Mutex::new(None)),
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 refuse_prompt: false,
                 active_tools: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -5057,6 +5800,20 @@ mod tests {
         }
         fn models(&self) -> Vec<String> {
             self.offers.clone()
+        }
+        async fn set_effort(&mut self, effort: Option<&str>) -> Result<Option<String>> {
+            *self.told_effort.lock().unwrap() = Some(effort.map(String::from));
+            if let Some(why) = &self.effort_refuses {
+                anyhow::bail!("{why}");
+            }
+            self.current_effort = effort.map(String::from);
+            Ok(self.current_effort.clone())
+        }
+        fn current_effort(&self) -> Option<String> {
+            self.current_effort.clone()
+        }
+        fn efforts(&self) -> Vec<String> {
+            self.effort_offers.clone()
         }
         async fn cancel(&mut self) -> Result<()> {
             self.busy = false;
@@ -5994,6 +6751,7 @@ mod tests {
                     "llama-swap/gemma-4-26b".into(),
                     "llama-swap/strata-qwen4-35b-a3b".into(),
                 ],
+                ..Default::default()
             })
         }));
 
@@ -6034,6 +6792,7 @@ mod tests {
             Ok(agent::ModelCatalog {
                 current: Some("llama-swap/strata-qwen4-35b-a3b".into()),
                 models: vec!["llama-swap/strata-qwen4-35b-a3b".into()],
+                ..Default::default()
             })
         }));
 
@@ -6075,6 +6834,7 @@ mod tests {
             Ok(agent::ModelCatalog {
                 current: Some("gpt-5.4".into()),
                 models: vec!["gpt-5.4".into()],
+                ..Default::default()
             })
         }));
 
@@ -6114,6 +6874,7 @@ mod tests {
             Ok(agent::ModelCatalog {
                 current: Some("llama-swap/strata-qwen4-35b-a3b".into()),
                 models: vec!["llama-swap/strata-qwen4-35b-a3b".into()],
+                ..Default::default()
             })
         }));
 
@@ -8097,6 +8858,182 @@ mod tests {
         assert!(core.queued.is_empty());
         assert_eq!(prompts.lock().unwrap().as_slice(), ["run tests"]);
         assert!(core.threads[&key].turn_running);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn effort_reports_switches_resets_and_renders_compactly_in_status() {
+        let dir = std::env::temp_dir().join(format!("om-effort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+
+        let mut stub = StubAgent::idle();
+        stub.current_effort = Some("medium".into());
+        stub.effort_offers = vec!["low".into(), "medium".into(), "high".into(), "max".into()];
+        let told_effort = stub.told_effort.clone();
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(stub),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: false,
+                limited: false,
+            },
+        );
+        let mut state = core.state(&key).unwrap();
+        state.model = Some("claude-opus-5-5".into());
+        core.store.put(&state).unwrap();
+
+        // Report shows current effort and offered levels.
+        core.on_effort(&key, EffortRequest::Report).await.unwrap();
+        settle().await;
+        let sent = channel.sent.lock().unwrap().clone();
+        assert!(
+            sent.last().unwrap().contains("claude-opus-5-5 (medium)"),
+            "{}",
+            sent.last().unwrap()
+        );
+        assert!(
+            sent.last().unwrap().contains("It offers: low, medium, high, max"),
+            "{}",
+            sent.last().unwrap()
+        );
+
+        // Set effort updates state and compact /status output.
+        core.on_effort(&key, EffortRequest::Set("high".into()))
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            *told_effort.lock().unwrap(),
+            Some(Some("high".to_string()))
+        );
+        let after = core.state(&key).unwrap();
+        assert_eq!(after.effort.as_deref(), Some("high"));
+        assert_eq!(after.requested_effort.as_deref(), Some("high"));
+
+        core.on_status(&key).await.unwrap();
+        settle().await;
+        let sent = channel.sent.lock().unwrap().clone();
+        assert!(
+            sent.last().unwrap().contains("model    claude-opus-5-5 (high)"),
+            "compact status: {}",
+            sent.last().unwrap()
+        );
+
+        // Reset clears requested_effort and removes parenthetical when None.
+        core.on_effort(&key, EffortRequest::Reset).await.unwrap();
+        settle().await;
+        assert_eq!(*told_effort.lock().unwrap(), Some(None));
+        let reset = core.state(&key).unwrap();
+        assert_eq!(reset.requested_effort, None);
+        assert_eq!(reset.effort, None);
+
+        core.on_status(&key).await.unwrap();
+        settle().await;
+        let sent = channel.sent.lock().unwrap().clone();
+        assert!(
+            sent.last().unwrap().contains("model    claude-opus-5-5\n"),
+            "no parenthetical without effort: {}",
+            sent.last().unwrap()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn control_model_and_effort_report_queue_mid_turn_and_apply_without_restarting() {
+        let dir = std::env::temp_dir().join(format!("om-ctl-effort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+
+        let mut stub = StubAgent::idle();
+        stub.resolves = Some("claude-sonnet-5-5".into());
+        stub.offers = vec!["opus".into(), "sonnet".into()];
+        stub.current_effort = Some("medium".into());
+        stub.effort_offers = vec!["low".into(), "medium".into(), "high".into()];
+        let told_model = stub.told.clone();
+        let told_effort = stub.told_effort.clone();
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(stub),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: false,
+                limited: false,
+            },
+        );
+        let mut state = core.state(&key).unwrap();
+        state.model = Some("claude-opus-5-5".into());
+        core.store.put(&state).unwrap();
+
+        // Reports work immediately.
+        let mr = ctl(&mut core, &key, control::Op::ModelReport).await;
+        assert!(mr.ok && mr.text.contains("claude-opus-5-5 (medium)") && mr.text.contains("opus, sonnet"), "{}", mr.text);
+        let er = ctl(&mut core, &key, control::Op::EffortReport).await;
+        assert!(er.ok && er.text.contains("claude-opus-5-5 (medium)") && er.text.contains("low, medium, high"), "{}", er.text);
+
+        // Start a turn, then verify bad effort is rejected immediately even mid-turn.
+        core.on_prompt(&key, "hello").await.unwrap();
+        let bad = ctl(
+            &mut core,
+            &key,
+            control::Op::Effort {
+                level: Some("bogus".into()),
+            },
+        )
+        .await;
+        assert!(!bad.ok && bad.text.contains("low, medium, high"), "{}", bad.text);
+
+        // Valid effort + model mid-turn are queued and applied at TurnEnd without dropping the session.
+        let q_model = ctl(
+            &mut core,
+            &key,
+            control::Op::Model {
+                name: Some("sonnet".into()),
+            },
+        )
+        .await;
+        assert!(q_model.ok && q_model.text.starts_with("Queued"), "{}", q_model.text);
+        let q_effort = ctl(
+            &mut core,
+            &key,
+            control::Op::Effort {
+                level: Some("HIGH".into()),
+            },
+        )
+        .await;
+        assert!(q_effort.ok && q_effort.text.starts_with("Queued"), "{}", q_effort.text);
+
+        // Nothing applied yet while turn runs.
+        assert_eq!(*told_model.lock().unwrap(), None);
+        assert_eq!(*told_effort.lock().unwrap(), None);
+
+        core.on_agent_event(
+            &key,
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        settle().await;
+
+        assert!(core.threads.contains_key(&key), "session stayed alive");
+        assert_eq!(*told_model.lock().unwrap(), Some(Some("sonnet".into())));
+        assert_eq!(*told_effort.lock().unwrap(), Some(Some("high".into())));
+        let after = core.state(&key).unwrap();
+        assert_eq!(after.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(after.effort.as_deref(), Some("high"));
 
         std::fs::remove_dir_all(&dir).ok();
     }

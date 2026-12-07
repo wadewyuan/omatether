@@ -33,7 +33,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-use crate::agent::{Agent, ModelCatalog};
+use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::AgentEvent;
 
 const EVENT_BUFFER: usize = 256;
@@ -44,6 +44,8 @@ pub struct Config {
     pub thread_id: Option<String>,
     /// `-m`, or `None` to let Codex pick.
     pub model: Option<String>,
+    /// `-c model_reasoning_effort=...`, or `None` to let Codex pick.
+    pub effort: Option<String>,
     /// `developer_instructions`: see [`crate::agent::SpawnConfig::brief`].
     pub brief: Option<String>,
     /// Set on the agent's process: `OMATETHER_THREAD` and `OMATETHER_CTL`,
@@ -59,6 +61,7 @@ pub struct CodexSession {
     /// nothing but `set_model` writes it, and the process it applies to has not
     /// started yet.
     model: Option<String>,
+    effort: Option<String>,
     brief: Option<String>,
     env: Vec<(String, String)>,
     events: mpsc::Sender<AgentEvent>,
@@ -78,6 +81,7 @@ impl CodexSession {
                 cwd: config.cwd,
                 thread_id: Arc::new(Mutex::new(config.thread_id)),
                 model: config.model,
+                effort: config.effort,
                 brief: config.brief,
                 env: config.env,
                 events: tx,
@@ -122,6 +126,7 @@ impl Agent for CodexSession {
             .args(exec_args(
                 resume.as_deref(),
                 self.model.as_deref(),
+                self.effort.as_deref(),
                 self.brief.as_deref(),
                 text,
             ))
@@ -171,6 +176,25 @@ impl Agent for CodexSession {
     async fn set_model(&mut self, model: Option<&str>) -> Result<Option<String>> {
         self.model = model.map(String::from);
         Ok(None)
+    }
+
+    async fn set_effort(&mut self, effort: Option<&str>) -> Result<Option<String>> {
+        match effort {
+            None => {
+                self.effort = None;
+                Ok(None)
+            }
+            Some(level) => {
+                let resolved =
+                    validate_effort(&self.cwd, self.model.as_deref(), level).await?;
+                self.effort = Some(resolved.clone());
+                Ok(Some(resolved))
+            }
+        }
+    }
+
+    fn current_effort(&self) -> Option<String> {
+        self.effort.clone().or_else(|| configured_effort(&self.cwd))
     }
 
     async fn cancel(&mut self) -> Result<()> {
@@ -259,35 +283,140 @@ async fn read_events(
     busy.store(false, Ordering::SeqCst);
 }
 
-/// Probe both Codex's active default model and its model catalog without
+/// Probe Codex's active model, active reasoning effort, and catalogs without
 /// starting a turn. Reads `<cwd>/.codex/config.toml` / `$CODEX_HOME/config.toml`
-/// / `~/.codex/config.toml` for the configured `model`, falling back to any
-/// `is_default` entry in `codex debug models`.
-pub async fn probe_models(cwd: &Path, requested: Option<&str>) -> Result<ModelCatalog> {
-    let mut catalog = debug_models(cwd, Duration::from_secs(20)).await?;
-    catalog.current = requested
+/// / `~/.codex/config.toml`, falling back to `codex debug models`.
+pub async fn probe_models(
+    cwd: &Path,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+) -> Result<ModelCatalog> {
+    let parsed = debug_models(cwd, Duration::from_secs(20)).await?;
+    let active_model = requested_model
         .map(String::from)
         .or_else(|| configured_model(cwd))
-        .or(catalog.current);
-    Ok(catalog)
+        .or_else(|| parsed.default_model.clone());
+    let entry = active_model
+        .as_deref()
+        .and_then(|m| parsed.find(m))
+        .or_else(|| parsed.entries.first());
+    let current_effort = requested_effort
+        .map(String::from)
+        .or_else(|| configured_effort(cwd))
+        .or_else(|| entry.and_then(|e| e.default_effort.clone()));
+    let efforts = entry.map(|e| e.efforts.clone()).unwrap_or_default();
+    Ok(ModelCatalog {
+        current: active_model,
+        models: parsed.visible_models(),
+        current_effort,
+        efforts,
+    })
 }
 
-/// Fast default-model lookup for `/new`: checks config.toml first (<1ms) and
-/// only invokes `codex debug models` if no model is configured.
-pub async fn probe_default_model(cwd: &Path, requested: Option<&str>) -> Option<String> {
-    if let Some(req) = requested {
-        return Some(req.to_string());
+/// Fast active model & effort lookup for `/new` and `/status`: checks
+/// config.toml first (<1ms) and only invokes `codex debug models` when either
+/// value is missing from config.
+pub async fn probe_defaults(
+    cwd: &Path,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+) -> ActiveDefaults {
+    let model = requested_model
+        .map(String::from)
+        .or_else(|| configured_model(cwd));
+    let effort = requested_effort
+        .map(String::from)
+        .or_else(|| configured_effort(cwd));
+    if model.is_some() && effort.is_some() {
+        return ActiveDefaults { model, effort };
     }
-    if let Some(model) = configured_model(cwd) {
-        return Some(model);
+    let parsed = debug_models(cwd, Duration::from_secs(5)).await.ok();
+    let final_model = model.or_else(|| parsed.as_ref().and_then(|p| p.default_model.clone()));
+    let final_effort = effort.or_else(|| {
+        let p = parsed.as_ref()?;
+        let entry = final_model
+            .as_deref()
+            .and_then(|m| p.find(m))
+            .or_else(|| p.entries.first())?;
+        entry.default_effort.clone()
+    });
+    ActiveDefaults {
+        model: final_model,
+        effort: final_effort,
     }
-    debug_models(cwd, Duration::from_secs(5))
-        .await
-        .ok()
-        .and_then(|c| c.current)
 }
 
-async fn debug_models(cwd: &Path, timeout: Duration) -> Result<ModelCatalog> {
+/// Validate a requested effort level against `codex debug models` for the
+/// active model when that catalog names supported levels.
+pub async fn validate_effort(cwd: &Path, model: Option<&str>, level: &str) -> Result<String> {
+    let target = model.map(String::from).or_else(|| configured_model(cwd));
+    if let Ok(parsed) = debug_models(cwd, Duration::from_secs(10)).await {
+        let entry = target
+            .as_deref()
+            .and_then(|m| parsed.find(m))
+            .or_else(|| {
+                parsed
+                    .default_model
+                    .as_deref()
+                    .and_then(|m| parsed.find(m))
+            });
+        if let Some(entry) = entry {
+            if !entry.efforts.is_empty() {
+                if let Some(matched) = entry
+                    .efforts
+                    .iter()
+                    .find(|e| e.eq_ignore_ascii_case(level))
+                {
+                    return Ok(matched.clone());
+                }
+                bail!(
+                    "codex model {} does not accept effort '{level}' — try one of: {}",
+                    entry.slug,
+                    entry.efforts.join(", ")
+                );
+            }
+        }
+    }
+    Ok(level.to_string())
+}
+
+#[derive(Debug, Clone)]
+struct CodexModelEntry {
+    slug: String,
+    visible: bool,
+    default_effort: Option<String>,
+    efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedCodexModels {
+    default_model: Option<String>,
+    entries: Vec<CodexModelEntry>,
+}
+
+impl ParsedCodexModels {
+    fn find(&self, slug: &str) -> Option<&CodexModelEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.slug.eq_ignore_ascii_case(slug))
+    }
+
+    fn visible_models(&self) -> Vec<String> {
+        let listed: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.visible)
+            .map(|e| e.slug.clone())
+            .collect();
+        if listed.is_empty() {
+            self.entries.iter().map(|e| e.slug.clone()).collect()
+        } else {
+            listed
+        }
+    }
+}
+
+async fn debug_models(cwd: &Path, timeout: Duration) -> Result<ParsedCodexModels> {
     let mut command = Command::new("codex");
     command
         .arg("debug")
@@ -307,27 +436,39 @@ async fn debug_models(cwd: &Path, timeout: Duration) -> Result<ModelCatalog> {
         bail!("`codex debug models` exited {}: {err}", output.status);
     }
 
-    parse_model_catalog_info(&String::from_utf8_lossy(&output.stdout))
+    parse_codex_models(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
 }
 
 /// Read top-level `model = "..."` from Codex's config.toml files.
 pub fn configured_model(cwd: &Path) -> Option<String> {
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
-    configured_model_from_paths(cwd, codex_home.as_deref())
+    configured_key_from_paths(cwd, codex_home_dir().as_deref(), "model")
 }
 
-fn configured_model_from_paths(cwd: &Path, codex_home: Option<&Path>) -> Option<String> {
+/// Read top-level `model_reasoning_effort = "..."` from Codex's config.toml files.
+pub fn configured_effort(cwd: &Path) -> Option<String> {
+    configured_key_from_paths(cwd, codex_home_dir().as_deref(), "model_reasoning_effort")
+}
+
+fn configured_key_from_paths(
+    cwd: &Path,
+    codex_home: Option<&Path>,
+    key: &str,
+) -> Option<String> {
     let mut candidates = vec![cwd.join(".codex").join("config.toml")];
     if let Some(dir) = codex_home {
         candidates.push(dir.join("config.toml"));
     }
     for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Some(model) = parse_toml_top_level_model(&raw) {
-                return Some(model);
+            if let Some(val) = parse_toml_top_level_key(&raw, key) {
+                return Some(val);
             }
         }
     }
@@ -336,7 +477,14 @@ fn configured_model_from_paths(cwd: &Path, codex_home: Option<&Path>) -> Option<
 
 /// Extract a top-level `model = "..."` (or `'...'`) from a TOML file, stopping
 /// before the first `[table]` header.
+#[cfg(test)]
 pub fn parse_toml_top_level_model(raw: &str) -> Option<String> {
+    parse_toml_top_level_key(raw, "model")
+}
+
+/// Extract a top-level `<target_key> = "..."` (or `'...'`) from a TOML file,
+/// stopping before the first `[table]` header.
+pub fn parse_toml_top_level_key(raw: &str, target_key: &str) -> Option<String> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -348,21 +496,21 @@ pub fn parse_toml_top_level_model(raw: &str) -> Option<String> {
         let Some((key, val)) = trimmed.split_once('=') else {
             continue;
         };
-        if key.trim() != "model" {
+        if key.trim() != target_key {
             continue;
         }
         let val = val.trim();
         if let Some(rest) = val.strip_prefix('"') {
             let end = rest.find('"')?;
-            let model = rest[..end].trim();
-            if !model.is_empty() {
-                return Some(model.to_string());
+            let parsed = rest[..end].trim();
+            if !parsed.is_empty() {
+                return Some(parsed.to_string());
             }
         } else if let Some(rest) = val.strip_prefix('\'') {
             let end = rest.find('\'')?;
-            let model = rest[..end].trim();
-            if !model.is_empty() {
-                return Some(model.to_string());
+            let parsed = rest[..end].trim();
+            if !parsed.is_empty() {
+                return Some(parsed.to_string());
             }
         }
     }
@@ -376,10 +524,12 @@ pub fn parse_toml_top_level_model(raw: &str) -> Option<String> {
 /// its usage is `codex exec resume --config <key=value> --json <SESSION_ID>
 /// [PROMPT]`, and `--approve-for-me` after `resume` exits before a turn
 /// starts. `--config` and `--json` are the two flags that usage still allows
-/// there, so the brief and the JSON stream stay after `resume`.
+/// there, so the effort override, the brief and the JSON stream stay after
+/// `resume`.
 fn exec_args(
     resume: Option<&str>,
     model: Option<&str>,
+    effort: Option<&str>,
     brief: Option<&str>,
     text: &str,
 ) -> Vec<String> {
@@ -395,6 +545,10 @@ fn exec_args(
         args.push("resume".into());
         args.push(id.into());
     }
+    if let Some(effort) = effort {
+        args.push("-c".into());
+        args.push(reasoning_effort_override(effort));
+    }
     // Every turn is its own process, so every turn is told.
     if let Some(brief) = brief {
         args.push("-c".into());
@@ -404,6 +558,11 @@ fn exec_args(
     args.push("--".into());
     args.push(text.into());
     args
+}
+
+fn reasoning_effort_override(effort: &str) -> String {
+    let quoted = serde_json::to_string(effort).expect("a string always serializes");
+    format!("model_reasoning_effort={quoted}")
 }
 
 /// The `-c` override that tells codex something on top of its own prompt.
@@ -418,9 +577,7 @@ fn developer_instructions(brief: &str) -> String {
     format!("developer_instructions={quoted}")
 }
 
-/// Parse both the visible slugs and any `is_default: true` entry from
-/// `codex debug models` JSON output.
-pub fn parse_model_catalog_info(out: &str) -> Result<ModelCatalog> {
+fn parse_codex_models(out: &str) -> Result<ParsedCodexModels> {
     let line = out
         .lines()
         .find(|line| line.trim_start().starts_with('{'))
@@ -432,8 +589,7 @@ pub fn parse_model_catalog_info(out: &str) -> Result<ModelCatalog> {
         .and_then(Value::as_array)
         .context("the codex model catalog named no models")?;
 
-    let mut listed: Vec<String> = Vec::new();
-    let mut all: Vec<String> = Vec::new();
+    let mut entries = Vec::new();
     let mut default_model: Option<String> = None;
     for model in models {
         let slug = match model.get("slug").and_then(Value::as_str) {
@@ -444,14 +600,58 @@ pub fn parse_model_catalog_info(out: &str) -> Result<ModelCatalog> {
         {
             default_model = Some(slug.clone());
         }
-        all.push(slug.clone());
-        if model.get("visibility").and_then(Value::as_str) == Some("list") {
-            listed.push(slug);
-        }
+        let visible = model.get("visibility").and_then(Value::as_str) == Some("list");
+        let default_effort = model
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let efforts = model
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|lvl| {
+                        lvl.get("effort")
+                            .and_then(Value::as_str)
+                            .or_else(|| lvl.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.push(CodexModelEntry {
+            slug,
+            visible,
+            default_effort,
+            efforts,
+        });
     }
+    Ok(ParsedCodexModels {
+        default_model,
+        entries,
+    })
+}
+
+/// Parse both the visible slugs, default model, and reasoning effort info from
+/// `codex debug models` JSON output.
+#[cfg(test)]
+pub fn parse_model_catalog_info(out: &str) -> Result<ModelCatalog> {
+    let parsed = parse_codex_models(out)?;
+    let entry = parsed
+        .default_model
+        .as_deref()
+        .and_then(|m| parsed.find(m))
+        .or_else(|| parsed.entries.first());
     Ok(ModelCatalog {
-        current: default_model,
-        models: if listed.is_empty() { all } else { listed },
+        current: parsed.default_model.clone(),
+        models: parsed.visible_models(),
+        current_effort: entry.and_then(|e| e.default_effort.clone()),
+        efforts: entry.map(|e| e.efforts.clone()).unwrap_or_default(),
     })
 }
 
@@ -592,7 +792,13 @@ mod tests {
 
     #[test]
     fn approve_for_me_stays_in_front_of_resume() {
-        let args = exec_args(Some("thread-1"), Some("gpt"), Some("be brief"), "hi");
+        let args = exec_args(
+            Some("thread-1"),
+            Some("gpt"),
+            Some("high"),
+            Some("be brief"),
+            "hi",
+        );
         let at = |flag: &str| args.iter().position(|arg| arg == flag).unwrap();
         assert!(at("--approve-for-me") < at("exec"));
         assert!(at("-m") < at("exec"));
@@ -600,12 +806,13 @@ mod tests {
         assert_eq!(args[at("resume") + 1], "thread-1");
         assert!(at("resume") < at("-c"));
         assert!(at("-c") < at("--json"));
+        assert!(args.iter().any(|arg| arg == r#"model_reasoning_effort="high""#));
         assert_eq!(args.last().map(String::as_str), Some("hi"));
     }
 
     #[test]
     fn a_new_turn_has_no_resume() {
-        let args = exec_args(None, None, None, "hi");
+        let args = exec_args(None, None, None, None, "hi");
         assert!(!args.iter().any(|arg| arg == "resume"));
         assert!(args.starts_with(&["--approve-for-me".into(), "exec".into()]));
     }
@@ -764,10 +971,23 @@ model = "should-not-override"
     fn catalog_default_model_is_extracted_when_marked() {
         let out = "{\"models\":[\
             {\"slug\":\"gpt-5\",\"visibility\":\"list\",\"is_default\":false},\
-            {\"slug\":\"gpt-6\",\"visibility\":\"list\",\"is_default\":true}\
+            {\"slug\":\"gpt-6\",\"visibility\":\"list\",\"is_default\":true,\
+             \"default_reasoning_level\":\"medium\",\
+             \"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"medium\"},{\"effort\":\"high\"}]}\
         ]}";
         let info = parse_model_catalog_info(out).unwrap();
         assert_eq!(info.current.as_deref(), Some("gpt-6"));
         assert_eq!(info.models, vec!["gpt-5", "gpt-6"]);
+        assert_eq!(info.current_effort.as_deref(), Some("medium"));
+        assert_eq!(info.efforts, vec!["low", "medium", "high"]);
+    }
+
+    #[test]
+    fn top_level_toml_reasoning_effort_is_read() {
+        let raw = "model = \"x\"\nmodel_reasoning_effort = \"high\"\n[profiles.p]\nmodel_reasoning_effort = \"low\"\n";
+        assert_eq!(
+            parse_toml_top_level_key(raw, "model_reasoning_effort").as_deref(),
+            Some("high")
+        );
     }
 }

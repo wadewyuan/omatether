@@ -79,6 +79,26 @@ pub trait Agent: Send {
         Vec::new()
     }
 
+    /// Run at a different reasoning/thinking effort level from the next turn
+    /// on. `None` means "back to whatever the agent defaults to".
+    ///
+    /// Returns the active effort level when known (`None` on reset or when the
+    /// agent does not report back).
+    async fn set_effort(&mut self, _effort: Option<&str>) -> Result<Option<String>> {
+        bail!("{} cannot be told which effort level to run", self.name())
+    }
+
+    /// The reasoning/thinking effort level this live session is running, when
+    /// it has reported one.
+    fn current_effort(&self) -> Option<String> {
+        None
+    }
+
+    /// Effort levels this agent accepts for the current model, when known.
+    fn efforts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Interrupt the running turn. Harmless when nothing is running.
     async fn cancel(&mut self) -> Result<()>;
 
@@ -250,6 +270,8 @@ pub struct SpawnConfig {
     pub session_id: Option<String>,
     /// The model `/model` asked for, or `None` to let the agent choose.
     pub model: Option<String>,
+    /// The effort level `/effort` asked for, or `None` to let the agent choose.
+    pub effort: Option<String>,
     /// Label for a detached tmux session, so it can be found again.
     pub label: String,
     /// Said to the agent on top of its own system prompt: where its replies
@@ -281,6 +303,11 @@ pub fn takes_model(agent: &str) -> bool {
     )
 }
 
+/// Whether this agent can be told a reasoning/thinking effort level at all.
+pub fn takes_effort(agent: &str) -> bool {
+    takes_model(agent)
+}
+
 /// Whether this agent's tool calls can be put to a person — the static answer
 /// to [`Agent::gates_tools`], for the places that have to say so before any
 /// session exists (`/auto`, `/status`).
@@ -303,8 +330,8 @@ pub fn gating_agents() -> Vec<&'static str> {
         .collect()
 }
 
-/// What an agent's CLI or handshake reported about its models without
-/// spending a turn.
+/// What an agent's CLI or handshake reported about its models and effort
+/// levels without spending a turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelCatalog {
     /// The model the agent would run right now (its default, or the resolved
@@ -312,6 +339,17 @@ pub struct ModelCatalog {
     pub current: Option<String>,
     /// Model names the agent offers.
     pub models: Vec<String>,
+    /// The reasoning/thinking effort the agent would run right now, when known.
+    pub current_effort: Option<String>,
+    /// Effort levels the agent offers for the active model, when known.
+    pub efforts: Vec<String>,
+}
+
+/// Best-effort active model and effort returned without starting a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveDefaults {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// Whether this agent keeps a long-lived session that reports its model
@@ -333,22 +371,27 @@ pub fn needs_session_for_models(agent: &str) -> bool {
         )
 }
 
-/// Ask the agent's CLI for both its current model and its model catalog,
+/// Ask the agent's CLI for its current model/effort and catalogs,
 /// without starting a conversation session.
 pub async fn probe_models(
     agent: &str,
     cwd: &Path,
-    requested: Option<&str>,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
 ) -> Result<ModelCatalog> {
     match backend_for(agent) {
-        Some(Backend::Codex) => crate::codex::probe_models(cwd, requested).await,
-        Some(Backend::Pi) => crate::pi::probe_models(cwd, requested).await,
+        Some(Backend::Codex) => {
+            crate::codex::probe_models(cwd, requested_model, requested_effort).await
+        }
+        Some(Backend::Pi) => crate::pi::probe_models(cwd, requested_model, requested_effort).await,
         Some(Backend::Claude) => bail!(
             "claude's model list comes with a live session — send it a message \
              first, and /model will show it"
         ),
         Some(Backend::Acp) => match crate::acp::Profile::for_agent(agent) {
-            Some(profile) => crate::acp::probe_models(profile, cwd, requested).await,
+            Some(profile) => {
+                crate::acp::probe_models(profile, cwd, requested_model, requested_effort).await
+            }
             None => bail!("{agent} has no ACP profile"),
         },
         Some(Backend::Tmux) => bail!("{agent} runs through omarchy-agent, which takes no model"),
@@ -356,42 +399,48 @@ pub async fn probe_models(
     }
 }
 
-/// Best-effort lightweight lookup of the model `agent` would run in `cwd`
-/// without starting a conversation session (used by `/new` and `/model`).
-pub async fn probe_default_model(
+/// Best-effort lightweight lookup of the model and effort `agent` would run in
+/// `cwd` without starting a conversation session (used by `/new`, `/model`,
+/// `/effort`, and `/status`).
+pub async fn probe_defaults(
     agent: &str,
     cwd: &Path,
-    requested: Option<&str>,
-) -> Option<String> {
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+) -> ActiveDefaults {
     if !cwd.is_dir() {
-        return None;
+        return ActiveDefaults::default();
     }
     match backend_for(agent) {
-        Some(Backend::Codex) => crate::codex::probe_default_model(cwd, requested).await,
-        Some(Backend::Pi) => crate::pi::probe_default_model(cwd, requested).await,
-        Some(Backend::Claude) => requested
-            .map(String::from)
-            .or_else(|| crate::claude::configured_model(cwd)),
-        Some(Backend::Acp) => match crate::acp::Profile::for_agent(agent) {
-            Some(profile) => crate::acp::probe_default_model(profile, cwd, requested).await,
-            None => None,
+        Some(Backend::Codex) => {
+            crate::codex::probe_defaults(cwd, requested_model, requested_effort).await
+        }
+        Some(Backend::Pi) => {
+            crate::pi::probe_defaults(cwd, requested_model, requested_effort).await
+        }
+        Some(Backend::Claude) => ActiveDefaults {
+            model: requested_model
+                .map(String::from)
+                .or_else(|| crate::claude::configured_model(cwd)),
+            effort: requested_effort
+                .map(String::from)
+                .or_else(|| crate::claude::configured_effort(cwd)),
         },
-        Some(Backend::Tmux) | None => None,
+        Some(Backend::Acp) => match crate::acp::Profile::for_agent(agent) {
+            Some(profile) => {
+                crate::acp::probe_defaults(profile, cwd, requested_model, requested_effort).await
+            }
+            None => ActiveDefaults::default(),
+        },
+        Some(Backend::Tmux) | None => ActiveDefaults::default(),
     }
 }
 
-/// Ask the agent's CLI for its model catalog, without a session.
-///
-/// Where [`Agent::models`] is what an agent volunteered on its own — Claude
-/// Code's handshake, which only exists while that session is up — this asks
-/// the CLI directly: `codex debug models`, `pi --list-models`, `opencode models`,
-/// `grok models`, `agy models`. Each is local and costs no API call, which is what makes a
-/// list possible before the first turn or after a `/new`. Claude Code and
-/// copilot have no such command, so their answer is how to get one; the error
-/// is worded that way because it is shown to the person who asked.
 #[cfg(test)]
 pub async fn list_models(agent: &str, cwd: &Path) -> Result<Vec<String>> {
-    probe_models(agent, cwd, None).await.map(|c| c.models)
+    probe_models(agent, cwd, None, None)
+        .await
+        .map(|c| c.models)
 }
 
 /// Start an agent, whichever backend drives it.
@@ -422,6 +471,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                     .session_id
                     .and_then(|id| uuid::Uuid::parse_str(&id).ok()),
                 model: config.model,
+                effort: config.effort,
                 brief: config.brief,
                 permission_mode: "default".to_string(),
                 raw: false,
@@ -436,6 +486,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 cwd: config.cwd,
                 thread_id: config.session_id,
                 model: config.model,
+                effort: config.effort,
                 brief: config.brief,
                 env: config.env,
             });
@@ -447,6 +498,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 cwd: config.cwd,
                 session_id: config.session_id,
                 model: config.model,
+                effort: config.effort,
                 brief: config.brief,
                 env: config.env,
             });
@@ -461,6 +513,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
                 cwd: config.cwd,
                 session_id: config.session_id,
                 model: config.model,
+                effort: config.effort,
                 brief: config.brief,
                 env: config.env,
             })
@@ -557,11 +610,14 @@ mod tests {
             "claude", "codex", "pi", "opencode", "grok", "copilot", "agy",
         ] {
             assert!(takes_model(name), "{name} takes a model");
+            assert!(takes_effort(name), "{name} takes an effort level");
         }
         for name in ["omp", "crush"] {
             assert!(!takes_model(name), "{name} has no way to be told one");
+            assert!(!takes_effort(name), "{name} has no way to be told one");
         }
         assert!(!takes_model("emacs"));
+        assert!(!takes_effort("emacs"));
     }
 
     #[tokio::test]
@@ -572,6 +628,7 @@ mod tests {
             cwd: cwd.clone(),
             session_id: None,
             model: None,
+            effort: None,
             label: "t".into(),
             brief: None,
             env: Vec::new(),
@@ -626,15 +683,17 @@ mod tests {
             if !on_path(agent) {
                 continue;
             }
-            let catalog = probe_models(agent, &cwd, None)
+            let catalog = probe_models(agent, &cwd, None, None)
                 .await
                 .unwrap_or_else(|e| panic!("{agent} probe_models failed: {e:#}"));
-            let default = probe_default_model(agent, &cwd, None).await;
+            let default = probe_defaults(agent, &cwd, None, None).await;
             eprintln!(
-                "[{agent}] current={:?} default={:?} count={}",
+                "[{agent}] current={:?} effort={:?} default={:?} count={} efforts={:?}",
                 catalog.current,
+                catalog.current_effort,
                 default,
-                catalog.models.len()
+                catalog.models.len(),
+                catalog.efforts,
             );
             assert!(
                 catalog.current.is_some(),
@@ -644,7 +703,7 @@ mod tests {
                 !catalog.models.is_empty(),
                 "{agent} should report model list"
             );
-            assert_eq!(catalog.current, default, "{agent} current vs default");
+            assert_eq!(catalog.current, default.model, "{agent} current vs default");
         }
     }
 }

@@ -1273,14 +1273,28 @@ Beyond that, the repl drives any agent without a channel:
 omatether repl --dir .                              # interactive
 omatether repl --agent codex --dir . "run tests"    # one-shot, runs to completion
 omatether repl --agent claude --model haiku --dir . # start on a given model
+omatether repl --agent claude --effort high --dir . # start at a given effort level
 ```
 
-`/model` works in the repl, and that is how the live switch was checked against
-the real CLI without spending a turn: `/model` lists, `/model haiku` answers
-`now claude-haiku-4-5-20251001`, an unknown name comes back refused in the
-CLI's own words, and `/model default` returns to `claude-sonnet-5`. None of
-that costs an API call, which makes it a cheap thing to re-run when the CLI
-moves under us.
+`/model` and `/effort` both work in the repl, and that is how live switches are
+checked against the real CLIs without spending a turn: `/model` lists, `/model
+haiku` answers `now claude-haiku-4-5-20251001`, an unknown name comes back
+refused in the CLI's own words, and `/model default` returns to the default.
+For `/effort`:
+- **Claude**: `initialize` reports `supportsEffort` and `supportedEffortLevels`
+  per model. There is no `set_effort` control request subtype, and
+  `apply_flag_settings` neither validates nor overrides a spawn-time `--effort`
+  flag. Live switching sends the local 0-turn built-in `/effort <level>` (or
+  `/effort auto` to reset) while the reader task swallows its synthetic frames.
+- **ACP** (`opencode`, `grok`, `agy`, and any `copilot` model that advertises
+  it): discovered generically from `configOptions` with `category ==
+  "thought_level"`, switched via `session/set_config_option`, and refreshed on
+  `set_model`.
+- **Codex**: `-c model_reasoning_effort="<level>"` on every turn; defaults and
+  per-model supported levels come from `config.toml` and `codex debug models`.
+- **Pi**: `--thinking <level>` on every turn; active `thinkingLevel` comes from
+  `pi --mode rpc --no-session` `get_state`. Pi only logs a stderr warning on
+  unknown levels, so the adapter validates against Pi's accepted list up front.
 
 **Do not run a second `omatether serve` while the user unit is active.** A
 scratch `--state` keeps the databases apart but not the bot: `getUpdates` is

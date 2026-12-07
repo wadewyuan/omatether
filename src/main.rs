@@ -117,6 +117,10 @@ enum Mode {
         #[arg(long)]
         model: Option<String>,
 
+        /// Start at this reasoning/thinking effort level instead of default.
+        #[arg(long)]
+        effort: Option<String>,
+
         /// Send this prompt immediately on start.
         prompt: Option<String>,
     },
@@ -131,7 +135,8 @@ enum Mode {
         thread: Option<String>,
     },
 
-    /// The skill that teaches agents `task`, `cd`, `agent`, `handoff` and `send`.
+    /// The skill that teaches agents `task`, `cd`, `agent`, `model`, `effort`,
+    /// `handoff` and `send`.
     Skill {
         #[command(subcommand)]
         action: SkillAction,
@@ -151,6 +156,25 @@ enum Mode {
     /// `omatether agent list` (or no name) lists the agents instead.
     Agent {
         name: Option<String>,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+
+    /// Read or change the model for this task. `omatether model` (or `list`)
+    /// reports the active model and available models; `default` resets it.
+    Model {
+        name: Option<String>,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+
+    /// Read or change the reasoning/thinking effort level for this task.
+    /// `omatether effort` (or `list`) reports the active and supported levels;
+    /// `default` resets it.
+    Effort {
+        level: Option<String>,
         /// The thread to act on, instead of $OMATETHER_THREAD.
         #[arg(long)]
         thread: Option<String>,
@@ -669,8 +693,9 @@ async fn run(args: Args) -> Result<()> {
             agent,
             session_id,
             model,
+            effort,
             prompt,
-        } => repl(dir, agent, session_id, model, prompt).await,
+        } => repl(dir, agent, session_id, model, effort, prompt).await,
         Mode::Setup => setup::run().await,
         Mode::McpKey { action } => mcp_key(action),
         Mode::Web { action } => web_command(action),
@@ -710,6 +735,38 @@ async fn run(args: Args) -> Result<()> {
             let op = match name {
                 Some(name) if name != "list" => control::Op::Agent { name },
                 _ => control::Op::AgentList,
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
+        Mode::Model { name, thread } => {
+            let op = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => control::Op::ModelReport,
+                Some(s) if s.eq_ignore_ascii_case("list") => control::Op::ModelReport,
+                Some(s)
+                    if s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("reset") =>
+                {
+                    control::Op::Model { name: None }
+                }
+                Some(s) => control::Op::Model {
+                    name: Some(s.to_string()),
+                },
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
+        Mode::Effort { level, thread } => {
+            let op = match level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => control::Op::EffortReport,
+                Some(s) if s.eq_ignore_ascii_case("list") => control::Op::EffortReport,
+                Some(s)
+                    if s.eq_ignore_ascii_case("default")
+                        || s.eq_ignore_ascii_case("reset")
+                        || s.eq_ignore_ascii_case("auto") =>
+                {
+                    control::Op::Effort { level: None }
+                }
+                Some(s) => control::Op::Effort {
+                    level: Some(s.to_string()),
+                },
             };
             tokio::task::spawn_blocking(move || control_call(thread, op)).await?
         }
@@ -1041,6 +1098,7 @@ async fn repl(
     agent: Option<String>,
     session_id: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
     prompt: Option<String>,
 ) -> Result<()> {
     let name = agent.unwrap_or_else(agent::default_agent);
@@ -1051,6 +1109,7 @@ async fn repl(
         cwd: dir.clone(),
         session_id,
         model,
+        effort,
         label: "repl".to_string(),
         brief: None,
         env: Vec::new(),
@@ -1058,6 +1117,12 @@ async fn repl(
     .await?;
 
     println!("agent    {name}");
+    if let Some(m) = session.current_model() {
+        match session.current_effort() {
+            Some(e) => println!("model    {m} ({e})"),
+            None => println!("model    {m}"),
+        }
+    }
     println!("dir      {}", dir.display());
     println!(
         "gating   {}",
@@ -1067,7 +1132,7 @@ async fn repl(
             "this agent approves its own tools"
         }
     );
-    println!("commands /allow  /deny <why>  /auto on  /cancel  /status  /quit");
+    println!("commands /allow  /deny <why>  /auto on  /model  /effort  /cancel  /status  /quit");
     println!();
 
     if let Some(prompt) = prompt.as_deref() {
@@ -1326,7 +1391,7 @@ async fn handle_input(
                     let mut current = session.current_model();
                     let offered = session.models();
                     let offered = if offered.is_empty() {
-                        match crate::agent::probe_models(agent, dir, None).await {
+                        match crate::agent::probe_models(agent, dir, None, None).await {
                             Ok(catalog) => {
                                 if current.is_none() {
                                     current = catalog.current;
@@ -1342,7 +1407,10 @@ async fn handle_input(
                         offered
                     };
                     if let Some(model) = current {
-                        println!("[model] running {model}");
+                        match session.current_effort() {
+                            Some(effort) => println!("[model] running {model} ({effort})"),
+                            None => println!("[model] running {model}"),
+                        }
                     }
                     println!("[model] offers {}", offered.join(", "));
                     return Ok(false);
@@ -1358,6 +1426,46 @@ async fn handle_input(
                     asked.map(|a| format!(" {a}")).unwrap_or_default()
                 ),
                 Err(e) => println!("[model] refused: {e}"),
+            }
+        }
+
+        command::Command::Effort(want) => {
+            let asked = match &want {
+                command::EffortRequest::Report => {
+                    let mut current = session.current_effort();
+                    let mut offered = session.efforts();
+                    if offered.is_empty() && !crate::agent::supports_session_prewarm(agent) {
+                        if let Ok(catalog) =
+                            crate::agent::probe_models(agent, dir, None, None).await
+                        {
+                            if current.is_none() {
+                                current = catalog.current_effort;
+                            }
+                            offered = catalog.efforts;
+                        }
+                    }
+                    println!(
+                        "[effort] running {}",
+                        current.as_deref().unwrap_or("default")
+                    );
+                    if !offered.is_empty() {
+                        println!("[effort] offers {}", offered.join(", "));
+                    }
+                    return Ok(false);
+                }
+                command::EffortRequest::Reset => None,
+                command::EffortRequest::Set(level) => Some(level.clone()),
+            };
+
+            match session.set_effort(asked.as_deref()).await {
+                Ok(Some(resolved)) => println!("[effort] now {resolved}"),
+                Ok(None) => println!(
+                    "[effort] {}",
+                    asked
+                        .map(|a| format!("accepted {a}"))
+                        .unwrap_or_else(|| "back to default".to_string())
+                ),
+                Err(e) => println!("[effort] refused: {e}"),
             }
         }
 

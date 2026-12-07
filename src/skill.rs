@@ -81,6 +81,8 @@ mod tests {
             "task close",
             "cd",
             "agent list",
+            "model",
+            "effort",
             "handoff",
             "send",
         ] {

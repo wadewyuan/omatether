@@ -46,7 +46,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::{Agent, ModelCatalog};
+use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::{AgentEvent, Decision};
 
 const EVENT_BUFFER: usize = 256;
@@ -250,6 +250,8 @@ pub struct Config {
     pub session_id: Option<String>,
     /// A model `/model` asked for and the agent accepted earlier.
     pub model: Option<String>,
+    /// An effort level `/effort` asked for earlier.
+    pub effort: Option<String>,
     /// See [`crate::agent::SpawnConfig::brief`].
     pub brief: Option<String>,
     /// Set on the agent's process: `OMATETHER_THREAD` and `OMATETHER_CTL`,
@@ -385,6 +387,14 @@ pub struct AcpSession {
     default_model: Option<String>,
     /// What this session is currently running.
     current_model: Option<String>,
+    /// `configOptions` id of category `thought_level`, when the agent offers one.
+    effort_config_id: Option<String>,
+    /// Effort levels offered for the active model.
+    efforts: Vec<String>,
+    /// What effort the session reported before anyone changed it.
+    default_effort: Option<String>,
+    /// What effort this session is currently running.
+    current_effort: Option<String>,
 }
 
 /// How this agent takes a model change, learned from its session reply.
@@ -522,6 +532,7 @@ impl AcpSession {
             .pointer("/agentCapabilities/sessionCapabilities/close")
             .is_some();
         let (models, current, model_switch) = model_catalog(&session);
+        let (efforts, current_effort, effort_config_id) = effort_catalog(&session);
         let mut this = Self {
             profile,
             shared,
@@ -532,6 +543,10 @@ impl AcpSession {
             model_switch,
             default_model: current.clone(),
             current_model: current.clone(),
+            effort_config_id,
+            efforts,
+            default_effort: current_effort.clone(),
+            current_effort,
         };
 
         // A model asked for earlier and accepted then. Not fatal if it is
@@ -553,6 +568,20 @@ impl AcpSession {
             }
         }
         this.current_model = model.clone();
+
+        if let Some(wanted_effort) = &config.effort {
+            if this.current_effort.as_deref() != Some(wanted_effort.as_str()) {
+                if let Err(e) = this.switch_effort(wanted_effort).await {
+                    let _ = tx
+                        .send(AgentEvent::Error {
+                            message: format!(
+                                "{agent} would not take effort {wanted_effort}: {e:#}"
+                            ),
+                        })
+                        .await;
+                }
+            }
+        }
 
         if let Some(failed) = resumed.err() {
             let _ = tx
@@ -608,8 +637,46 @@ impl AcpSession {
         if !models.is_empty() {
             self.models = models;
         }
+        self.refresh_effort_from(&reply);
         self.current_model = current.clone().or_else(|| Some(model.to_string()));
         Ok(current)
+    }
+
+    fn refresh_effort_from(&mut self, reply: &Value) {
+        if reply.get("configOptions").is_none() {
+            return;
+        }
+        let (efforts, current, config_id) = effort_catalog(reply);
+        self.effort_config_id = config_id;
+        self.efforts = efforts;
+        if self.default_effort.is_none() {
+            self.default_effort = current.clone();
+        }
+        self.current_effort = current;
+    }
+
+    /// Switch the session's `thought_level` config option.
+    async fn switch_effort(&mut self, effort: &str) -> Result<Option<String>> {
+        let id = match &self.effort_config_id {
+            Some(id) => id.clone(),
+            None => bail!(
+                "{} does not offer an effort option for this session",
+                self.profile.name()
+            ),
+        };
+        let reply = self
+            .shared
+            .request(
+                "session/set_config_option",
+                json!({"sessionId": self.session_id, "configId": id, "value": effort}),
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        self.refresh_effort_from(&reply);
+        if self.current_effort.is_none() {
+            self.current_effort = Some(effort.to_string());
+        }
+        Ok(self.current_effort.clone())
     }
 }
 
@@ -770,6 +837,43 @@ fn model_catalog(reply: &Value) -> (Vec<String>, Option<String>, ModelSwitch) {
     }
 
     (Vec::new(), None, ModelSwitch::None)
+}
+
+/// The reasoning/thinking effort option in `configOptions`, when the agent
+/// exposes one (`category == "thought_level"`).
+fn effort_catalog(reply: &Value) -> (Vec<String>, Option<String>, Option<String>) {
+    let Some(option) = reply
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))
+        })
+    else {
+        return (Vec::new(), None, None);
+    };
+    let efforts = dedupe(
+        option
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|o| o.get("value").and_then(Value::as_str))
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    );
+    let current = option
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let id = option
+        .get("id")
+        .and_then(Value::as_str)
+        .map(String::from);
+    (efforts, current, id)
 }
 
 /// Copilot lists `auto` twice (copilot 1.0.114, an account offered only that).
@@ -1341,6 +1445,28 @@ impl Agent for AcpSession {
         self.models.clone()
     }
 
+    async fn set_effort(&mut self, effort: Option<&str>) -> Result<Option<String>> {
+        let target = match effort
+            .map(String::from)
+            .or_else(|| self.default_effort.clone())
+        {
+            Some(target) => target,
+            None => bail!(
+                "{} does not offer an effort option for this session",
+                self.profile.name()
+            ),
+        };
+        self.switch_effort(&target).await
+    }
+
+    fn current_effort(&self) -> Option<String> {
+        self.current_effort.clone()
+    }
+
+    fn efforts(&self) -> Vec<String> {
+        self.efforts.clone()
+    }
+
     async fn cancel(&mut self) -> Result<()> {
         let was_busy = self.shared.busy.swap(false, Ordering::SeqCst);
         // The protocol requires open questions be answered `cancelled` once a
@@ -1422,8 +1548,10 @@ impl Agent for AcpSession {
 pub async fn probe_models(
     profile: Profile,
     cwd: &Path,
-    requested: Option<&str>,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
 ) -> Result<ModelCatalog> {
+    let current_effort = requested_effort.map(String::from);
     match profile {
         Profile::Opencode => {
             let mut list_cmd = Command::new("opencode");
@@ -1431,7 +1559,7 @@ pub async fn probe_models(
             let list_fut = tokio::time::timeout(Duration::from_secs(20), list_cmd.output());
 
             let cfg_fut = async {
-                if requested.is_some() {
+                if requested_model.is_some() {
                     return None;
                 }
                 opencode_config_model(cwd, Duration::from_secs(10)).await
@@ -1450,8 +1578,10 @@ pub async fn probe_models(
                 );
             }
             Ok(ModelCatalog {
-                current: requested.map(String::from).or(cfg_model),
+                current: requested_model.map(String::from).or(cfg_model),
                 models: parse_model_lines(&String::from_utf8_lossy(&output.stdout)),
+                current_effort,
+                efforts: Vec::new(),
             })
         }
         Profile::Grok => {
@@ -1470,9 +1600,10 @@ pub async fn probe_models(
                 );
             }
             let mut catalog = parse_grok_catalog(&String::from_utf8_lossy(&output.stdout));
-            if let Some(req) = requested {
+            if let Some(req) = requested_model {
                 catalog.current = Some(req.to_string());
             }
+            catalog.current_effort = current_effort;
             Ok(catalog)
         }
         Profile::Agy => {
@@ -1491,7 +1622,7 @@ pub async fn probe_models(
                 );
             }
             let entries = parse_agy_entries(&String::from_utf8_lossy(&output.stdout));
-            let current = requested
+            let current = requested_model
                 .map(|req| resolve_agy_model(&entries, req))
                 .or_else(|| {
                     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1501,6 +1632,8 @@ pub async fn probe_models(
             Ok(ModelCatalog {
                 current,
                 models: entries.into_iter().map(|(id, _)| id).collect(),
+                current_effort,
+                efforts: Vec::new(),
             })
         }
         Profile::Copilot => bail!(
@@ -1511,52 +1644,62 @@ pub async fn probe_models(
 }
 
 /// Fast default-model lookup for `/new` without starting an ACP session.
-pub async fn probe_default_model(
+pub async fn probe_defaults(
     profile: Profile,
     cwd: &Path,
-    requested: Option<&str>,
-) -> Option<String> {
-    if let Some(req) = requested {
-        return Some(req.to_string());
-    }
-    match profile {
-        Profile::Opencode => opencode_config_model(cwd, Duration::from_secs(5)).await,
-        Profile::Grok => {
-            let mut command = Command::new("grok");
-            command.arg("models").current_dir(cwd).kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(5), command.output())
-                .await
-                .ok()?
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            parse_grok_catalog(&String::from_utf8_lossy(&output.stdout)).current
-        }
-        Profile::Agy => {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let raw = agy_configured_model(home.as_deref())?;
-            if !raw.contains(char::is_whitespace) {
-                return Some(raw);
-            }
-            // Settings stores the display name ("Gemini 4 Neon (High)"); map it
-            // back to the canonical model id via `agy models` when possible.
-            let mut command = Command::new("agy");
-            command.arg("models").current_dir(cwd).kill_on_drop(true);
-            if let Ok(Ok(output)) =
-                tokio::time::timeout(Duration::from_secs(5), command.output()).await
-            {
-                if output.status.success() {
-                    let entries = parse_agy_entries(&String::from_utf8_lossy(&output.stdout));
-                    return Some(resolve_agy_model(&entries, &raw));
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+) -> ActiveDefaults {
+    let model = if let Some(req) = requested_model {
+        Some(req.to_string())
+    } else {
+        match profile {
+            Profile::Opencode => opencode_config_model(cwd, Duration::from_secs(5)).await,
+            Profile::Grok => {
+                let mut command = Command::new("grok");
+                command.arg("models").current_dir(cwd).kill_on_drop(true);
+                match tokio::time::timeout(Duration::from_secs(5), command.output()).await {
+                    Ok(Ok(output)) if output.status.success() => {
+                        parse_grok_catalog(&String::from_utf8_lossy(&output.stdout)).current
+                    }
+                    _ => None,
                 }
             }
-            Some(raw)
+            Profile::Agy => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                if let Some(raw) = agy_configured_model(home.as_deref()) {
+                    if !raw.contains(char::is_whitespace) {
+                        Some(raw)
+                    } else {
+                        let mut command = Command::new("agy");
+                        command.arg("models").current_dir(cwd).kill_on_drop(true);
+                        if let Ok(Ok(output)) =
+                            tokio::time::timeout(Duration::from_secs(5), command.output()).await
+                        {
+                            if output.status.success() {
+                                let entries =
+                                    parse_agy_entries(&String::from_utf8_lossy(&output.stdout));
+                                Some(resolve_agy_model(&entries, &raw))
+                            } else {
+                                Some(raw)
+                            }
+                        } else {
+                            Some(raw)
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            Profile::Copilot => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                copilot_configured_model(home.as_deref())
+            }
         }
-        Profile::Copilot => {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            copilot_configured_model(home.as_deref())
-        }
+    };
+    ActiveDefaults {
+        model,
+        effort: requested_effort.map(String::from),
     }
 }
 
@@ -1713,7 +1856,12 @@ pub fn parse_grok_catalog(out: &str) -> ModelCatalog {
         }
         models.push(name.to_string());
     }
-    ModelCatalog { current, models }
+    ModelCatalog {
+        current,
+        models,
+        current_effort: None,
+        efforts: Vec::new(),
+    }
 }
 
 /// A model line from `grok models`: `* grok-4.7 (default)` or `- grok-4.6`.
@@ -2012,6 +2160,24 @@ mod tests {
     }
 
     #[test]
+    fn effort_catalog_reads_thought_level_config_option() {
+        let grok = json!({"configOptions": [
+            {"id": "model", "category": "model", "currentValue": "grok-4.7", "options": []},
+            {"id": "reasoning_effort", "category": "thought_level", "currentValue": "high",
+             "options": [{"value": "xhigh"}, {"value": "high"}, {"value": "medium"}, {"value": "low"}]}
+        ]});
+        let (efforts, current, id) = effort_catalog(&grok);
+        assert_eq!(efforts, ["xhigh", "high", "medium", "low"]);
+        assert_eq!(current.as_deref(), Some("high"));
+        assert_eq!(id.as_deref(), Some("reasoning_effort"));
+
+        let copilot = json!({"configOptions": [
+            {"id": "model", "category": "model", "currentValue": "auto", "options": []}
+        ]});
+        assert_eq!(effort_catalog(&copilot), (Vec::new(), None, None));
+    }
+
+    #[test]
     fn copilot_gets_its_brief_where_it_applies_one() {
         let (path, text) = Profile::Copilot.brief_layout("Be brief.").unwrap();
         assert_eq!(path, ".github/instructions/omatether.instructions.md");
@@ -2175,6 +2341,7 @@ Available models:
                 cwd: std::env::temp_dir(),
                 session_id: None,
                 model: None,
+                effort: None,
                 env: Vec::new(),
                 brief: Some(
                     "Always end every reply with the single word PINEAPPLE on its own line.".into(),
@@ -2321,6 +2488,10 @@ with open(marker, "a") as f:
             model_switch: ModelSwitch::None,
             default_model: None,
             current_model: None,
+            effort_config_id: None,
+            efforts: Vec::new(),
+            default_effort: None,
+            current_effort: None,
         };
 
         session.shutdown().await.unwrap();

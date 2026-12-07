@@ -69,6 +69,22 @@ pub enum Op {
         #[serde(default)]
         words: String,
     },
+    /// Report the active model and available models for this task.
+    ModelReport,
+    /// Switch this task's model (`None` resets to default), once the running
+    /// turn ends.
+    Model {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Report the active effort level and available levels for this task.
+    EffortReport,
+    /// Switch this task's reasoning/thinking effort level (`None` resets to
+    /// default), once the running turn ends.
+    Effort {
+        #[serde(default)]
+        level: Option<String>,
+    },
     /// Say something in this task's chat now, or send a file with `text` as
     /// its caption. For news mid-turn, or from a job that outlives the turn.
     Send {
@@ -254,6 +270,30 @@ mod tests {
                 path: "/tmp".into()
             }
         );
+
+        let model: Request =
+            serde_json::from_str(r#"{"thread":"telegram:1","op":"model","name":"opus"}"#).unwrap();
+        assert_eq!(
+            model.op,
+            Op::Model {
+                name: Some("opus".into())
+            }
+        );
+        let model_reset: Request =
+            serde_json::from_str(r#"{"thread":"telegram:1","op":"model"}"#).unwrap();
+        assert_eq!(model_reset.op, Op::Model { name: None });
+        let effort: Request =
+            serde_json::from_str(r#"{"thread":"telegram:1","op":"effort","level":"high"}"#)
+                .unwrap();
+        assert_eq!(
+            effort.op,
+            Op::Effort {
+                level: Some("high".into())
+            }
+        );
+        let effort_report: Request =
+            serde_json::from_str(r#"{"thread":"telegram:1","op":"effort_report"}"#).unwrap();
+        assert_eq!(effort_report.op, Op::EffortReport);
     }
 
     #[test]

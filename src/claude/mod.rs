@@ -37,6 +37,11 @@ type PendingMap = Arc<std::sync::Mutex<HashMap<String, PermissionKind>>>;
 type RepliesMap =
     Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<(), String>>>>>;
 
+/// Waiter for a local 0-turn slash command (currently `/effort`) whose
+/// synthetic frames must be swallowed rather than emitted to the chat.
+type InternalTurnSlot =
+    Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<String, String>>>>>;
+
 /// How many events may queue before the reader task applies backpressure to
 /// the agent's stdout. Generous: a tool-heavy turn is bursty.
 const EVENT_BUFFER: usize = 256;
@@ -106,6 +111,11 @@ pub struct ModelChoice {
     /// What that turns into, when the CLI says. This is what actually runs,
     /// and so what `/status` should print.
     pub resolved: Option<String>,
+    /// Whether this model explicitly supports effort levels (`None` when the
+    /// CLI omitted the field).
+    pub supports_effort: Option<bool>,
+    /// Effort levels accepted by this model, when reported in the handshake.
+    pub supported_effort_levels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +140,8 @@ pub struct Config {
     /// this is where a *remembered* model goes, and [`Agent::set_model`] —
     /// which the CLI does check — is where a newly typed one goes.
     pub model: Option<String>,
+    /// Which effort level to start on (`--effort`), or `None` for the CLI's default.
+    pub effort: Option<String>,
     /// `--append-system-prompt`: see [`crate::agent::SpawnConfig::brief`].
     pub brief: Option<String>,
     /// `manual` makes the agent ask before every tool, which is what exercises
@@ -148,6 +160,7 @@ impl Default for Config {
             cwd: PathBuf::from("."),
             session_id: None,
             model: None,
+            effort: None,
             brief: None,
             permission_mode: "manual".to_string(),
             raw: false,
@@ -168,10 +181,13 @@ pub struct ClaudeSession {
     silenced_ends: Arc<AtomicUsize>,
     pending: PendingMap,
     replies: RepliesMap,
+    internal_turn: InternalTurnSlot,
     /// What the CLI said it would accept, captured from the handshake reply.
     models: Vec<ModelChoice>,
     /// What this session is running, resolved from the handshake or `set_model`.
     current_model: Option<String>,
+    /// Active effort level, from startup config/flag or live `/effort` switch.
+    current_effort: Option<String>,
     next_request: u64,
 }
 
@@ -201,6 +217,9 @@ impl ClaudeSession {
         }
         if let Some(model) = &config.model {
             command.args(["--model", model]);
+        }
+        if let Some(effort) = &config.effort {
+            command.args(["--effort", effort]);
         }
         // On every spawn, resumed or not: a system prompt is not part of the
         // transcript, so a resumed session does not carry it forward.
@@ -236,6 +255,7 @@ impl ClaudeSession {
         let silenced_ends = Arc::new(AtomicUsize::new(0));
         let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let replies: RepliesMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let internal_turn: InternalTurnSlot = Arc::new(std::sync::Mutex::new(None));
 
         // Started before the handshake is written, so the answer cannot arrive
         // before there is anything listening for it.
@@ -248,6 +268,7 @@ impl ClaudeSession {
             silenced_ends.clone(),
             pending.clone(),
             replies.clone(),
+            internal_turn.clone(),
             config.raw,
             Some(Handshake {
                 reply: handshake_tx,
@@ -255,6 +276,10 @@ impl ClaudeSession {
         ));
         tokio::spawn(log_stderr(stderr));
 
+        let default_effort = config
+            .effort
+            .clone()
+            .or_else(|| configured_effort(&config.cwd));
         let mut session = Self {
             child,
             stdin,
@@ -263,8 +288,10 @@ impl ClaudeSession {
             silenced_ends,
             pending,
             replies,
+            internal_turn,
             models: Vec::new(),
             current_model: None,
+            current_effort: default_effort,
             next_request: 0,
         };
 
@@ -303,6 +330,9 @@ impl ClaudeSession {
                 session.current_model =
                     resolve_model(&models, target).or_else(|| config.model.clone());
                 session.models = models;
+                if !session.active_model_supports_effort() {
+                    session.current_effort = None;
+                }
             }
             Err(reason) => bail!(
                 "`claude` refused omatether's PreToolUse hook, so no tool call \
@@ -408,6 +438,78 @@ impl ClaudeSession {
             }
         }
     }
+
+    fn active_model_choice(&self) -> Option<&ModelChoice> {
+        if let Some(current) = self.current_model.as_deref() {
+            if let Some(choice) = self.models.iter().find(|m| {
+                m.resolved.as_deref() == Some(current) || m.value.eq_ignore_ascii_case(current)
+            }) {
+                return Some(choice);
+            }
+        }
+        self.models.iter().find(|m| m.value == "default")
+    }
+
+    fn active_model_supports_effort(&self) -> bool {
+        match self.active_model_choice() {
+            Some(choice) => {
+                choice.supports_effort.unwrap_or(!choice.supported_effort_levels.is_empty())
+                    || (choice.supports_effort.is_none()
+                        && self.models.iter().all(|m| m.supports_effort.is_none()))
+            }
+            None => true,
+        }
+    }
+
+    /// Run a local 0-turn Claude slash command (such as `/effort low` or
+    /// `/effort auto`) and swallow its synthetic output frames so nothing leaks
+    /// to the chat channel.
+    async fn run_local_command(&mut self, command: &str) -> Result<String> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            bail!("a turn is already running — cancel it first");
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self
+            .internal_turn
+            .lock()
+            .expect("internal_turn lock poisoned") = Some(tx);
+
+        let frame = json!({
+            "type": "user",
+            "message": { "role": "user", "content": [{ "type": "text", "text": command }] },
+            "parent_tool_use_id": null,
+            "session_id": self.session_id,
+        });
+
+        let cleanup = |session: &Self| {
+            *session
+                .internal_turn
+                .lock()
+                .expect("internal_turn lock poisoned") = None;
+            session.busy.store(false, Ordering::SeqCst);
+        };
+
+        if let Err(e) = self.write_frame(&frame).await {
+            cleanup(self);
+            return Err(e);
+        }
+
+        match tokio::time::timeout(CONTROL_TIMEOUT, rx).await {
+            Ok(Ok(Ok(text))) => Ok(text),
+            Ok(Ok(Err(reason))) => bail!("{reason}"),
+            Ok(Err(_)) => {
+                cleanup(self);
+                bail!("`claude` exited before answering")
+            }
+            Err(_) => {
+                cleanup(self);
+                bail!(
+                    "`claude` did not answer within {}s",
+                    CONTROL_TIMEOUT.as_secs()
+                )
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -491,6 +593,9 @@ impl Agent for ClaudeSession {
         // this CLI would have resolved it to, not one assumed here.
         let resolved = resolve_model(&self.models, model.unwrap_or("default"));
         self.current_model = resolved.clone().or_else(|| model.map(String::from));
+        if !self.active_model_supports_effort() {
+            self.current_effort = None;
+        }
         Ok(resolved)
     }
 
@@ -500,6 +605,60 @@ impl Agent for ClaudeSession {
 
     fn models(&self) -> Vec<String> {
         self.models.iter().map(|m| m.value.clone()).collect()
+    }
+
+    /// Hot-switch effort level on the live Claude session without restarting.
+    ///
+    /// Claude's `stream-json` control protocol has no `set_effort` subtype,
+    /// and `apply_flag_settings` neither validates nor overrides a spawn-time
+    /// `--effort` flag. Sending the built-in `/effort <level>` (or `/effort
+    /// auto` to reset) executes locally (0 turns, 0 API tokens) and takes
+    /// effect immediately from the next turn.
+    async fn set_effort(&mut self, effort: Option<&str>) -> Result<Option<String>> {
+        let (canonical, cmd) = match effort {
+            None => (None, "/effort auto".to_string()),
+            Some(level) => {
+                if !self.active_model_supports_effort() {
+                    let model = self
+                        .current_model
+                        .as_deref()
+                        .unwrap_or("the active model");
+                    bail!("claude model {model} does not support effort levels");
+                }
+                let supported = self.efforts();
+                let resolved = if !supported.is_empty() {
+                    match supported.iter().find(|s| s.eq_ignore_ascii_case(level)) {
+                        Some(matched) => matched.clone(),
+                        None => bail!(
+                            "claude does not accept effort '{level}' — try one of: {}",
+                            supported.join(", ")
+                        ),
+                    }
+                } else {
+                    level.to_ascii_lowercase()
+                };
+                let cmd = format!("/effort {resolved}");
+                (Some(resolved), cmd)
+            }
+        };
+
+        let reply = self.run_local_command(&cmd).await?;
+        let trimmed = reply.trim();
+        if trimmed.starts_with("Unknown option:") || trimmed.starts_with("Usage:") {
+            bail!("{trimmed}");
+        }
+        self.current_effort = canonical.clone();
+        Ok(canonical)
+    }
+
+    fn current_effort(&self) -> Option<String> {
+        self.current_effort.clone()
+    }
+
+    fn efforts(&self) -> Vec<String> {
+        self.active_model_choice()
+            .map(|m| m.supported_effort_levels.clone())
+            .unwrap_or_default()
     }
 
     async fn cancel(&mut self) -> Result<()> {
@@ -540,6 +699,7 @@ async fn read_events(
     silenced_ends: Arc<AtomicUsize>,
     pending: PendingMap,
     replies: RepliesMap,
+    internal_turn: InternalTurnSlot,
     raw: bool,
     mut handshake: Option<Handshake>,
 ) {
@@ -603,6 +763,41 @@ async fn read_events(
             }
         }
 
+        // While an internal local command (such as `/effort`) is in flight,
+        // swallow its synthetic frames until `result` arrives so nothing leaks
+        // into the chat stream.
+        if internal_turn
+            .lock()
+            .expect("internal_turn lock poisoned")
+            .is_some()
+        {
+            if frame.get("type").and_then(Value::as_str) == Some("result") {
+                busy.store(false, Ordering::SeqCst);
+                let waiter = internal_turn
+                    .lock()
+                    .expect("internal_turn lock poisoned")
+                    .take();
+                if let Some(waiter) = waiter {
+                    let text = frame
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let outcome = if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        Err(if text.is_empty() {
+                            "claude rejected /effort".to_string()
+                        } else {
+                            text
+                        })
+                    } else {
+                        Ok(text)
+                    };
+                    let _ = waiter.send(outcome);
+                }
+            }
+            continue;
+        }
+
         for event in wire::normalize(&frame) {
             if matches!(event, AgentEvent::TurnEnd { .. }) {
                 let swallowed = silenced_ends
@@ -629,6 +824,9 @@ async fn read_events(
     }
 
     busy.store(false, Ordering::SeqCst);
+    *internal_turn
+        .lock()
+        .expect("internal_turn lock poisoned") = None;
 
     // The process is long-lived across turns, so its stdout closing mid-turn
     // is a crash, not a normal end — say so as a failed turn rather than a
@@ -687,12 +885,36 @@ pub fn configured_model(cwd: &std::path::Path) -> Option<String> {
         }
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    configured_model_from_paths(cwd, home.as_deref())
+    configured_setting_from_paths(cwd, home.as_deref(), "model")
 }
 
+/// Read Claude Code's configured effort level from env or settings files
+/// without spawning a session: `CLAUDE_CODE_EFFORT_LEVEL`, then
+/// `<cwd>/.claude/settings.local.json`, `<cwd>/.claude/settings.json`,
+/// `~/.claude/settings.json` (`effortLevel`).
+pub fn configured_effort(cwd: &std::path::Path) -> Option<String> {
+    if let Ok(effort) = std::env::var("CLAUDE_CODE_EFFORT_LEVEL") {
+        let effort = effort.trim();
+        if !effort.is_empty() {
+            return Some(effort.to_string());
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    configured_setting_from_paths(cwd, home.as_deref(), "effortLevel")
+}
+
+#[cfg(test)]
 fn configured_model_from_paths(
     cwd: &std::path::Path,
     home: Option<&std::path::Path>,
+) -> Option<String> {
+    configured_setting_from_paths(cwd, home, "model")
+}
+
+fn configured_setting_from_paths(
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+    key: &str,
 ) -> Option<String> {
     let mut candidates = vec![
         cwd.join(".claude").join("settings.local.json"),
@@ -708,13 +930,13 @@ fn configured_model_from_paths(
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if let Some(model) = parsed
-            .get("model")
+        if let Some(value) = parsed
+            .get(key)
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|m| !m.is_empty())
+            .filter(|v| !v.is_empty())
         {
-            return Some(model.to_string());
+            return Some(value.to_string());
         }
     }
     None
@@ -740,6 +962,18 @@ fn models_offered(frame: &Value) -> Vec<ModelChoice> {
                             .get("resolvedModel")
                             .and_then(Value::as_str)
                             .map(String::from),
+                        supports_effort: model.get("supportsEffort").and_then(Value::as_bool),
+                        supported_effort_levels: model
+                            .get("supportedEffortLevels")
+                            .and_then(Value::as_array)
+                            .map(|levels| {
+                                levels
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                     })
                 })
                 .collect()
@@ -869,11 +1103,16 @@ mod tests {
                     "commands": [],
                     "models": [
                         {"value": "default", "resolvedModel": "claude-sonnet-5",
-                         "displayName": "Default (recommended)"},
+                         "displayName": "Default (recommended)",
+                         "supportsEffort": true,
+                         "supportedEffortLevels": ["low", "medium", "high", "max"]},
                         {"value": "opus", "resolvedModel": "claude-opus-5",
-                         "displayName": "Opus"},
+                         "displayName": "Opus",
+                         "supportsEffort": true,
+                         "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
                         {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001",
-                         "displayName": "Haiku"}
+                         "displayName": "Haiku",
+                         "supportsEffort": false}
                     ]
                 }
             }
@@ -886,6 +1125,13 @@ mod tests {
         assert_eq!(models.len(), 3);
         assert_eq!(models[1].value, "opus");
         assert_eq!(models[1].resolved.as_deref(), Some("claude-opus-5"));
+        assert_eq!(models[1].supports_effort, Some(true));
+        assert_eq!(
+            models[1].supported_effort_levels,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(models[2].supports_effort, Some(false));
+        assert!(models[2].supported_effort_levels.is_empty());
     }
 
     #[test]
@@ -1007,12 +1253,16 @@ mod tests {
 
         std::fs::write(
             cwd.join(".claude/settings.local.json"),
-            r#"{"model":"claude-local"}"#,
+            r#"{"model":"claude-local","effortLevel":"xhigh"}"#,
         )
         .unwrap();
         assert_eq!(
             configured_model_from_paths(&cwd, Some(&home)).as_deref(),
             Some("claude-local")
+        );
+        assert_eq!(
+            configured_setting_from_paths(&cwd, Some(&home), "effortLevel").as_deref(),
+            Some("xhigh")
         );
         let _ = std::fs::remove_dir_all(&root);
     }

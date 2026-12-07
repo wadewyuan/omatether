@@ -1,6 +1,6 @@
 ---
 name: omatether
-description: Manage the omatether chat you are being driven from — start a separate task that runs alongside this one, list the chat's tasks, move the chat to another task, close finished subtasks, change this task's working directory, list the agents on this machine, hand this task to another coding agent (claude, codex, pi, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "start a task to look into X", "switch to the other task", "close task 2", "clean up the finished subtasks", "cd to ~/src/foo", "work in ~/src/foo", "which agents do you have", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
+description: Manage the omatether chat you are being driven from — start a separate task that runs alongside this one, list the chat's tasks, move the chat to another task, close finished subtasks, change this task's working directory, list the agents on this machine, inspect or change the active model or reasoning effort level, hand this task to another coding agent (claude, codex, pi, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "start a task to look into X", "switch to the other task", "close task 2", "clean up the finished subtasks", "cd to ~/src/foo", "work in ~/src/foo", "which agents do you have", "what models are available", "switch to sonnet", "use the default model", "what effort levels are supported", "set effort to high", "think harder", "use low effort for this", "reset effort to default", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
 ---
 
 # omatether — acting on the chat you are in
@@ -74,6 +74,31 @@ omatether agent list
 ```
 The agents this machine can run, which can ask before running tools, and
 which one has this task. Check it before a handoff if unsure of the name.
+
+```bash
+omatether model
+omatether model <name>
+omatether model default
+```
+Shows the active model and available models when called with no argument,
+switches this task to `<name>`, or resets to the agent's default model. Check
+`omatether model` first if unsure of the exact model name. When called
+mid-turn, the switch is queued and applied as soon as your reply finishes —
+your conversation stays open and uses the new model from the next turn. The
+person can call it off with `/stop`.
+
+```bash
+omatether effort
+omatether effort <level>
+omatether effort default
+```
+Shows the active reasoning/thinking effort level and the levels supported by
+the current model when called with no argument, sets the effort level (e.g.,
+`low`, `medium`, `high`, `xhigh`, `max`), or resets it to default. Check
+`omatether effort` first if unsure which levels the current agent and model
+accept. When called mid-turn, the change is queued and applied as soon as your
+reply finishes — your conversation stays open and uses the new effort level
+from the next turn. The person can call it off with `/stop`.
 
 ```bash
 omatether handoff <agent> "<what the next agent should do>"

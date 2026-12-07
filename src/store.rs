@@ -42,6 +42,10 @@ pub struct ThreadState {
     /// than pinning itself to whatever the agent happened to default to on the
     /// day it was first told.
     pub requested_model: Option<String>,
+    /// The reasoning/thinking effort level the agent last reported, when known.
+    pub effort: Option<String>,
+    /// The effort level `/effort` asked for, or `None` to let the agent default.
+    pub requested_effort: Option<String>,
     /// Approve tool calls without asking.
     ///
     /// On by default, and that is a deliberate product decision rather than an
@@ -63,6 +67,8 @@ pub struct Parked {
     pub session_id: Option<String>,
     pub model: Option<String>,
     pub requested_model: Option<String>,
+    pub effort: Option<String>,
+    pub requested_effort: Option<String>,
     /// How far the thread's journal had got when this agent left, so a
     /// handoff back to it carries only what happened since.
     pub seen: u64,
@@ -195,6 +201,8 @@ impl Store {
             // Nothing asked for, so the agent picks — which is what someone who
             // has never run /model means by not having run it.
             requested_model: None,
+            effort: None,
+            requested_effort: None,
             auto: true,
             title: None,
         };
@@ -206,7 +214,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT session_id, cwd, agent, auto, model, requested_model, title
+                "SELECT session_id, cwd, agent, auto, model, requested_model, effort, requested_effort, title
                  FROM threads WHERE key = ?1",
                 [key],
                 |row| {
@@ -219,7 +227,9 @@ impl Store {
                         auto: auto != 0,
                         model: row.get(4)?,
                         requested_model: row.get(5)?,
-                        title: row.get(6)?,
+                        effort: row.get(6)?,
+                        requested_effort: row.get(7)?,
+                        title: row.get(8)?,
                     })
                 },
             )
@@ -236,17 +246,19 @@ impl Store {
 
         self.conn.execute(
             "INSERT INTO threads
-                 (key, session_id, cwd, updated_at, agent, auto, model, requested_model, title)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 (key, session_id, cwd, updated_at, agent, auto, model, requested_model, effort, requested_effort, title)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(key) DO UPDATE SET
-                 session_id = excluded.session_id,
-                 cwd        = excluded.cwd,
-                 updated_at = excluded.updated_at,
-                 agent      = excluded.agent,
-                 auto       = excluded.auto,
-                 model      = excluded.model,
-                 requested_model = excluded.requested_model,
-                 title      = excluded.title",
+                 session_id       = excluded.session_id,
+                 cwd              = excluded.cwd,
+                 updated_at       = excluded.updated_at,
+                 agent            = excluded.agent,
+                 auto             = excluded.auto,
+                 model            = excluded.model,
+                 requested_model  = excluded.requested_model,
+                 effort           = excluded.effort,
+                 requested_effort = excluded.requested_effort,
+                 title            = excluded.title",
             rusqlite::params![
                 state.key,
                 state.session_id,
@@ -256,6 +268,8 @@ impl Store {
                 state.auto as i64,
                 state.model,
                 state.requested_model,
+                state.effort,
+                state.requested_effort,
                 state.title
             ],
         )?;
@@ -295,19 +309,23 @@ impl Store {
     pub fn park(&self, key: &str, agent: &str, parked: &Parked) -> Result<()> {
         self.conn.execute(
             "INSERT INTO agent_sessions
-                 (key, agent, session_id, model, requested_model, seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 (key, agent, session_id, model, requested_model, effort, requested_effort, seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(key, agent) DO UPDATE SET
-                 session_id      = excluded.session_id,
-                 model           = excluded.model,
-                 requested_model = excluded.requested_model,
-                 seen            = excluded.seen",
+                 session_id       = excluded.session_id,
+                 model            = excluded.model,
+                 requested_model  = excluded.requested_model,
+                 effort           = excluded.effort,
+                 requested_effort = excluded.requested_effort,
+                 seen             = excluded.seen",
             rusqlite::params![
                 key,
                 agent,
                 parked.session_id,
                 parked.model,
                 parked.requested_model,
+                parked.effort,
+                parked.requested_effort,
                 parked.seen as i64
             ],
         )?;
@@ -318,15 +336,17 @@ impl Store {
     pub fn parked(&self, key: &str, agent: &str) -> Result<Option<Parked>> {
         self.conn
             .query_row(
-                "SELECT session_id, model, requested_model, seen
+                "SELECT session_id, model, requested_model, effort, requested_effort, seen
                  FROM agent_sessions WHERE key = ?1 AND agent = ?2",
                 [key, agent],
                 |row| {
-                    let seen: i64 = row.get(3)?;
+                    let seen: i64 = row.get(5)?;
                     Ok(Parked {
                         session_id: row.get(0)?,
                         model: row.get(1)?,
                         requested_model: row.get(2)?,
+                        effort: row.get(3)?,
+                        requested_effort: row.get(4)?,
                         seen: seen.max(0) as u64,
                     })
                 },
@@ -453,6 +473,13 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute("ALTER TABLE threads ADD COLUMN requested_model TEXT", [])
         .ok();
 
+    // The reasoning/thinking effort the agent last reported, and what `/effort`
+    // explicitly asked for. Nullable for the same reason as `model`.
+    conn.execute("ALTER TABLE threads ADD COLUMN effort TEXT", [])
+        .ok();
+    conn.execute("ALTER TABLE threads ADD COLUMN requested_effort TEXT", [])
+        .ok();
+
     // A task's display name. Nullable with no default: a thread that predates
     // tasks has no name of its own, and the chat calls that one "main".
     conn.execute("ALTER TABLE threads ADD COLUMN title TEXT", [])
@@ -471,12 +498,14 @@ fn migrate(conn: &Connection) -> Result<()> {
     // Created rather than altered: nothing older has it.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS agent_sessions (
-             key             TEXT NOT NULL,
-             agent           TEXT NOT NULL,
-             session_id      TEXT,
-             model           TEXT,
-             requested_model TEXT,
-             seen            INTEGER NOT NULL DEFAULT 0,
+             key              TEXT NOT NULL,
+             agent            TEXT NOT NULL,
+             session_id       TEXT,
+             model            TEXT,
+             requested_model  TEXT,
+             effort           TEXT,
+             requested_effort TEXT,
+             seen             INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (key, agent)
          );
          CREATE TABLE IF NOT EXISTS message_threads (
@@ -489,6 +518,15 @@ fn migrate(conn: &Connection) -> Result<()> {
              ON message_threads (channel, message_id);",
     )?;
 
+    // Existing databases with `agent_sessions` created before effort support.
+    conn.execute("ALTER TABLE agent_sessions ADD COLUMN effort TEXT", [])
+        .ok();
+    conn.execute(
+        "ALTER TABLE agent_sessions ADD COLUMN requested_effort TEXT",
+        [],
+    )
+    .ok();
+
     // `session_id` began as NOT NULL, back when omatether chose the id
     // itself. Codex assigns its own on the first turn, so a thread now starts
     // without one — and SQLite cannot drop a NOT NULL in place, which means a
@@ -499,20 +537,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "BEGIN;
              CREATE TABLE threads_migrated (
-                 key        TEXT PRIMARY KEY,
-                 session_id TEXT,
-                 cwd        TEXT NOT NULL,
-                 updated_at INTEGER NOT NULL,
-                 agent      TEXT NOT NULL DEFAULT 'claude',
-                 auto       INTEGER NOT NULL DEFAULT 1,
-                 model      TEXT,
-                 requested_model TEXT,
-                 title      TEXT
+                 key              TEXT PRIMARY KEY,
+                 session_id       TEXT,
+                 cwd              TEXT NOT NULL,
+                 updated_at       INTEGER NOT NULL,
+                 agent            TEXT NOT NULL DEFAULT 'claude',
+                 auto             INTEGER NOT NULL DEFAULT 1,
+                 model            TEXT,
+                 requested_model  TEXT,
+                 effort           TEXT,
+                 requested_effort TEXT,
+                 title            TEXT
              );
              INSERT INTO threads_migrated
-                 (key, session_id, cwd, updated_at, agent, auto, model, requested_model, title)
+                 (key, session_id, cwd, updated_at, agent, auto, model, requested_model, effort, requested_effort, title)
                  SELECT key, NULLIF(session_id, ''), cwd, updated_at, agent, auto,
-                        model, requested_model, title FROM threads;
+                        model, requested_model, effort, requested_effort, title FROM threads;
              DROP TABLE threads;
              ALTER TABLE threads_migrated RENAME TO threads;
              COMMIT;",
@@ -700,6 +740,8 @@ mod tests {
         let existing = store.get("telegram:7").unwrap().unwrap();
         assert_eq!(existing.model.as_deref(), Some("claude-opus-5"));
         assert_eq!(existing.requested_model, None);
+        assert_eq!(existing.effort, None);
+        assert_eq!(existing.requested_effort, None);
         assert_eq!(existing.title, None);
     }
 
@@ -745,6 +787,8 @@ mod tests {
             session_id: Some("c-1".into()),
             model: Some("claude-opus-5".into()),
             requested_model: Some("opus".into()),
+            effort: Some("high".into()),
+            requested_effort: Some("high".into()),
             seen: 120,
         };
         store.park("telegram:5", "claude", &claude).unwrap();
@@ -756,6 +800,8 @@ mod tests {
                     session_id: Some("x-1".into()),
                     model: None,
                     requested_model: None,
+                    effort: None,
+                    requested_effort: None,
                     seen: 300,
                 },
             )
@@ -768,6 +814,8 @@ mod tests {
             session_id: Some("c-1".into()),
             model: None,
             requested_model: None,
+            effort: None,
+            requested_effort: None,
             seen: 400,
         };
         store.park("telegram:5", "claude", &later).unwrap();
