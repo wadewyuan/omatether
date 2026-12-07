@@ -1057,10 +1057,19 @@ impl Web {
                     .unwrap_or_default();
                 let pick = match token {
                     "new" => TaskPick::New,
-                    t => match t.strip_prefix("use:") {
-                        Some(rest) => TaskPick::Use((!rest.is_empty()).then(|| rest.to_string())),
-                        None => bail!("unknown choice"),
-                    },
+                    t => {
+                        if let Some(rest) = t.strip_prefix("use:") {
+                            TaskPick::Use((!rest.is_empty()).then(|| rest.to_string()))
+                        } else if let Some(rest) = t.strip_prefix("queue:").filter(|s| !s.is_empty()) {
+                            TaskPick::BusyQueue(rest.to_string())
+                        } else if let Some(rest) = t.strip_prefix("sendnow:").filter(|s| !s.is_empty()) {
+                            TaskPick::BusySendNow(rest.to_string())
+                        } else if let Some(rest) = t.strip_prefix("subtask:").filter(|s| !s.is_empty()) {
+                            TaskPick::BusyNew(rest.to_string())
+                        } else {
+                            bail!("unknown choice")
+                        }
+                    }
                 };
                 InboundKind::Pick {
                     pick,
@@ -1078,6 +1087,7 @@ impl Web {
                 thread: thread(),
                 user_id: device.to_string(),
                 kind,
+                message_id: None,
                 replying_to: None,
             })
             .await
@@ -1121,6 +1131,26 @@ impl Web {
         };
         self.changed();
         let _ = self.events.send(frame.into());
+    }
+
+    /// Delete a message from history and tell every page to drop it.
+    fn remove(&self, id: &str) -> bool {
+        let Ok(id) = id.parse::<u64>() else {
+            return false;
+        };
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.msgs.len();
+            state.msgs.retain(|m| m.id != id);
+            state.msgs.len() != before
+        };
+        if removed {
+            self.changed();
+            let _ = self
+                .events
+                .send(json!({ "t": "del", "id": id }).to_string().into());
+        }
+        removed
     }
 
     #[cfg(test)]
@@ -1195,6 +1225,16 @@ impl Channel for Web {
     }
 
     async fn ack_decision(&self, token: &str, note: &str) -> Result<()> {
+        let delete = token.parse::<u64>().ok().is_some_and(|id| {
+            self.state.lock().unwrap().msgs.iter().any(|m| {
+                m.id == id
+                    && matches!(&m.body, Body::Choices { choices, .. } if is_one_shot_choices(choices))
+            })
+        });
+        if delete {
+            self.remove(token);
+            return Ok(());
+        }
         let note = if note.trim().is_empty() {
             "Answered".to_string()
         } else {
@@ -1281,6 +1321,9 @@ fn load_history(path: &Path) -> Saved {
     };
     let skip = saved.msgs.len().saturating_sub(HISTORY);
     saved.msgs.drain(..skip);
+    saved.msgs.retain(|msg| {
+        !matches!(&msg.body, Body::Choices { choices, .. } if is_one_shot_choices(choices))
+    });
     for msg in &mut saved.msgs {
         if let Body::Question {
             answer: answer @ None,
@@ -1291,6 +1334,14 @@ fn load_history(path: &Path) -> Saved {
         }
     }
     saved
+}
+
+fn is_one_shot_choices(choices: &[Choice]) -> bool {
+    choices.iter().any(|c| {
+        c.token.starts_with("queue:")
+            || c.token.starts_with("sendnow:")
+            || c.token.starts_with("subtask:")
+    })
 }
 
 /// A private or link-local LAN address — excluding loopback (which belongs
@@ -1912,5 +1963,43 @@ mod tests {
         assert_eq!(percent_decode("caf%C3%A9%20menu.png"), "café menu.png");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("a%zzb"), "a%zzb");
+    }
+
+    #[tokio::test]
+    async fn ack_decision_clears_one_shot_busy_choices_but_keeps_task_list() {
+        let (web, _rx, dir) = web();
+
+        let busy_id = web
+            .offer(
+                &thread(),
+                "Busy",
+                &[
+                    ("Queue for this task".into(), "queue:abc".into()),
+                    ("Interrupt & send now".into(), "sendnow:abc".into()),
+                    ("New subtask".into(), "subtask:abc".into()),
+                ],
+            )
+            .await
+            .unwrap();
+        let list_id = web
+            .offer(
+                &thread(),
+                "Tasks",
+                &[
+                    ("1. main".into(), "use:".into()),
+                    ("New task".into(), "new".into()),
+                ],
+            )
+            .await
+            .unwrap();
+
+        web.ack_decision(&busy_id, "Queued").await.unwrap();
+        web.ack_decision(&list_id, "Switched").await.unwrap();
+
+        let msgs = web.snapshot();
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0].body, Body::Choices { choices, .. } if choices.len() == 2));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

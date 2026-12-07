@@ -28,10 +28,11 @@ use async_trait::async_trait;
 /// takes an argument (a menu tap on one that does fills it in rather than
 /// sending it). One list, so Telegram's menu and the web page's cannot drift.
 pub const COMMANDS: &[(&str, &str, bool)] = &[
-    ("new", "start a fresh session in this thread", false),
+    ("new", "stop all subtasks and start a fresh main session", false),
     ("stop", "interrupt the running turn", false),
-    ("task", "next message starts another task", false),
+    ("task", "start another task alongside this one", true),
     ("tasks", "list tasks and switch", false),
+    ("close", "close a subtask by number, all, or this one", true),
     ("cd", "set the working directory", true),
     ("agent", "switch agent (claude, codex, pi, ...)", true),
     ("model", "which model the agent runs", true),
@@ -143,6 +144,10 @@ pub struct Inbound {
     pub thread: ThreadKey,
     pub user_id: String,
     pub kind: InboundKind,
+    /// Platform message id for this inbound message, when the channel exposes
+    /// one. Recorded against the task it lands on so a later swipe-reply to
+    /// the user's own message can route back to that task too.
+    pub message_id: Option<String>,
     /// The task this message answers, when it was sent as a reply to one of
     /// ours and the channel remembers which task that one came from.
     ///
@@ -219,6 +224,12 @@ pub enum TaskPick {
     New,
     /// Switch to this task. `None` is the original conversation.
     Use(Option<String>),
+    /// Queue a busy-rejected message to run when the current turn finishes.
+    BusyQueue(String),
+    /// Interrupt the running turn and send the busy-rejected message now.
+    BusySendNow(String),
+    /// Run a busy-rejected message immediately as a new subtask.
+    BusyNew(String),
 }
 
 #[async_trait]

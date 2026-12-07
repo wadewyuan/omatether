@@ -201,6 +201,11 @@ enum TaskAction {
     },
     /// Move the chat to task <number>: the person's next message goes there.
     Switch { number: u32 },
+    /// Close and remove one or more subtasks by number (never task 1, main).
+    Close {
+        #[arg(required = true)]
+        numbers: Vec<u32>,
+    },
 }
 
 /// One request to the running `serve`; its answer on stdout, or stderr and a
@@ -697,6 +702,7 @@ async fn run(args: Args) -> Result<()> {
                     title,
                 },
                 TaskAction::Switch { number } => control::Op::TaskSwitch { number },
+                TaskAction::Close { numbers } => control::Op::TaskClose { numbers },
             };
             tokio::task::spawn_blocking(move || control_call(thread, op)).await?
         }
@@ -768,7 +774,8 @@ async fn serve(
         channels.push(telegram);
     }
 
-    if let Some(photon) = start_photon(photon_sidecar, inbox_dir.clone()).await? {
+    if let Some(photon) = start_photon(photon_sidecar, inbox_dir.clone(), state_path.clone()).await?
+    {
         merge(photon.clone().start_streaming(), inbound_tx.clone());
         channels.push(photon);
     }
@@ -849,7 +856,11 @@ async fn start_telegram(inbox_dir: PathBuf) -> Result<Option<Arc<Telegram>>> {
 }
 
 /// Photon is configured when a project id is present.
-async fn start_photon(sidecar: Option<PathBuf>, inbox_dir: PathBuf) -> Result<Option<Arc<Photon>>> {
+async fn start_photon(
+    sidecar: Option<PathBuf>,
+    inbox_dir: PathBuf,
+    state_path: PathBuf,
+) -> Result<Option<Arc<Photon>>> {
     let project_id = match std::env::var("OMATETHER_PHOTON_PROJECT_ID") {
         Ok(id) => id,
         Err(_) => return Ok(None),
@@ -879,6 +890,7 @@ async fn start_photon(sidecar: Option<PathBuf>, inbox_dir: PathBuf) -> Result<Op
             port,
             allowed_users: allowed.clone(),
             inbox_dir,
+            state_path: Some(state_path),
         })
         .await?,
     );
@@ -1347,8 +1359,9 @@ async fn handle_input(
         | command::Command::Agent(_)
         | command::Command::Handoff { .. }
         | command::Command::Attach
-        | command::Command::Task
+        | command::Command::Task(_)
         | command::Command::Tasks
+        | command::Command::Close(_)
         // The repl has no chat to send a file to.
         | command::Command::Send(_)
         // The repl prints every tool call as it happens; there is nothing

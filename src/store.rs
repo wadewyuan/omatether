@@ -83,10 +83,12 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("opening state database at {}", path.display()))?;
 
-        // WAL so a reader (a future `omatether status`) never blocks the
-        // service mid-write.
+        // WAL + busy_timeout so concurrent handles (e.g. Photon's outbox tasks
+        // recording sent message ids while Core writes thread state) never
+        // collide with SQLITE_BUSY.
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS threads (
                  key        TEXT PRIMARY KEY,
                  session_id TEXT,
@@ -342,6 +344,61 @@ impl Store {
         Ok(())
     }
 
+    /// Remove a subtask and its parked agent conversations. The caller is
+    /// responsible for ensuring this is not a chat's main thread and for
+    /// updating `focus` if the closed task was in focus.
+    pub fn delete_thread(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM agent_sessions WHERE key = ?1", [key])?;
+        self.conn
+            .execute("DELETE FROM message_threads WHERE thread_key = ?1", [key])?;
+        self.conn
+            .execute("DELETE FROM threads WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Remember which task a platform message belonged to (sent or received),
+    /// so swipe-replies continue routing to that task across restarts.
+    pub fn record_message_thread(
+        &self,
+        channel: &str,
+        message_id: &str,
+        thread_key: &str,
+    ) -> Result<()> {
+        const MAX_REMEMBERED: i64 = 8192;
+        if message_id.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO message_threads (channel, message_id, thread_key)
+             VALUES (?1, ?2, ?3)",
+            [channel, message_id, thread_key],
+        )?;
+        let last_seq = self.conn.last_insert_rowid();
+        if last_seq > MAX_REMEMBERED && last_seq % 256 == 0 {
+            self.conn.execute(
+                "DELETE FROM message_threads WHERE seq <= ?1",
+                [last_seq - MAX_REMEMBERED],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Look up the task key a platform message belonged to.
+    pub fn message_thread(&self, channel: &str, message_id: &str) -> Result<Option<String>> {
+        if message_id.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT thread_key FROM message_threads WHERE channel = ?1 AND message_id = ?2",
+                [channel, message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("looking up message thread")
+    }
+
     /// Thread keys that belong to one chat: the chat itself, and its tasks.
     ///
     /// Matched exactly or on a `#` suffix. A prefix would treat `telegram:1`
@@ -421,7 +478,15 @@ fn migrate(conn: &Connection) -> Result<()> {
              requested_model TEXT,
              seen            INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (key, agent)
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS message_threads (
+             seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+             channel    TEXT NOT NULL,
+             message_id TEXT NOT NULL,
+             thread_key TEXT NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_message_threads_lookup
+             ON message_threads (channel, message_id);",
     )?;
 
     // `session_id` began as NOT NULL, back when omatether chose the id
@@ -726,5 +791,31 @@ mod tests {
     fn unknown_thread_is_none() {
         let store = Store::in_memory().unwrap();
         assert!(store.get("telegram:missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn message_threads_persist_and_clean_up_on_delete() {
+        let store = Store::in_memory().unwrap();
+        store
+            .record_message_thread("photon", "spc-msg-1", "photon:any;-;+1555#t1")
+            .unwrap();
+        assert_eq!(
+            store.message_thread("photon", "spc-msg-1").unwrap().as_deref(),
+            Some("photon:any;-;+1555#t1")
+        );
+        assert_eq!(store.message_thread("telegram", "spc-msg-1").unwrap(), None);
+
+        // Replacing the same message id updates its target task.
+        store
+            .record_message_thread("photon", "spc-msg-1", "photon:any;-;+1555#t2")
+            .unwrap();
+        assert_eq!(
+            store.message_thread("photon", "spc-msg-1").unwrap().as_deref(),
+            Some("photon:any;-;+1555#t2")
+        );
+
+        // Deleting the thread cleans up its message mappings.
+        store.delete_thread("photon:any;-;+1555#t2").unwrap();
+        assert_eq!(store.message_thread("photon", "spc-msg-1").unwrap(), None);
     }
 }

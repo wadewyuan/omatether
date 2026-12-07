@@ -65,6 +65,9 @@ pub struct CodexSession {
     busy: Arc<AtomicBool>,
     /// The running turn's process, so `cancel` has something to kill.
     child: Arc<Mutex<Option<tokio::process::Child>>>,
+    /// Per-turn cancellation flag shared with that turn's reader task, so a
+    /// killed process does not emit a late `TurnEnd` or clobber a newer turn.
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl CodexSession {
@@ -80,6 +83,7 @@ impl CodexSession {
                 events: tx,
                 busy: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
+                cancelled: None,
             },
             rx,
         )
@@ -144,11 +148,14 @@ impl Agent for CodexSession {
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         *self.child.lock().await = Some(child);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancelled = Some(cancelled.clone());
 
         tokio::spawn(read_events(
             stdout,
             self.events.clone(),
             self.busy.clone(),
+            cancelled,
             self.thread_id.clone(),
             self.child.clone(),
             resume.is_none(),
@@ -167,7 +174,10 @@ impl Agent for CodexSession {
     }
 
     async fn cancel(&mut self) -> Result<()> {
-        if let Some(child) = self.child.lock().await.as_mut() {
+        if let Some(flag) = self.cancelled.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(mut child) = self.child.lock().await.take() {
             child.kill().await.ok();
         }
         self.busy.store(false, Ordering::SeqCst);
@@ -183,6 +193,7 @@ async fn read_events(
     stdout: tokio::process::ChildStdout,
     tx: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     thread_id: Arc<Mutex<Option<String>>>,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
     announce_ready: bool,
@@ -191,6 +202,9 @@ async fn read_events(
     let mut ended = false;
 
     while let Ok(Some(line)) = lines.next_line().await {
+        if cancelled.load(Ordering::SeqCst) {
+            return;
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -223,6 +237,10 @@ async fn read_events(
                 return;
             }
         }
+    }
+
+    if cancelled.load(Ordering::SeqCst) {
+        return;
     }
 
     // The process exits at the end of every turn, so a missing turn.completed

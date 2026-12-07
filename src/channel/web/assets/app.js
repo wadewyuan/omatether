@@ -118,6 +118,9 @@ function onFrame(f) {
       scrollDown(near);
       break;
     }
+    case "del":
+      removeMsg(f.id);
+      break;
     case "typing":
       setTyping(f.on);
       break;
@@ -216,13 +219,20 @@ function put(m) {
       break;
     case "choices": {
       bubble.innerHTML = m.html;
-      const row = el("div", "actions");
-      for (const c of m.choices) {
-        const b = el("button", "choice", c.label);
-        b.onclick = () => send({ t: "pick", token: c.token, m: m.id });
-        row.append(b);
+      if (m.choices && m.choices.length) {
+        const row = el("div", "actions stack");
+        for (const c of m.choices) {
+          const tone = choiceTone(c.token);
+          const b = el("button", tone ? `choice ${tone}` : "choice", c.label);
+          b.onclick = () => {
+            if (send({ t: "pick", token: c.token, m: m.id }) && isOneShotChoice(c.token)) {
+              removeMsg(m.id);
+            }
+          };
+          row.append(b);
+        }
+        bubble.append(row);
       }
-      bubble.append(row);
       break;
     }
     case "file":
@@ -237,10 +247,32 @@ function put(m) {
   rows.set(m.id, li);
 }
 
+function removeMsg(id) {
+  const li = rows.get(id);
+  if (!li) return;
+  rows.delete(id);
+  li.classList.add("vanish");
+  setTimeout(() => li.remove(), 180);
+}
+
 function decide(m, allow, row) {
   if (send({ t: "decide", allow, q: m.question, m: m.id })) {
     for (const b of row.querySelectorAll("button")) b.disabled = true;
   }
+}
+
+function choiceTone(token) {
+  if (!token) return "";
+  if (token.startsWith("queue:")) return "choice-queue";
+  if (token.startsWith("sendnow:")) return "choice-sendnow";
+  if (token.startsWith("subtask:") || token === "new") return "choice-subtask";
+  return "";
+}
+
+function isOneShotChoice(token) {
+  return Boolean(
+    token && (token.startsWith("queue:") || token.startsWith("sendnow:") || token.startsWith("subtask:"))
+  );
 }
 
 // Files come down with the device key when there is one, which an <img src>

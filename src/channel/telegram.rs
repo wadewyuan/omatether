@@ -43,6 +43,10 @@ const CB_DENY: &str = "deny";
 const CB_NEW: &str = "new";
 /// `use:<task>`, or `use:` for the original conversation.
 const CB_USE: &str = "use";
+/// `queue:<token>` / `sendnow:<token>` / `subtask:<token>` for a message that hit a busy turn.
+const CB_QUEUE: &str = "queue";
+const CB_SEND_NOW: &str = "sendnow";
+const CB_SUBTASK: &str = "subtask";
 
 pub struct Telegram {
     http: reqwest::Client,
@@ -62,6 +66,9 @@ pub struct Telegram {
     /// `/new@omatether_bot`; matching it here is what keeps those taps from
     /// falling through to the agent as prompts.
     username: OnceLock<String>,
+    /// One-shot callback queries whose message should have its inline keyboard
+    /// cleared when `ack_decision` runs (`callback_query_id -> (chat_id, message_id)`).
+    clear_on_ack: std::sync::Mutex<std::collections::HashMap<String, (i64, i64)>>,
 }
 
 impl Telegram {
@@ -84,6 +91,7 @@ impl Telegram {
             inbox_dir,
             allowed_users,
             username: OnceLock::new(),
+            clear_on_ack: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -417,7 +425,8 @@ impl Telegram {
 
             let data = callback.get("data").and_then(Value::as_str)?;
             let ack = callback.get("id").and_then(Value::as_str)?.to_string();
-            let thread = thread_key(callback.get("message")?)?;
+            let msg = callback.get("message")?;
+            let thread = thread_key(msg)?;
 
             // "New task" carries no question, so it has no colon. Anything
             // else without one is from a build that predates question tokens.
@@ -426,6 +435,7 @@ impl Telegram {
             if data == CB_NEW {
                 return Some((
                     Inbound {
+                        message_id: None,
                         replying_to: None,
                         thread,
                         user_id,
@@ -439,28 +449,55 @@ impl Telegram {
             }
 
             let (verb, rest) = data.split_once(':')?;
+            let clear_keyboard = matches!(verb, CB_QUEUE | CB_SEND_NOW | CB_SUBTASK);
             let kind = match verb {
                 CB_ALLOW => InboundKind::Decision {
                     allow: true,
-                    ack,
+                    ack: ack.clone(),
                     question: rest.to_string(),
                 },
                 CB_DENY => InboundKind::Decision {
                     allow: false,
-                    ack,
+                    ack: ack.clone(),
                     question: rest.to_string(),
                 },
                 // `use:` with nothing after it is the original conversation.
                 // A task id is `tN` and never contains a colon.
                 CB_USE => InboundKind::Pick {
                     pick: TaskPick::Use((!rest.is_empty()).then(|| rest.to_string())),
-                    ack,
+                    ack: ack.clone(),
+                },
+                CB_QUEUE if !rest.is_empty() => InboundKind::Pick {
+                    pick: TaskPick::BusyQueue(rest.to_string()),
+                    ack: ack.clone(),
+                },
+                CB_SEND_NOW if !rest.is_empty() => InboundKind::Pick {
+                    pick: TaskPick::BusySendNow(rest.to_string()),
+                    ack: ack.clone(),
+                },
+                CB_SUBTASK if !rest.is_empty() => InboundKind::Pick {
+                    pick: TaskPick::BusyNew(rest.to_string()),
+                    ack: ack.clone(),
                 },
                 _ => return None,
             };
 
+            if clear_keyboard {
+                if let (Some(chat_id), Some(message_id)) = (
+                    msg.get("chat").and_then(|c| c.get("id")).and_then(Value::as_i64),
+                    msg.get("message_id").and_then(Value::as_i64),
+                ) {
+                    let mut pending = self.clear_on_ack.lock().expect("clear_on_ack");
+                    if pending.len() >= 64 {
+                        pending.clear();
+                    }
+                    pending.insert(ack, (chat_id, message_id));
+                }
+            }
+
             return Some((
                 Inbound {
+                    message_id: None,
                     replying_to: None,
                     thread,
                     user_id,
@@ -505,6 +542,7 @@ impl Telegram {
             tracing::info!(thread = %thread, "message with nothing to act on");
             return Some((
                 Inbound {
+                    message_id: None,
                     replying_to: None,
                     thread,
                     user_id,
@@ -520,6 +558,7 @@ impl Telegram {
 
         Some((
             Inbound {
+                message_id: None,
                 replying_to: None,
                 thread,
                 user_id,
@@ -715,8 +754,8 @@ impl Channel for Telegram {
         body["text"] = json!(clip(text));
         body["reply_markup"] = json!({
             "inline_keyboard": [[
-                { "text": "Allow", "callback_data": format!("{CB_ALLOW}:{question}") },
-                { "text": "Deny",  "callback_data": format!("{CB_DENY}:{question}")  },
+                { "text": "Allow", "callback_data": format!("{CB_ALLOW}:{question}"), "style": "success" },
+                { "text": "Deny",  "callback_data": format!("{CB_DENY}:{question}"),  "style": "danger"  },
             ]]
         });
 
@@ -793,6 +832,26 @@ impl Channel for Telegram {
             json!({ "callback_query_id": token, "text": note }),
         )
         .await?;
+        let to_clear = self.clear_on_ack.lock().expect("clear_on_ack").remove(token);
+        if let Some((chat_id, message_id)) = to_clear {
+            if let Err(e) = self
+                .call(
+                    "deleteMessage",
+                    json!({
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                    }),
+                )
+                .await
+            {
+                let msg = e.to_string();
+                if !msg.contains("message to delete not found")
+                    && !msg.contains("message can't be deleted")
+                {
+                    tracing::warn!("telegram deleting busy message: {e:#}");
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1066,8 +1125,29 @@ fn thread_key(message: &Value) -> Option<ThreadKey> {
 fn keyboard(choices: &[(String, String)]) -> Value {
     choices
         .iter()
-        .map(|(label, data)| json!([{ "text": button_label(label), "callback_data": data }]))
+        .map(|(label, data)| {
+            let mut button = json!({
+                "text": button_label(label),
+                "callback_data": data,
+            });
+            if let Some(style) = button_style(data) {
+                button["style"] = json!(style);
+            }
+            json!([button])
+        })
         .collect()
+}
+
+fn button_style(data: &str) -> Option<&'static str> {
+    if data.starts_with("queue:") {
+        Some("primary")
+    } else if data.starts_with("sendnow:") {
+        Some("danger")
+    } else if data.starts_with("subtask:") || data == CB_NEW {
+        Some("success")
+    } else {
+        None
+    }
 }
 
 fn button_label(label: &str) -> String {
@@ -1442,30 +1522,49 @@ mod tests {
             ("1. main — waiting".into(), "use:".into()),
             ("2. login timeout — running".into(), "use:t1".into()),
             ("New task".into(), "new".into()),
+            ("Queue for this task".into(), "queue:abc123".into()),
+            ("Interrupt & send now".into(), "sendnow:abc123".into()),
+            ("New subtask".into(), "subtask:abc123".into()),
         ]);
+        assert!(rows[0][0].get("style").is_none());
+        assert_eq!(rows[2][0]["style"], "success");
+        assert_eq!(rows[3][0]["style"], "primary");
+        assert_eq!(rows[4][0]["style"], "danger");
+        assert_eq!(rows[5][0]["style"], "success");
+
+        let tg = telegram();
         for row in rows.as_array().unwrap() {
             let data = row[0]["callback_data"].as_str().unwrap();
             assert!(data.len() <= 64, "{data}");
             let update = json!({
                 "update_id": 1,
                 "callback_query": {
-                    "id": "cb-1", "from": { "id": 42 }, "data": data,
-                    "message": { "chat": { "id": 5 } }
+                    "id": format!("cb-{data}"), "from": { "id": 42 }, "data": data,
+                    "message": { "message_id": 99, "chat": { "id": 5 } }
                 }
             });
-            match parse(&telegram(), &update).unwrap().0.kind {
+            match parse(&tg, &update).unwrap().0.kind {
                 InboundKind::Pick { pick, ack } => {
-                    assert_eq!(ack, "cb-1");
+                    assert_eq!(ack, format!("cb-{data}"));
                     match data {
                         "use:" => assert_eq!(pick, TaskPick::Use(None)),
                         "use:t1" => assert_eq!(pick, TaskPick::Use(Some("t1".into()))),
                         "new" => assert_eq!(pick, TaskPick::New),
+                        "queue:abc123" => assert_eq!(pick, TaskPick::BusyQueue("abc123".into())),
+                        "sendnow:abc123" => assert_eq!(pick, TaskPick::BusySendNow("abc123".into())),
+                        "subtask:abc123" => assert_eq!(pick, TaskPick::BusyNew("abc123".into())),
                         other => panic!("unexpected {other}"),
                     }
                 }
                 other => panic!("expected a pick, got {other:?}"),
             }
         }
+        let to_clear = tg.clear_on_ack.lock().unwrap();
+        assert_eq!(to_clear.get("cb-queue:abc123"), Some(&(5, 99)));
+        assert_eq!(to_clear.get("cb-sendnow:abc123"), Some(&(5, 99)));
+        assert_eq!(to_clear.get("cb-subtask:abc123"), Some(&(5, 99)));
+        assert!(!to_clear.contains_key("cb-use:t1"));
+        assert!(!to_clear.contains_key("cb-new"));
     }
 
     #[test]

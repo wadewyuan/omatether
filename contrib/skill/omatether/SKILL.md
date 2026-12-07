@@ -1,6 +1,6 @@
 ---
 name: omatether
-description: Manage the omatether chat you are being driven from — start a separate task that runs alongside this one, list the chat's tasks, move the chat to another task, change this task's working directory, list the agents on this machine, hand this task to another coding agent (claude, codex, pi, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "start a task to look into X", "switch to the other task", "cd to ~/src/foo", "work in ~/src/foo", "which agents do you have", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
+description: Manage the omatether chat you are being driven from — start a separate task that runs alongside this one, list the chat's tasks, move the chat to another task, close finished subtasks, change this task's working directory, list the agents on this machine, hand this task to another coding agent (claude, codex, pi, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "start a task to look into X", "switch to the other task", "close task 2", "clean up the finished subtasks", "cd to ~/src/foo", "work in ~/src/foo", "which agents do you have", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
 ---
 
 # omatether — acting on the chat you are in
@@ -40,6 +40,14 @@ omatether task switch <n>
 ```
 Moves the chat to task `n`: the person's next message goes there instead of to
 you. Only do this when they ask to switch.
+
+```bash
+omatether task close <n> [m ...]
+```
+Closes and removes one or more subtasks by number (never task 1, `main`).
+If a closed task was focused, the chat moves back to `main`. Closing your own
+task while a turn is running queues it for when your turn ends. Only do this
+when the person asks to close or clean up tasks.
 
 ```bash
 omatether cd <path>

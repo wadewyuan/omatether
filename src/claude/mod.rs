@@ -11,7 +11,7 @@ pub mod wire;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -162,6 +162,10 @@ pub struct ClaudeSession {
     session_id: String,
     /// Shared with the reader task, which clears it when a turn ends.
     busy: Arc<AtomicBool>,
+    /// Interrupted turns whose trailing `result` frame has not arrived yet,
+    /// so a `cancel()` followed immediately by a new `prompt()` does not let
+    /// the cancelled turn's `TurnEnd` cut off the new turn.
+    silenced_ends: Arc<AtomicUsize>,
     pending: PendingMap,
     replies: RepliesMap,
     /// What the CLI said it would accept, captured from the handshake reply.
@@ -227,6 +231,7 @@ impl ClaudeSession {
 
         let (tx, rx) = mpsc::channel(EVENT_BUFFER);
         let busy = Arc::new(AtomicBool::new(false));
+        let silenced_ends = Arc::new(AtomicUsize::new(0));
         let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let replies: RepliesMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
@@ -238,6 +243,7 @@ impl ClaudeSession {
             stdout,
             tx.clone(),
             busy.clone(),
+            silenced_ends.clone(),
             pending.clone(),
             replies.clone(),
             config.raw,
@@ -252,6 +258,7 @@ impl ClaudeSession {
             stdin,
             session_id: session_id.to_string(),
             busy,
+            silenced_ends,
             pending,
             replies,
             models: Vec::new(),
@@ -482,6 +489,10 @@ impl Agent for ClaudeSession {
     }
 
     async fn cancel(&mut self) -> Result<()> {
+        let was_busy = self.busy.swap(false, Ordering::SeqCst);
+        if was_busy {
+            self.silenced_ends.fetch_add(1, Ordering::SeqCst);
+        }
         let id = self.request_id();
         let frame = json!({
             "type": "control_request",
@@ -489,7 +500,6 @@ impl Agent for ClaudeSession {
             "request": { "subtype": "interrupt" }
         });
         self.write_frame(&frame).await?;
-        self.busy.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -513,6 +523,7 @@ async fn read_events(
     stdout: tokio::process::ChildStdout,
     tx: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
+    silenced_ends: Arc<AtomicUsize>,
     pending: PendingMap,
     replies: RepliesMap,
     raw: bool,
@@ -580,6 +591,12 @@ async fn read_events(
 
         for event in wire::normalize(&frame) {
             if matches!(event, AgentEvent::TurnEnd { .. }) {
+                let swallowed = silenced_ends
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                if swallowed {
+                    continue;
+                }
                 busy.store(false, Ordering::SeqCst);
                 ended = true;
             }

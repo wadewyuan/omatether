@@ -522,6 +522,7 @@ impl Mcp {
         }
 
         let message = Inbound {
+            message_id: None,
             replying_to: None,
             thread: key.clone(),
             user_id: format!("key {} ({} on {})", caller.key, caller.login, caller.node),

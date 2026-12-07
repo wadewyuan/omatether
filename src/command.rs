@@ -7,17 +7,18 @@
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Abandon the session and start a fresh one in the same thread, back in
-    /// the directory a fresh Omarchy agent starts in rather than the last
-    /// one's.
+    /// Abandon the session and all subtasks in this chat, starting a fresh
+    /// main session back in the directory a fresh Omarchy agent starts in.
     New,
     /// Interrupt the running turn.
     Stop,
-    /// The next plain message starts another task in this chat, or cancels
-    /// that if one is already waiting to start.
-    Task,
+    /// Start another task in this chat: immediately with the given prompt when
+    /// non-empty, or arm the next plain message (or cancel arming) when empty.
+    Task(String),
     /// List this chat's tasks, so the next reply can switch to one by number.
     Tasks,
+    /// Close one or more subtasks by number, `all`, or the current subtask when empty.
+    Close(String),
     /// Set the working directory for this thread.
     Cd(String),
     /// Switch which agent this thread talks to.
@@ -76,8 +77,9 @@ pub fn parse(text: &str) -> Command {
     match head {
         "/new" => Command::New,
         "/stop" | "/cancel" => Command::Stop,
-        "/task" => Command::Task,
+        "/task" => Command::Task(rest.to_string()),
         "/tasks" => Command::Tasks,
+        "/close" => Command::Close(rest.to_string()),
         "/status" => Command::Status,
         "/allow" | "/yes" => Command::Allow,
         "/deny" | "/no" => Command::Deny(if rest.is_empty() {
@@ -124,12 +126,14 @@ pub fn parse(text: &str) -> Command {
 pub const HELP: &str = "\
 omatether — your coding agent, over chat
 
-/new           start a fresh session in this thread, back in ~/Work if
-               there is one
-/stop          interrupt the running turn
-/task          the next message starts another task alongside this one
-               (/task again cancels)
+/new           stop all subtasks and start a fresh main session, back in
+               ~/Work if there is one
+/stop          interrupt the running turn (and clear queued messages)
+/task [prompt] start another task alongside this one (with no prompt, the
+               next message starts it; /task again cancels)
 /tasks         list tasks; reply with the number to switch
+/close [n ...|all]
+               close the current subtask, numbered subtasks, or all subtasks
 /cd <path>     set the working directory (starts a fresh session)
 /agent <name>  switch agent (claude, codex, pi, ...); each agent's
                conversation is kept, so switching back resumes it
@@ -181,11 +185,15 @@ mod tests {
         assert_eq!(parse("  /stop  "), Command::Stop);
         assert_eq!(parse("/status"), Command::Status);
         assert_eq!(parse("/cd ~/src/foo"), Command::Cd("~/src/foo".into()));
-        assert_eq!(parse("/task"), Command::Task);
+        assert_eq!(parse("/task"), Command::Task(String::new()));
         assert_eq!(parse("/tasks"), Command::Tasks);
-        // A name typed here is not a task id. The next message is the task,
-        // and omatether names it.
-        assert_eq!(parse("/task fix the login"), Command::Task);
+        assert_eq!(parse("/close"), Command::Close(String::new()));
+        assert_eq!(parse("/close 2 3"), Command::Close("2 3".into()));
+        assert_eq!(parse("/close all"), Command::Close("all".into()));
+        assert_eq!(
+            parse("/task fix the login"),
+            Command::Task("fix the login".into())
+        );
     }
 
     #[test]

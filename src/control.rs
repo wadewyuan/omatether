@@ -53,6 +53,8 @@ pub enum Op {
     },
     /// Point the chat at task `number`, so the person's next message goes there.
     TaskSwitch { number: u32 },
+    /// Close and remove one or more subtasks by number (never task 1, main).
+    TaskClose { numbers: Vec<u32> },
     /// Change this task's working directory (starts a fresh session), once
     /// the running turn ends.
     Cd { path: String },

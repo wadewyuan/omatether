@@ -3,11 +3,17 @@
   --bg: #f4f5f7; --fg: #15181c; --muted: #6b7280; --line: #d9dce1;
   --bubble: #ffffff; --mine: #2f6fed; --mine-fg: #ffffff; --code: #eceef1;
   --ok: #1f9d55; --bad: #d64545; --accent: #2f6fed;
+  --choice-queue-bg: #eef4ff; --choice-queue-bd: #bfd4ff; --choice-queue-fg: #1d4ed8;
+  --choice-sendnow-bg: #fff4e8; --choice-sendnow-bd: #f5c68a; --choice-sendnow-fg: #b45309;
+  --choice-subtask-bg: #ecfdf3; --choice-subtask-bd: #a6e7c0; --choice-subtask-fg: #157347;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #111418; --fg: #e6e8eb; --muted: #8b93a0; --line: #2a2f36;
     --bubble: #1b1f25; --mine: #2f6fed; --mine-fg: #ffffff; --code: #252a31;
+    --choice-queue-bg: #17253d; --choice-queue-bd: #2a4470; --choice-queue-fg: #7eb2ff;
+    --choice-sendnow-bg: #332414; --choice-sendnow-bd: #6b471f; --choice-sendnow-fg: #f6b25b;
+    --choice-subtask-bg: #132b1e; --choice-subtask-bd: #22563a; --choice-subtask-fg: #68d391;
   }
 }
 * { box-sizing: border-box; }
@@ -46,6 +52,11 @@ button:disabled { opacity: .5; }
 main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 #log { list-style: none; margin: 0; padding: 10px 10px 4px; }
 #log li { display: flex; margin: 6px 0; }
+#log li.vanish {
+  opacity: 0; transform: scale(.96);
+  transition: opacity .16s ease, transform .16s ease;
+  pointer-events: none;
+}
 #log li.mine { justify-content: flex-end; }
 .bubble {
   max-width: min(92%, 760px); background: var(--bubble); border: 1px solid var(--line);
@@ -68,9 +79,23 @@ li.mine .meta { color: rgba(255,255,255,.75); }
 .question .bubble { border-color: #d9a400; }
 .question pre.ask { white-space: pre-wrap; background: var(--code); font-size: 13px; }
 .actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.actions.stack { flex-direction: column; align-items: stretch; }
 .actions button.deny { background: var(--bad); }
 .actions button.allow { background: var(--ok); }
-.actions button.choice { background: var(--code); color: var(--fg); border: 1px solid var(--line); }
+.actions button.choice {
+  background: var(--code); color: var(--fg); border: 1px solid var(--line);
+  font-weight: 500;
+}
+.actions.stack button.choice { width: 100%; text-align: left; }
+.actions button.choice-queue {
+  background: var(--choice-queue-bg); border-color: var(--choice-queue-bd); color: var(--choice-queue-fg);
+}
+.actions button.choice-sendnow {
+  background: var(--choice-sendnow-bg); border-color: var(--choice-sendnow-bd); color: var(--choice-sendnow-fg);
+}
+.actions button.choice-subtask {
+  background: var(--choice-subtask-bg); border-color: var(--choice-subtask-bd); color: var(--choice-subtask-fg);
+}
 .answered { font-size: 13px; color: var(--muted); margin-top: 6px; }
 
 .file img { max-width: 100%; max-height: 60vh; border-radius: 8px; display: block; }

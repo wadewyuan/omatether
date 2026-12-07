@@ -78,6 +78,7 @@ mod tests {
             "task list",
             "task new",
             "task switch",
+            "task close",
             "cd",
             "agent list",
             "handoff",

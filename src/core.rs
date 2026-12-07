@@ -6,7 +6,7 @@
 //! Everything vendor-specific stays behind the two seams — this module talks
 //! only in [`Inbound`] and [`AgentEvent`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -138,10 +138,31 @@ struct Held {
     /// The words of each message, in the order they arrived.
     parts: Vec<String>,
     files: Vec<Attachment>,
+    /// Platform message ids of the coalesced inbound messages, so if this
+    /// prompt is turned into a new subtask on busy, swipe-replies to those
+    /// bubbles can point to the subtask.
+    message_ids: Vec<String>,
     /// Released once nothing new has arrived for [`COALESCE`]…
     due: tokio::time::Instant,
     /// …or once this passes, whichever comes first.
     limit: tokio::time::Instant,
+}
+
+/// A prompt that arrived while its task was mid-turn, waiting for the person
+/// to choose between queueing it on that task or running it as a new subtask.
+#[derive(Clone)]
+struct PendingBusy {
+    task: ThreadKey,
+    token: String,
+    prompt: String,
+    title: String,
+    message_ids: Vec<String>,
+}
+
+/// A prompt queued to run on a task as soon as its current turn finishes.
+struct QueuedPrompt {
+    prompt: String,
+    record: String,
 }
 
 struct PendingPermission {
@@ -216,6 +237,11 @@ pub struct Core {
     /// original conversation. A reply that is not one of these numbers closes
     /// it. Memory only, same as [`Core::armed`].
     picks: HashMap<String, Vec<(u32, Option<String>)>>,
+    /// A prompt rejected as busy, waiting for 1 (queue) or 2 (new subtask), or
+    /// the matching button tap. Keyed by chat (`platform.to_string()`).
+    busy_pending: HashMap<String, PendingBusy>,
+    /// Prompts queued to run on a task when its current turn finishes.
+    queued: HashMap<ThreadKey, VecDeque<QueuedPrompt>>,
     /// Whether a chat has more than one task. Remembered so a flush, which
     /// happens on a timer, does not read sqlite to find out.
     labeled: HashMap<String, bool>,
@@ -271,6 +297,8 @@ impl Core {
             progress_sent: HashMap::new(),
             armed: HashSet::new(),
             picks: HashMap::new(),
+            busy_pending: HashMap::new(),
+            queued: HashMap::new(),
             labeled: HashMap::new(),
             titles: HashMap::new(),
             control: None,
@@ -341,6 +369,7 @@ impl Core {
                     // After the flush, so that the first text of a turn to
                     // reach the chat retires the indicator in the same tick.
                     self.refresh_typing_all();
+                    self.drain_queued_all().await;
                 }
 
                 else => break,
@@ -400,6 +429,8 @@ impl Core {
         // focus, is decided here.
         let platform = message.thread.platform();
 
+        let message_id = message.message_id.clone();
+
         // A reply to one of a task's messages is the person pointing at that
         // task, which is quicker than `/tasks` and a number, and the only
         // switch that needs nothing typed. It becomes the focus, so the next
@@ -413,7 +444,7 @@ impl Core {
             self.follow_reply(&platform, target)?;
         }
 
-        match message.kind {
+        let acted = match message.kind {
             InboundKind::Decision {
                 allow,
                 ack,
@@ -425,8 +456,21 @@ impl Core {
                 self.say(&key, &note)?;
                 Ok(key)
             }
-            InboundKind::Text { text, files } => self.on_text(&platform, text, files).await,
+            InboundKind::Text { text, files } => {
+                self.on_text(&platform, text, files, message_id.clone())
+                    .await
+            }
+        }?;
+
+        if let Some(id) = message_id {
+            if let Err(e) =
+                self.store
+                    .record_message_thread(platform.channel, &id, &acted.to_string())
+            {
+                tracing::warn!("recording inbound message id {id}: {e:#}");
+            }
         }
+        Ok(acted)
     }
 
     /// Words, and where they go: the task in focus, a new task, or a number
@@ -436,16 +480,19 @@ impl Core {
         platform: &ThreadKey,
         text: String,
         files: Vec<Attachment>,
+        message_id: Option<String>,
     ) -> Result<ThreadKey> {
         let command = command::parse(&text);
         let chat = platform.to_string();
 
+        let carries_files = matches!(&command, Command::Prompt(_))
+            || matches!(&command, Command::Task(body) if !body.is_empty());
         // A file sent with a *command* is not a prompt — a photo captioned
         // `/status` is still `/status` — so files reach the agent on the
-        // `Prompt` arm alone. Logged rather than silent, because a file that
-        // went nowhere without a word said is the failure this whole path
-        // exists to stop.
-        if !files.is_empty() && !matches!(command, Command::Prompt(_)) {
+        // `Prompt` and `/task <prompt>` arms alone. Logged rather than silent,
+        // because a file that went nowhere without a word said is the failure
+        // this whole path exists to stop.
+        if !files.is_empty() && !carries_files {
             tracing::info!(
                 thread = %platform,
                 "{} file(s) sent with a command, not passed on",
@@ -453,7 +500,45 @@ impl Core {
             );
         }
 
+        // `/task <prompt>` starts a new task immediately in one message.
+        if let Command::Task(body) = command {
+            if !body.is_empty() {
+                self.picks.remove(&chat);
+                self.busy_pending.remove(&chat);
+                let key = self.begin_task(platform, &body, &files)?;
+                self.hold(&key, body, files, message_id);
+                return Ok(key);
+            }
+            self.picks.remove(&chat);
+            self.busy_pending.remove(&chat);
+            let key = self.focused_key(platform)?;
+            self.release(&key).await?;
+            self.on_task(&key)?;
+            return Ok(key);
+        }
+
         if let Command::Prompt(body) = command {
+            if let Some(pending) = self.busy_pending.get(&chat).cloned() {
+                if files.is_empty() {
+                    match bare_index(&body) {
+                        Some(1) => {
+                            self.busy_pending.remove(&chat);
+                            return self.queue_busy_prompt(pending).await;
+                        }
+                        Some(2) => {
+                            self.busy_pending.remove(&chat);
+                            return self.send_now_busy_prompt(pending).await;
+                        }
+                        Some(3) => {
+                            self.busy_pending.remove(&chat);
+                            return self.subtask_busy_prompt(pending).await;
+                        }
+                        _ => {}
+                    }
+                }
+                self.busy_pending.remove(&chat);
+            }
+
             if let Some(listed) = self.picks.get(&chat).cloned() {
                 if let Some(n) = bare_index(&body) {
                     self.picks.remove(&chat);
@@ -481,34 +566,41 @@ impl Core {
             // its photo — joins this same key, which is why a new task is
             // focused before the window closes and why a second plain message
             // does not become a second task.
-            self.hold(&key, body, files);
+            self.hold(&key, body, files, message_id);
             return Ok(key);
         }
 
         self.picks.remove(&chat);
+        self.busy_pending.remove(&chat);
 
         let key = self.focused_key(platform)?;
         // A command about what is happening *now* must not wait behind a
         // message that is still collecting itself, and must not release it
-        // either: `/stop` ends the running turn, and `/allow` answers the
-        // question on screen. Everything else runs in the order it was sent,
-        // which means after whatever was already waiting.
+        // either: `/stop` ends the running turn, `/new` resets the chat, and
+        // `/allow` answers the question on screen. Everything else runs in the
+        // order it was sent, which means after whatever was already waiting.
         if !answers_the_moment(&command) {
             self.release(&key).await?;
         }
-        self.on_command(&key, command).await?;
-        Ok(key)
+        self.on_command(&key, command).await
     }
 
     /// Add a message to what this thread is collecting, and move the deadline.
     ///
     /// The indicator goes up here rather than when the turn starts, so the
     /// window costs nothing anyone can see.
-    fn hold(&mut self, key: &ThreadKey, text: String, files: Vec<Attachment>) {
+    fn hold(
+        &mut self,
+        key: &ThreadKey,
+        text: String,
+        files: Vec<Attachment>,
+        message_id: Option<String>,
+    ) {
         let now = tokio::time::Instant::now();
         let held = self.held.entry(key.clone()).or_insert_with(|| Held {
             parts: Vec::new(),
             files: Vec::new(),
+            message_ids: Vec::new(),
             due: now,
             limit: now + COALESCE_MAX,
         });
@@ -517,6 +609,11 @@ impl Core {
             held.parts.push(text);
         }
         held.files.extend(files);
+        if let Some(id) = message_id {
+            if !id.is_empty() {
+                held.message_ids.push(id);
+            }
+        }
         held.due = (now + COALESCE).min(held.limit);
 
         self.refresh_typing(key);
@@ -595,6 +692,7 @@ impl Core {
     async fn settle_wakeup(&mut self, key: &ThreadKey) -> Result<()> {
         if self.flush_open_wakeup(key)? {
             self.run_deferred(key).await?;
+            self.drain_queued(key).await?;
         }
         Ok(())
     }
@@ -652,8 +750,12 @@ impl Core {
         // Newline rather than a space: the parts were separate messages, and
         // two sentences run together read as one badly-punctuated sentence.
         let text = held.parts.join("\n");
+        let title = task_title_from(&text, &held.files);
         let released = match compose(&text, &held.files) {
-            Some(prompt) => self.on_prompt(key, &prompt).await,
+            Some(prompt) => {
+                self.on_prompt_with_meta(key, &prompt, title, held.message_ids)
+                    .await
+            }
             // Nothing to send: no words, and not one file arrived. Say why
             // instead of starting a turn about nothing.
             None => self.say(key, &nothing_arrived(&held.files)),
@@ -662,43 +764,67 @@ impl Core {
         released
     }
 
-    async fn on_command(&mut self, key: &ThreadKey, command: Command) -> Result<()> {
+    async fn on_command(&mut self, key: &ThreadKey, command: Command) -> Result<ThreadKey> {
         match command {
-            Command::Help => self.say(key, command::HELP),
-            Command::New => self.on_new(key).await,
-            Command::Stop => self.on_stop(key).await,
-            Command::Task => self.on_task(key),
-            Command::Tasks => self.on_tasks(key),
-            Command::Status => self.on_status(key).await,
-            Command::Cd(path) => self.on_cd(key, &path).await,
-            Command::Agent(name) => self.on_agent(key, &name).await,
-            Command::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await,
-            Command::Model(want) => self.on_model(key, want).await,
-            Command::Attach => self.on_attach(key).await,
-            Command::Send(path) => self.on_send(key, &path).await,
-            Command::Log => self.on_log(key),
-            Command::Auto(want) => self.on_auto(key, want).await,
-            Command::Allow => self.decide(key, Decision::allow(), None).await,
-            Command::Deny(why) => self.decide(key, Decision::deny(why), None).await,
+            Command::New => return self.on_new(key).await,
+            Command::Close(args) => return self.on_close(key, &args).await,
+            Command::Help => self.say(key, command::HELP)?,
+            Command::Stop => self.on_stop(key).await?,
+            Command::Task(_) => self.on_task(key)?,
+            Command::Tasks => self.on_tasks(key)?,
+            Command::Status => self.on_status(key).await?,
+            Command::Cd(path) => self.on_cd(key, &path).await?,
+            Command::Agent(name) => self.on_agent(key, &name).await?,
+            Command::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await?,
+            Command::Model(want) => self.on_model(key, want).await?,
+            Command::Attach => self.on_attach(key).await?,
+            Command::Send(path) => self.on_send(key, &path).await?,
+            Command::Log => self.on_log(key)?,
+            Command::Auto(want) => self.on_auto(key, want).await?,
+            Command::Allow => self.decide(key, Decision::allow(), None).await?,
+            Command::Deny(why) => self.decide(key, Decision::deny(why), None).await?,
             // Held and released as a turn by `hold`/`release`; a prompt does
             // not reach here from a chat.
-            Command::Prompt(text) => self.on_prompt(key, &text).await,
+            Command::Prompt(text) => self.on_prompt(key, &text).await?,
         }
+        Ok(key.clone())
     }
 
     async fn on_prompt(&mut self, key: &ThreadKey, text: &str) -> Result<()> {
-        self.start_turn(key, text, text).await.map(|_| ())
+        self.on_prompt_with_meta(key, text, task_title_from(text, &[]), Vec::new())
+            .await
+    }
+
+    async fn on_prompt_with_meta(
+        &mut self,
+        key: &ThreadKey,
+        text: &str,
+        title: String,
+        message_ids: Vec<String>,
+    ) -> Result<()> {
+        self.start_turn_inner(key, text, text, Some((title, message_ids)))
+            .await
+            .map(|_| ())
     }
 
     /// Hand the agent a prompt. `record` is what the journal says was asked,
     /// which for a handoff is the person's words rather than the whole
     /// preamble. `Ok(false)` is a turn refused as busy, already said.
     async fn start_turn(&mut self, key: &ThreadKey, text: &str, record: &str) -> Result<bool> {
+        self.start_turn_inner(key, text, record, None).await
+    }
+
+    async fn start_turn_inner(
+        &mut self,
+        key: &ThreadKey,
+        text: &str,
+        record: &str,
+        busy_meta: Option<(String, Vec<String>)>,
+    ) -> Result<bool> {
         self.ensure_thread(key).await?;
-        // One turn at a time, per task. Rejecting is more predictable from a
-        // phone than queueing, and far simpler than interleaving. Another
-        // task is `/task`, not a second message — a second message is how a
-        // photo and its caption would become two tasks.
+        // One turn at a time, per task. When busy, hold the message briefly so
+        // the user can choose to queue it for this task or run it immediately
+        // as a new subtask — without having to retype it.
         let accepted = self
             .threads
             .get_mut(key)
@@ -707,15 +833,46 @@ impl Core {
             .prompt(text)
             .await;
         if let Err(e) = accepted {
-            let note =
-                format!("Busy — {e}. Send /stop to interrupt it, or /task to start another.");
-            let buttons = self
-                .channel(key)
-                .is_some_and(|channel| channel.offers_choices());
-            if buttons {
-                self.offer(key, &note, vec![("New task".into(), "new".into())])?;
+            if let Some((title, message_ids)) = busy_meta {
+                let chat = key.platform().to_string();
+                let token = question_token();
+                self.picks.remove(&chat);
+                self.busy_pending.insert(
+                    chat,
+                    PendingBusy {
+                        task: key.clone(),
+                        token: token.clone(),
+                        prompt: text.to_string(),
+                        title,
+                        message_ids,
+                    },
+                );
+                let buttons = self
+                    .channel(key)
+                    .is_some_and(|channel| channel.offers_choices());
+                if buttons {
+                    let note = format!(
+                        "Busy — {e}.\n\nQueue it, interrupt and send now, or start a new subtask? \
+                         (Or /stop to interrupt.)"
+                    );
+                    self.offer(
+                        key,
+                        &note,
+                        vec![
+                            ("Queue for this task".into(), format!("queue:{token}")),
+                            ("Interrupt & send now".into(), format!("sendnow:{token}")),
+                            ("New subtask".into(), format!("subtask:{token}")),
+                        ],
+                    )?;
+                } else {
+                    let note = format!(
+                        "Busy — {e}.\n\n1. Queue for this task\n2. Interrupt & send now\n3. Start a new subtask with it\n\n\
+                         Reply 1, 2 or 3 (or /stop to interrupt)."
+                    );
+                    self.say(key, &note)?;
+                }
             } else {
-                self.say(key, &note)?;
+                self.say(key, &format!("Busy — {e}."))?;
             }
             return Ok(false);
         }
@@ -761,15 +918,38 @@ impl Core {
         Ok(())
     }
 
-    async fn on_new(&mut self, key: &ThreadKey) -> Result<()> {
-        self.drop_session(key, "dropped by /new").await;
+    async fn on_new(&mut self, key: &ThreadKey) -> Result<ThreadKey> {
+        let platform = key.platform();
+        let chat = platform.to_string();
+
+        // `/new` starts completely fresh: stop and remove every subtask in
+        // this chat so nothing from the previous conversation lingers.
+        let subtasks: Vec<ThreadKey> = self
+            .tasks_of(&platform)?
+            .into_iter()
+            .filter(|task| task.task_id.is_some())
+            .collect();
+        let closed_count = subtasks.len();
+        for subtask in subtasks {
+            self.remove_task(&subtask).await?;
+        }
+
+        self.armed.remove(&chat);
+        self.picks.remove(&chat);
+        self.busy_pending.remove(&chat);
+        self.held.remove(&platform);
+        self.queued.remove(&platform);
+        self.store.set_focus(&chat, None)?;
+
+        self.drop_session(&platform, "dropped by /new").await;
+        self.stop_typing(&platform);
 
         // Something else begins: no agent's old conversation is resumed by a
         // later switch, and no handoff carries the last task's history.
-        self.store.forget_parked(&key.to_string())?;
-        self.journal.reset(key);
+        self.store.forget_parked(&chat)?;
+        self.journal.reset(&platform);
 
-        let mut state = self.state(key)?;
+        let mut state = self.state(&platform)?;
         // Forget the agent's handle rather than inventing one: the next turn
         // starts a conversation and the agent tells us what to call it.
         state.session_id = None;
@@ -790,16 +970,23 @@ impl Core {
             None => tracing::debug!("no fresh-session directory; staying in {}", state.cwd),
         }
         self.store.put(&state)?;
+        self.labeled.insert(chat, false);
 
+        let prefix = match closed_count {
+            0 => String::new(),
+            1 => "Closed 1 subtask. ".to_string(),
+            n => format!("Closed {n} subtasks. "),
+        };
         self.say(
-            key,
+            &platform,
             &format!(
-                "New {} session in {}.\nmodel {}",
+                "{prefix}New {} session in {}.\nmodel {}",
                 state.agent,
                 state.cwd,
                 model_label(&state)
             ),
-        )
+        )?;
+        Ok(platform)
     }
 
     async fn on_stop(&mut self, key: &ThreadKey) -> Result<()> {
@@ -808,6 +995,7 @@ impl Core {
         // to start a turn half a second after being called off — the person
         // can see what they just sent, and the interrupt has to cover it.
         let dropped = self.held.remove(key).is_some();
+        let cleared_queue = self.queued.remove(key).map_or(0, |q| q.len());
         // A switch the agent queued for the end of this turn goes with it:
         // stop means stop, not "stop, and then hand over".
         self.deferred.remove(key);
@@ -821,9 +1009,15 @@ impl Core {
                 thread.turn_running = false;
                 thread.pending = None;
                 self.stop_typing(key);
-                self.say(key, "Stopped.")
+                if cleared_queue > 0 {
+                    self.say(key, &format!("Stopped (cleared {cleared_queue} queued)."))
+                } else {
+                    self.say(key, "Stopped.")
+                }
             }
-            None if dropped => self.say(key, "Dropped that — nothing had started yet."),
+            None if dropped || cleared_queue > 0 => {
+                self.say(key, "Dropped that — nothing had started yet.")
+            }
             None => self.say(key, "Nothing running."),
         }
     }
@@ -851,6 +1045,10 @@ impl Core {
         );
         if let Some(tool) = awaiting {
             note.push_str(&format!("\nwaiting  decision on {tool}"));
+        }
+        let queued = self.queued.get(key).map_or(0, VecDeque::len);
+        if queued > 0 {
+            note.push_str(&format!("\nqueued   {queued}"));
         }
         if self.chat_is_labeled(key) {
             note.push_str(&format!(
@@ -917,6 +1115,163 @@ impl Core {
             choices.push(("New task".into(), "new".into()));
         }
         self.offer(&focus, &text, choices)
+    }
+
+    /// Close one or more subtasks by number, `all` subtasks, or the current
+    /// task if none are named. Main (task 1) is never closed: `/new` resets it.
+    async fn on_close(&mut self, key: &ThreadKey, args: &str) -> Result<ThreadKey> {
+        let platform = key.platform();
+        let trimmed = args.trim();
+        let numbers = if trimmed.is_empty() {
+            vec![task_number(key)]
+        } else if trimmed.eq_ignore_ascii_case("all") {
+            let all: Vec<u32> = self
+                .tasks_of(&platform)?
+                .into_iter()
+                .filter(|task| task.task_id.is_some())
+                .map(|task| task_number(&task))
+                .collect();
+            if all.is_empty() {
+                self.say(key, "No subtasks to close.")?;
+                return Ok(key.clone());
+            }
+            all
+        } else {
+            let mut parsed = Vec::new();
+            for part in trimmed.split(|c: char| c.is_whitespace() || c == ',') {
+                if part.is_empty() {
+                    continue;
+                }
+                match part.parse::<u32>() {
+                    Ok(n) => {
+                        if !parsed.contains(&n) {
+                            parsed.push(n);
+                        }
+                    }
+                    Err(_) => {
+                        self.say(
+                            key,
+                            &format!(
+                                "Usage: /close [number ... | all]\n\n'{part}' is not a task number. \
+                                 Send /tasks to list them."
+                            ),
+                        )?;
+                        return Ok(key.clone());
+                    }
+                }
+            }
+            parsed
+        };
+
+        match self.close_tasks(&platform, &numbers).await {
+            Ok((closed, returned_to_main)) => {
+                let target = if returned_to_main {
+                    platform
+                } else {
+                    key.clone()
+                };
+                let mut msg = format!("Closed {}.", closed.join(", "));
+                if returned_to_main {
+                    msg.push_str(" Back on [1] main.");
+                }
+                self.say(&target, &msg)?;
+                Ok(target)
+            }
+            Err(reason) => {
+                self.say(key, &reason)?;
+                Ok(key.clone())
+            }
+        }
+    }
+
+    /// Validate and remove the named subtasks from `platform`.
+    /// Returns the human-readable labels of closed tasks and whether focus
+    /// moved back to main because the focused task was among those closed.
+    async fn close_tasks(
+        &mut self,
+        platform: &ThreadKey,
+        numbers: &[u32],
+    ) -> std::result::Result<(Vec<String>, bool), String> {
+        if numbers.is_empty() {
+            return Err("Say which task number to close; /tasks lists them.".into());
+        }
+        let existing = self
+            .tasks_of(platform)
+            .map_err(|e| format!("reading tasks: {e:#}"))?;
+        let mut targets = Vec::with_capacity(numbers.len());
+        for &number in numbers {
+            if number == 1 {
+                return Err("Cannot close task 1 (main). Send /new to reset it instead.".into());
+            }
+            let Some(task) = existing
+                .iter()
+                .find(|task| task_number(task) == number)
+                .cloned()
+            else {
+                return Err(format!("There is no task {number}. Send /tasks to list them."));
+            };
+            if !targets.contains(&task) {
+                targets.push(task);
+            }
+        }
+
+        let chat = platform.to_string();
+        let focus = self
+            .focused_key(platform)
+            .map_err(|e| format!("reading focus: {e:#}"))?;
+        let mut returned_to_main = false;
+        let mut labels = Vec::with_capacity(targets.len());
+
+        for target in targets {
+            let label = format!("[{}] {}", task_number(&target), self.task_title(&target));
+            if focus == target {
+                self.store
+                    .set_focus(&chat, None)
+                    .map_err(|e| format!("updating focus: {e:#}"))?;
+                returned_to_main = true;
+            }
+            self.remove_task(&target)
+                .await
+                .map_err(|e| format!("closing {label}: {e:#}"))?;
+            labels.push(label);
+        }
+
+        Ok((labels, returned_to_main))
+    }
+
+    /// Shut down a subtask's live session and erase every trace of it from
+    /// memory, journal and SQLite.
+    async fn remove_task(&mut self, target: &ThreadKey) -> Result<()> {
+        let platform = target.platform();
+        let chat = platform.to_string();
+
+        self.drop_session(target, "closed").await;
+        self.held.remove(target);
+        self.queued.remove(target);
+        if self
+            .busy_pending
+            .get(&chat)
+            .is_some_and(|pending| pending.task == *target)
+        {
+            self.busy_pending.remove(&chat);
+        }
+        if self.typing.remove(target).is_some() && !self.chat_still_working(target) {
+            self.queue(&platform, OutJob::Typing { on: false });
+        }
+        self.idle.remove(target);
+        self.transcripts.remove(target);
+        self.progress_sent.remove(target);
+        self.titles.remove(target);
+        self.spawned.remove(&target.to_string());
+        self.outboxes.remove(target);
+        self.picks.remove(&chat);
+        self.journal.reset(target);
+        self.store.delete_thread(&target.to_string())?;
+
+        let many = self.store.thread_keys(&chat)?.len() > 1;
+        self.labeled.insert(chat, many);
+        tracing::info!(thread = %target, "closed task");
+        Ok(())
     }
 
     /// Read or change this thread's approval mode.
@@ -1430,34 +1785,247 @@ impl Core {
         Ok(target)
     }
 
-    /// A tap on the task list, or on "New task".
+    /// A tap on the task list, on "New task", or on a Busy choice button.
     async fn on_pick(
         &mut self,
         platform: &ThreadKey,
         pick: TaskPick,
         ack: &str,
     ) -> Result<ThreadKey> {
-        // Ack first, on the conversation that is open now. The spinner stops
-        // even if the switch has nothing to say, and the token is the
-        // channel's, not the task's.
-        let note = match &pick {
-            TaskPick::New => "Send the next message",
-            TaskPick::Use(_) => "Switched",
-        };
+        let chat = platform.to_string();
         let current = self.focused_key(platform)?;
-        self.queue(
-            &current,
-            OutJob::Ack {
-                ack: ack.to_string(),
-                note: note.to_string(),
-            },
-        );
+        let ack_tap = |core: &mut Self, note: &str| {
+            core.queue(
+                &current,
+                OutJob::Ack {
+                    ack: ack.to_string(),
+                    note: note.to_string(),
+                },
+            );
+        };
         match pick {
             TaskPick::New => {
+                ack_tap(self, "Send the next message");
                 self.arm(platform)?;
                 Ok(current)
             }
-            TaskPick::Use(id) => self.focus_task(platform, id),
+            TaskPick::Use(id) => {
+                ack_tap(self, "Switched");
+                self.focus_task(platform, id)
+            }
+            TaskPick::BusyQueue(token) => {
+                let matches = self
+                    .busy_pending
+                    .get(&chat)
+                    .is_some_and(|pending| pending.token == token);
+                if !matches {
+                    ack_tap(self, "Already handled");
+                    self.say(&current, "That prompt has moved on.")?;
+                    return Ok(current);
+                }
+                let pending = self.busy_pending.remove(&chat).expect("just matched");
+                ack_tap(self, "Queued");
+                self.queue_busy_prompt(pending).await
+            }
+            TaskPick::BusySendNow(token) => {
+                let matches = self
+                    .busy_pending
+                    .get(&chat)
+                    .is_some_and(|pending| pending.token == token);
+                if !matches {
+                    ack_tap(self, "Already handled");
+                    self.say(&current, "That prompt has moved on.")?;
+                    return Ok(current);
+                }
+                let pending = self.busy_pending.remove(&chat).expect("just matched");
+                ack_tap(self, "Sending now");
+                self.send_now_busy_prompt(pending).await
+            }
+            TaskPick::BusyNew(token) => {
+                let matches = self
+                    .busy_pending
+                    .get(&chat)
+                    .is_some_and(|pending| pending.token == token);
+                if !matches {
+                    ack_tap(self, "Already handled");
+                    self.say(&current, "That prompt has moved on.")?;
+                    return Ok(current);
+                }
+                let pending = self.busy_pending.remove(&chat).expect("just matched");
+                ack_tap(self, "Started subtask");
+                self.subtask_busy_prompt(pending).await
+            }
+        }
+    }
+
+    /// Queue a busy-rejected prompt to run on its original task when the
+    /// current turn finishes — or start it right away if that turn has already
+    /// ended by the time the user answered.
+    async fn queue_busy_prompt(&mut self, pending: PendingBusy) -> Result<ThreadKey> {
+        let platform = pending.task.platform();
+        if pending.task.task_id.is_some()
+            && self.store.get(&pending.task.to_string())?.is_none()
+        {
+            self.say(&platform, "That task is gone.")?;
+            return Ok(platform);
+        }
+
+        let still_busy = self.is_busy(&pending.task)
+            || self
+                .threads
+                .get(&pending.task)
+                .is_some_and(|thread| thread.session.is_busy());
+        let has_queue = self
+            .queued
+            .get(&pending.task)
+            .is_some_and(|q| !q.is_empty());
+
+        if !still_busy && !has_queue {
+            self.start_turn_inner(
+                &pending.task,
+                &pending.prompt,
+                &pending.prompt,
+                Some((pending.title, pending.message_ids)),
+            )
+            .await?;
+            return Ok(pending.task);
+        }
+
+        let queue = self.queued.entry(pending.task.clone()).or_default();
+        queue.push_back(QueuedPrompt {
+            prompt: pending.prompt.clone(),
+            record: pending.prompt,
+        });
+        let pos = queue.len();
+        let note = if pos == 1 {
+            "Queued — will send as soon as this turn finishes.".to_string()
+        } else {
+            format!("Queued (#{pos}) — will send when earlier turns finish.")
+        };
+        self.say(&pending.task, &note)?;
+        Ok(pending.task)
+    }
+
+    /// Interrupt the running turn on `pending.task` (keeping the conversation
+    /// and everything done so far) and send the urgent prompt right away.
+    async fn send_now_busy_prompt(&mut self, pending: PendingBusy) -> Result<ThreadKey> {
+        let platform = pending.task.platform();
+        if pending.task.task_id.is_some()
+            && self.store.get(&pending.task.to_string())?.is_none()
+        {
+            self.say(&platform, "That task is gone.")?;
+            return Ok(platform);
+        }
+
+        let was_busy = self.is_busy(&pending.task)
+            || self
+                .threads
+                .get(&pending.task)
+                .is_some_and(|thread| thread.session.is_busy() || thread.pending.is_some());
+
+        if was_busy {
+            self.held.remove(&pending.task);
+            self.deferred.remove(&pending.task);
+            self.journal_unfinished(&pending.task, "interrupted to send a newer message");
+            self.wakeups.remove(&pending.task);
+            if let Some(thread) = self.threads.get_mut(&pending.task) {
+                thread.session.cancel().await?;
+                thread.renderer.reset();
+                thread.turn_running = false;
+                thread.pending = None;
+            }
+            self.say(&pending.task, "Interrupted — sending now.")?;
+        }
+
+        if let Err(e) = self
+            .start_turn(&pending.task, &pending.prompt, &pending.prompt)
+            .await
+        {
+            self.say(&pending.task, &format!("Could not send now: {e:#}"))?;
+        }
+        Ok(pending.task)
+    }
+
+    /// Start a new subtask immediately from a busy-rejected prompt, focusing it
+    /// so subsequent messages go to it.
+    async fn subtask_busy_prompt(&mut self, pending: PendingBusy) -> Result<ThreadKey> {
+        let platform = pending.task.platform();
+        let parent = if pending.task.task_id.is_none()
+            || self.store.get(&pending.task.to_string())?.is_some()
+        {
+            pending.task.clone()
+        } else {
+            platform.clone()
+        };
+        let key = self.create_task(&parent, pending.title)?;
+        self.store
+            .set_focus(&platform.to_string(), key.task_id.as_deref())?;
+        self.armed.remove(&platform.to_string());
+        for id in &pending.message_ids {
+            if let Err(e) =
+                self.store
+                    .record_message_thread(platform.channel, id, &key.to_string())
+            {
+                tracing::warn!("updating inbound message id {id}: {e:#}");
+            }
+        }
+        self.say(&key, "Started as a new subtask.")?;
+        if let Err(e) = self
+            .start_turn(&key, &pending.prompt, &pending.prompt)
+            .await
+        {
+            self.say(&key, &format!("Could not start: {e:#}"))?;
+        }
+        Ok(key)
+    }
+
+    /// Run the next queued prompt for `key`, if any and if the task is ready.
+    async fn drain_queued(&mut self, key: &ThreadKey) -> Result<()> {
+        if key.task_id.is_some() && self.store.get(&key.to_string())?.is_none() {
+            self.queued.remove(key);
+            return Ok(());
+        }
+        if self.is_busy(key)
+            || self
+                .threads
+                .get(key)
+                .is_some_and(|thread| thread.session.is_busy() || thread.pending.is_some())
+        {
+            return Ok(());
+        }
+        let next = match self.queued.get_mut(key) {
+            Some(queue) => {
+                let item = queue.pop_front();
+                if queue.is_empty() {
+                    self.queued.remove(key);
+                }
+                item
+            }
+            None => None,
+        };
+        if let Some(next) = next {
+            match self.start_turn(key, &next.prompt, &next.record).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Raced with an adapter that cleared its busy flag after TurnEnd.
+                    self.queued.entry(key.clone()).or_default().push_front(next);
+                }
+                Err(e) => {
+                    self.say(key, &format!("Could not run queued message: {e:#}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Retry draining any threads whose adapter cleared `is_busy()` shortly
+    /// after emitting `TurnEnd` (e.g. one-process-per-turn Codex/Pi).
+    async fn drain_queued_all(&mut self) {
+        let keys: Vec<ThreadKey> = self.queued.keys().cloned().collect();
+        for key in keys {
+            if let Err(e) = self.drain_queued(&key).await {
+                tracing::error!(thread = %key, "draining queued prompt: {e:#}");
+            }
         }
     }
 
@@ -1618,10 +2186,12 @@ impl Core {
     }
 
     /// Flush, journal, and clean up a finished turn (or settled async wakeup),
-    /// then run any control op deferred to the end of it.
+    /// run any control op deferred to the end of it, then start the next queued
+    /// prompt if one is waiting.
     async fn finish_turn(&mut self, key: &ThreadKey) -> Result<()> {
         self.finalize_turn(key)?;
         self.run_deferred(key).await?;
+        self.drain_queued(key).await?;
         Ok(())
     }
 
@@ -2704,6 +3274,64 @@ impl Core {
                 )))
             }
 
+            Op::TaskClose { numbers } => {
+                let mut unique = Vec::new();
+                for n in numbers {
+                    if !unique.contains(&n) {
+                        unique.push(n);
+                    }
+                }
+                if unique.is_empty() {
+                    return Ok(Reply::err(
+                        "say which task number to close; `omatether task list` shows them",
+                    ));
+                }
+                let self_number = task_number(key);
+                let self_busy = self.threads.get(key).is_some_and(|t| t.turn_running)
+                    || self.wakeups.contains_key(key);
+                let mut now = Vec::new();
+                let mut close_self = false;
+                for &n in &unique {
+                    if n == 1 {
+                        return Ok(Reply::err(
+                            "cannot close task 1 (main); use /new to reset it instead",
+                        ));
+                    }
+                    if n == self_number && self_busy {
+                        close_self = true;
+                    } else {
+                        now.push(n);
+                    }
+                }
+
+                let mut parts = Vec::new();
+                if !now.is_empty() {
+                    match self.close_tasks(&platform, &now).await {
+                        Ok((closed, returned_to_main)) => {
+                            let mut line = format!("Closed {}.", closed.join(", "));
+                            if returned_to_main {
+                                line.push_str(" The chat is back on [1] main.");
+                            }
+                            parts.push(line);
+                        }
+                        Err(reason) => return Ok(Reply::err(reason)),
+                    }
+                }
+                if close_self {
+                    self.deferred
+                        .entry(key.clone())
+                        .or_default()
+                        .push(Op::TaskClose {
+                            numbers: vec![self_number],
+                        });
+                    parts.push(format!(
+                        "Queued closing [{self_number}] {} for when this turn ends.",
+                        self.task_title(key)
+                    ));
+                }
+                Ok(Reply::ok(parts.join(" ")))
+            }
+
             Op::Cd { path } => {
                 let path = path.trim();
                 if path.is_empty() {
@@ -2850,6 +3478,17 @@ impl Core {
             control::Op::Agent { name } => self.on_agent(key, &name).await,
             control::Op::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await,
             control::Op::Cd { path } => self.on_cd(key, &path).await,
+            control::Op::TaskClose { numbers } => {
+                let platform = key.platform();
+                if let Ok((closed, returned_to_main)) = self.close_tasks(&platform, &numbers).await {
+                    let mut msg = format!("Closed {}.", closed.join(", "));
+                    if returned_to_main {
+                        msg.push_str(" Back on [1] main.");
+                    }
+                    self.say(&platform, &msg)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -2940,7 +3579,10 @@ fn is_wakeup_activity(event: &AgentEvent) -> bool {
 /// still being collected. The rest are ordinary instructions and take their
 /// turn in the order they were sent.
 fn answers_the_moment(command: &Command) -> bool {
-    matches!(command, Command::Stop | Command::Allow | Command::Deny(_))
+    matches!(
+        command,
+        Command::New | Command::Stop | Command::Allow | Command::Deny(_)
+    )
 }
 
 /// A reply of just a number, which is how a list is picked on a channel with
@@ -3473,6 +4115,7 @@ mod tests {
 
         for _ in 0..2 {
             core.handle_inbound(Inbound {
+                message_id: None,
                 replying_to: None,
                 thread: key.clone(),
                 user_id: "t".into(),
@@ -4202,6 +4845,8 @@ mod tests {
             self.offers.clone()
         }
         async fn cancel(&mut self) -> Result<()> {
+            self.busy = false;
+            self.refuse_prompt = false;
             Ok(())
         }
         async fn shutdown(&mut self) -> Result<()> {
@@ -5350,6 +5995,7 @@ mod tests {
     /// A message as a channel hands it over.
     fn said(key: &ThreadKey, text: &str, files: Vec<Attachment>) -> Inbound {
         Inbound {
+            message_id: None,
             replying_to: None,
             thread: key.clone(),
             user_id: "42".into(),
@@ -5463,11 +6109,11 @@ mod tests {
         let key = fake_key();
         let mut core = core_with(channel, &dir);
 
-        core.hold(&key, "one".into(), Vec::new());
+        core.hold(&key, "one".into(), Vec::new(), None);
         let first = core.held[&key].due;
         let limit = core.held[&key].limit;
 
-        core.hold(&key, "two".into(), Vec::new());
+        core.hold(&key, "two".into(), Vec::new(), None);
         let second = core.held[&key].due;
 
         assert!(second >= first, "each message moves the deadline out");
@@ -5645,7 +6291,7 @@ mod tests {
         assert!(
             messages
                 .iter()
-                .any(|m| m.contains("Busy") && m.contains("/task")),
+                .any(|m| m.contains("Busy") && m.contains("1.") && m.contains("2.") && m.contains("3.")),
             "{messages:?}"
         );
         assert!(channel.choices().is_empty(), "iMessage has no buttons");
@@ -5653,7 +6299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_telegram_chat_offers_a_new_task_button() {
+    async fn a_busy_telegram_chat_offers_queue_sendnow_and_subtask_buttons() {
         let dir = std::env::temp_dir().join(format!("sb-busy-btn-{}", std::process::id()));
         let channel = CountingChannel::choosing();
         let key = fake_key();
@@ -5666,15 +6312,11 @@ mod tests {
         core.release(&key).await.unwrap();
         settle().await;
 
-        assert!(
-            channel
-                .choices()
-                .iter()
-                .flatten()
-                .any(|(label, data)| label == "New task" && data == "new"),
-            "{:?}",
-            channel.choices()
-        );
+        let flat: Vec<(String, String)> = channel.choices().into_iter().flatten().collect();
+        assert_eq!(flat.len(), 3, "{flat:?}");
+        assert!(flat[0].0.contains("Queue") && flat[0].1.starts_with("queue:"), "{flat:?}");
+        assert!(flat[1].0.contains("send now") && flat[1].1.starts_with("sendnow:"), "{flat:?}");
+        assert!(flat[2].0.contains("subtask") && flat[2].1.starts_with("subtask:"), "{flat:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5963,6 +6605,7 @@ mod tests {
         );
 
         core.handle_inbound(Inbound {
+            message_id: None,
             replying_to: None,
             thread: key.clone(),
             user_id: "42".into(),
@@ -5979,6 +6622,7 @@ mod tests {
         );
 
         core.handle_inbound(Inbound {
+            message_id: None,
             replying_to: None,
             thread: key,
             user_id: "42".into(),
@@ -6120,6 +6764,7 @@ mod tests {
             Held {
                 parts: vec!["go".into()],
                 files: Vec::new(),
+                message_ids: Vec::new(),
                 due: now + Duration::from_secs(60),
                 limit: now + Duration::from_secs(60),
             },
@@ -6232,6 +6877,74 @@ mod tests {
         assert_eq!(core.focused_key(&key.platform()).unwrap(), task);
         let missing = ctl(&mut core, &key, control::Op::TaskSwitch { number: 9 }).await;
         assert!(!missing.ok);
+
+        // Cannot close main (task 1) or a nonexistent task.
+        let nope_main = ctl(&mut core, &key, control::Op::TaskClose { numbers: vec![1] }).await;
+        assert!(!nope_main.ok);
+        let nope_missing = ctl(
+            &mut core,
+            &key,
+            control::Op::TaskClose { numbers: vec![2, 9] },
+        )
+        .await;
+        assert!(!nope_missing.ok, "bad number aborts batch atomically");
+        assert!(core.store.get(&task.to_string()).unwrap().is_some());
+
+        // Closing the focused subtask removes it, returns focus to main, and
+        // clears the chat's multi-task label flag.
+        let closed = ctl(&mut core, &key, control::Op::TaskClose { numbers: vec![2] }).await;
+        assert!(closed.ok, "{}", closed.text);
+        assert!(closed.text.contains("Closed [2]"), "{}", closed.text);
+        assert!(closed.text.contains("back on [1] main"), "{}", closed.text);
+        assert_eq!(core.focused_key(&key.platform()).unwrap(), key);
+        assert!(core.store.get(&task.to_string()).unwrap().is_none());
+        assert!(!core.chat_is_labeled(&key));
+        assert_eq!(core.tasks_of(&key.platform()).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn slash_close_closes_current_or_named_subtasks_and_refuses_main() {
+        let dir = std::env::temp_dir().join(format!("om-close-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+
+        let t2 = core.create_task(&key, "second".into()).unwrap();
+        let t3 = core.create_task(&key, "third".into()).unwrap();
+        core.journal.note(&t2, "did some work");
+        assert!(core.journal.path(&t2).exists());
+
+        // `/close` on main refuses.
+        core.on_close(&key, "").await.unwrap();
+        core.flush_all();
+        settle().await;
+        assert!(
+            channel.messages().last().unwrap().contains("Cannot close task 1"),
+            "{:?}",
+            channel.messages()
+        );
+
+        // `/close` with no args while focused on t2 closes t2 and returns to main.
+        core.store
+            .set_focus(&key.to_string(), t2.task_id.as_deref())
+            .unwrap();
+        core.on_close(&t2, "").await.unwrap();
+        core.flush_all();
+        settle().await;
+        assert_eq!(core.focused_key(&key).unwrap(), key);
+        assert!(core.store.get(&t2.to_string()).unwrap().is_none());
+        assert!(!core.journal.path(&t2).exists());
+
+        // `/close 3` from main closes t3 cleanly.
+        core.on_close(&key, "3").await.unwrap();
+        core.flush_all();
+        settle().await;
+        assert!(core.store.get(&t3.to_string()).unwrap().is_none());
+        assert_eq!(core.tasks_of(&key).unwrap().len(), 1);
+        assert!(!core.chat_is_labeled(&key));
+
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6676,6 +7389,337 @@ mod tests {
         assert!(!core.wakeups.contains_key(&key));
         assert!(core.threads[&key].turn_running);
         assert_eq!(channel.messages(), vec!["Subagent finished."]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn new_stops_and_removes_all_subtasks_and_returns_to_main() {
+        let dir = std::env::temp_dir().join(format!("om-new-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+
+        let t2 = core.create_task(&key, "subtask two".into()).unwrap();
+        let t3 = core.create_task(&key, "subtask three".into()).unwrap();
+        running(&mut core, &key);
+        running(&mut core, &t2);
+        core.journal.note(&t2, "work");
+        core.store
+            .set_focus(&key.to_string(), t2.task_id.as_deref())
+            .unwrap();
+        core.queued.entry(key.clone()).or_default().push_back(QueuedPrompt {
+            prompt: "queued".into(),
+            record: "queued".into(),
+        });
+
+        // Running `/new` while focused on a subtask resets the whole chat.
+        core.handle_inbound(said(&key, "/new", vec![])).await;
+        settle().await;
+
+        assert_eq!(core.focused_key(&key).unwrap(), key);
+        assert_eq!(core.tasks_of(&key).unwrap(), vec![key.clone()]);
+        assert!(core.store.get(&t2.to_string()).unwrap().is_none());
+        assert!(core.store.get(&t3.to_string()).unwrap().is_none());
+        assert!(!core.journal.path(&t2).exists());
+        assert!(core.threads.is_empty());
+        assert!(core.queued.is_empty());
+        assert!(!core.outboxes.contains_key(&t2), "no leaked outbox for deleted subtask");
+        assert!(!core.chat_is_labeled(&key));
+        let last = channel.messages().last().cloned().unwrap();
+        assert!(last.contains("Closed 2 subtasks."), "{last}");
+        assert!(last.contains("New claude session"), "{last}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn close_all_removes_every_subtask_and_handles_empty() {
+        let dir = std::env::temp_dir().join(format!("om-close-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+
+        core.handle_inbound(said(&key, "/close all", vec![])).await;
+        settle().await;
+        assert!(
+            channel.messages().last().unwrap().contains("No subtasks"),
+            "{:?}",
+            channel.messages()
+        );
+
+        let t2 = core.create_task(&key, "two".into()).unwrap();
+        let _t3 = core.create_task(&key, "three".into()).unwrap();
+        core.store
+            .set_focus(&key.to_string(), t2.task_id.as_deref())
+            .unwrap();
+
+        core.handle_inbound(said(&key, "/close all", vec![])).await;
+        settle().await;
+        assert_eq!(core.focused_key(&key).unwrap(), key);
+        assert_eq!(core.tasks_of(&key).unwrap(), vec![key.clone()]);
+        assert!(!core.chat_is_labeled(&key));
+        assert!(!core.outboxes.contains_key(&t2));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn slash_task_with_prompt_starts_subtask_in_one_message() {
+        let dir = std::env::temp_dir().join(format!("om-task-inline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        running(&mut core, &key);
+
+        let task = key.with_task(Some("t1".into()));
+        let prompts = stub_session(&mut core, &task);
+
+        core.on_inbound(said(&key, "/task fix the login timeout", vec![]))
+            .await
+            .unwrap();
+        assert!(!core.armed.contains(&key.to_string()));
+        assert_eq!(core.focused_key(&key).unwrap(), task);
+        assert!(core.held.contains_key(&task));
+
+        core.release(&task).await.unwrap();
+        settle().await;
+        assert_eq!(
+            prompts.lock().unwrap().as_slice(),
+            ["fix the login timeout"]
+        );
+        assert!(core.threads[&key].turn_running, "main stays untouched");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn busy_reply_1_queues_and_runs_when_turn_ends_and_stop_clears_queue() {
+        let dir = std::env::temp_dir().join(format!("om-busy-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        running(&mut core, &key);
+
+        // Prompt arrives while busy -> offers 1 (queue) / 2 (subtask).
+        core.on_inbound(said(&key, "follow-up check", vec![]))
+            .await
+            .unwrap();
+        core.release(&key).await.unwrap();
+        settle().await;
+        assert!(core.busy_pending.contains_key(&key.to_string()));
+
+        // Reply "1" queues it.
+        core.on_inbound(said(&key, "1", vec![])).await.unwrap();
+        settle().await;
+        assert!(!core.busy_pending.contains_key(&key.to_string()));
+        assert_eq!(core.queued[&key].len(), 1);
+        assert!(
+            channel.messages().last().unwrap().contains("Queued"),
+            "{:?}",
+            channel.messages()
+        );
+
+        // Swap in a recording idle session (simulating the turn finishing) and fire TurnEnd.
+        let prompts = stub_session(&mut core, &key);
+        core.threads.get_mut(&key).unwrap().turn_running = true;
+        core.on_agent_event(
+            &key,
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        settle().await;
+
+        assert!(core.queued.is_empty());
+        assert_eq!(prompts.lock().unwrap().as_slice(), ["follow-up check"]);
+        assert!(core.threads[&key].turn_running);
+
+        // Queue another message, then /stop clears it.
+        core.queued.entry(key.clone()).or_default().push_back(QueuedPrompt {
+            prompt: "second".into(),
+            record: "second".into(),
+        });
+        core.on_stop(&key).await.unwrap();
+        settle().await;
+        assert!(core.queued.is_empty());
+        assert!(
+            channel.messages().last().unwrap().contains("cleared 1 queued"),
+            "{:?}",
+            channel.messages()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn busy_reply_2_interrupts_and_sends_immediately_to_same_task() {
+        let dir = std::env::temp_dir().join(format!("om-busy-now-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+
+        let stub = StubAgent::busy_turn();
+        let prompts = stub.prompts.clone();
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(stub),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: true,
+                limited: false,
+            },
+        );
+
+        core.on_inbound(said(&key, "urgent: stop using port 8080", vec![]))
+            .await
+            .unwrap();
+        core.release(&key).await.unwrap();
+        settle().await;
+
+        // Reply "2" interrupts the running turn and sends the urgent prompt now.
+        core.on_inbound(said(&key, "2", vec![])).await.unwrap();
+        settle().await;
+
+        assert_eq!(core.focused_key(&key).unwrap(), key);
+        assert_eq!(core.tasks_of(&key).unwrap(), vec![key.clone()]);
+        assert_eq!(
+            prompts.lock().unwrap().as_slice(),
+            ["urgent: stop using port 8080"]
+        );
+        assert!(core.threads[&key].turn_running);
+        assert!(
+            channel
+                .messages()
+                .iter()
+                .any(|m| m.contains("Interrupted — sending now")),
+            "{:?}",
+            channel.messages()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn busy_reply_3_starts_new_subtask_and_updates_message_id_mapping() {
+        let dir = std::env::temp_dir().join(format!("om-busy-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        running(&mut core, &key);
+
+        let task = key.with_task(Some("t1".into()));
+        let prompts = stub_session(&mut core, &task);
+
+        let mut msg = said(&key, "investigate cache miss", vec![]);
+        msg.message_id = Some("spc-msg-user-1".into());
+        core.on_inbound(msg).await.unwrap();
+        core.release(&key).await.unwrap();
+        settle().await;
+
+        // Reply "3" starts a new subtask with the saved prompt.
+        core.on_inbound(said(&key, "3", vec![])).await.unwrap();
+        settle().await;
+
+        assert_eq!(core.focused_key(&key).unwrap(), task);
+        assert_eq!(
+            prompts.lock().unwrap().as_slice(),
+            ["investigate cache miss"]
+        );
+        assert_eq!(
+            core.store
+                .message_thread(key.channel, "spc-msg-user-1")
+                .unwrap()
+                .as_deref(),
+            Some(task.to_string().as_str())
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn busy_buttons_work_and_stale_tokens_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("om-busy-btns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::choosing();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        running(&mut core, &key);
+
+        core.on_inbound(said(&key, "check logs", vec![]))
+            .await
+            .unwrap();
+        core.release(&key).await.unwrap();
+        settle().await;
+
+        let token = core.busy_pending[&key.to_string()].token.clone();
+
+        // Stale token does nothing and leaves the real pending prompt intact.
+        core.handle_inbound(Inbound {
+            message_id: None,
+            replying_to: None,
+            thread: key.clone(),
+            user_id: "42".into(),
+            kind: InboundKind::Pick {
+                pick: TaskPick::BusyQueue("wrong".into()),
+                ack: "cb1".into(),
+            },
+        })
+        .await;
+        assert!(core.busy_pending.contains_key(&key.to_string()));
+        assert!(core.queued.is_empty());
+
+        // Matching token queues it.
+        core.handle_inbound(Inbound {
+            message_id: None,
+            replying_to: None,
+            thread: key.clone(),
+            user_id: "42".into(),
+            kind: InboundKind::Pick {
+                pick: TaskPick::BusyQueue(token),
+                ack: "cb2".into(),
+            },
+        })
+        .await;
+        assert!(!core.busy_pending.contains_key(&key.to_string()));
+        assert_eq!(core.queued[&key].len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn busy_queue_starts_immediately_if_turn_already_finished() {
+        let dir = std::env::temp_dir().join(format!("om-busy-imm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = CountingChannel::write_only();
+        let key = fake_key();
+        let mut core = core_with(channel.clone(), &dir);
+        running(&mut core, &key);
+
+        core.on_inbound(said(&key, "run tests", vec![]))
+            .await
+            .unwrap();
+        core.release(&key).await.unwrap();
+
+        // Turn finishes before the user replies "1".
+        let prompts = stub_session(&mut core, &key);
+        core.on_inbound(said(&key, "1", vec![])).await.unwrap();
+        settle().await;
+
+        assert!(core.queued.is_empty());
+        assert_eq!(prompts.lock().unwrap().as_slice(), ["run tests"]);
+        assert!(core.threads[&key].turn_running);
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -24,6 +24,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+use crate::store::Store;
+
 use super::{inbox, Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey};
 
 pub const CHANNEL: &str = "photon";
@@ -50,21 +52,30 @@ pub struct Photon {
     sent: std::sync::Mutex<SentIndex>,
 }
 
-/// How many sent messages a reply can still find its way back from.
+/// How many sent messages are cached in memory for fast swipe-reply lookup.
 ///
-/// Memory only. After a restart a reply to an older message goes to the task
-/// in focus, which is what every reply did before this existed. A day of
-/// heavy use is a few hundred messages; this is several days of it.
+/// Backed by SQLite (`message_threads`) when a state database path is provided
+/// so swipe-replies survive restarts and can also match the user's own
+/// messages recorded by the core.
 const SENT_REMEMBERED: usize = 4096;
 
-/// Message id → the task that sent it, oldest dropped first.
+/// Message id → the task that sent it, oldest dropped first, with optional
+/// SQLite persistence across restarts.
 #[derive(Default)]
 struct SentIndex {
     by_id: std::collections::HashMap<String, ThreadKey>,
     order: std::collections::VecDeque<String>,
+    store: Option<Store>,
 }
 
 impl SentIndex {
+    fn with_store(store: Store) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::default()
+        }
+    }
+
     fn record(&mut self, id: &str, thread: &ThreadKey) {
         if id.is_empty() {
             return;
@@ -77,10 +88,37 @@ impl SentIndex {
                 self.by_id.remove(&old);
             }
         }
+        if let Some(store) = &self.store {
+            if let Err(e) = store.record_message_thread(CHANNEL, id, &thread.to_string()) {
+                tracing::warn!("persisting photon message id {id}: {e:#}");
+            }
+        }
     }
 
-    fn task_of(&self, id: &str) -> Option<ThreadKey> {
-        self.by_id.get(id).cloned()
+    fn task_of(&self, id: &str, chat: &ThreadKey) -> Option<ThreadKey> {
+        if let Some(task) = self.by_id.get(id) {
+            return task.same_chat(chat).then(|| task.clone());
+        }
+        let stored = self
+            .store
+            .as_ref()
+            .and_then(|store| match store.message_thread(CHANNEL, id) {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!("looking up photon reply target {id}: {e:#}");
+                    None
+                }
+            })?;
+        let base = chat.platform();
+        let prefix = base.to_string();
+        if stored == prefix {
+            Some(base)
+        } else {
+            stored
+                .strip_prefix(&format!("{prefix}#"))
+                .filter(|task_id| !task_id.is_empty())
+                .map(|task_id| base.with_task(Some(task_id.to_string())))
+        }
     }
 }
 
@@ -96,6 +134,9 @@ pub struct Config {
     pub allowed_users: Vec<String>,
     /// Where received files are written. See [`super::inbox`].
     pub inbox_dir: PathBuf,
+    /// Path to `state.db` for persisting message id → task mappings across
+    /// restarts so swipe-replies keep working.
+    pub state_path: Option<PathBuf>,
 }
 
 impl Photon {
@@ -156,6 +197,17 @@ impl Photon {
         let base = format!("http://127.0.0.1:{port}");
         wait_until_ready(&http, &base, &token, &mut child, &recent).await?;
 
+        let sent = match config.state_path.as_deref() {
+            Some(path) => match Store::open(path) {
+                Ok(store) => SentIndex::with_store(store),
+                Err(e) => {
+                    tracing::warn!("photon could not open state db for swipe-reply index: {e:#}");
+                    SentIndex::default()
+                }
+            },
+            None => SentIndex::default(),
+        };
+
         Ok(Self {
             http,
             base,
@@ -163,7 +215,7 @@ impl Photon {
             _child: child,
             allowed_users: config.allowed_users,
             inbox_dir: config.inbox_dir,
-            sent: Default::default(),
+            sent: std::sync::Mutex::new(sent),
         })
     }
 
@@ -222,18 +274,24 @@ impl Photon {
                 continue;
             };
 
-            // A swipe-reply to one of ours names the task that sent it. Only a
-            // task of this same chat: an id is not a credential, and a reply
-            // must never reach into someone else's conversation.
+            // A swipe-reply to one of ours (or to the user's own message in a
+            // task) names the task that sent or received it. Only a task of
+            // this same chat: an id is not a credential, and a reply must never
+            // reach into someone else's conversation.
             if let Some(target) = event.get("replyTo").and_then(Value::as_str) {
-                let task = self.sent.lock().expect("sent index").task_of(target);
+                let task = self
+                    .sent
+                    .lock()
+                    .expect("sent index")
+                    .task_of(target, &inbound.thread);
                 match task {
-                    Some(task) if task.same_chat(&inbound.thread) => {
+                    Some(task) => {
                         inbound.replying_to = Some(task);
                     }
-                    _ => tracing::debug!(
+                    None => tracing::info!(
                         thread = %inbound.thread,
-                        "reply to a message this run did not send"
+                        target = %target,
+                        "swipe-reply target not found in message index"
                     ),
                 }
             }
@@ -704,10 +762,13 @@ fn parse_event(
         })
         .unwrap_or_default();
 
+    let inbound_id = (!message_id.is_empty()).then(|| message_id.clone());
+
     if text.is_empty() && announced.is_empty() {
         tracing::info!(thread = %thread, "message with nothing to act on");
         return Some((
             Inbound {
+                message_id: inbound_id,
                 replying_to: None,
                 thread,
                 user_id: sender,
@@ -737,6 +798,7 @@ fn parse_event(
 
     Some((
         Inbound {
+            message_id: inbound_id,
             replying_to: None,
             thread,
             user_id: sender,
@@ -967,16 +1029,61 @@ mod tests {
 
         sent.record("guid-a", &task);
         sent.record("guid-b", &chat);
-        assert_eq!(sent.task_of("guid-a"), Some(task.clone()));
-        assert_eq!(sent.task_of("guid-b"), Some(chat.clone()));
-        assert_eq!(sent.task_of("guid-unknown"), None);
+        assert_eq!(sent.task_of("guid-a", &chat), Some(task.clone()));
+        assert_eq!(sent.task_of("guid-b", &chat), Some(chat.clone()));
+        assert_eq!(sent.task_of("guid-unknown", &chat), None);
 
         for n in 0..SENT_REMEMBERED {
             sent.record(&format!("filler-{n}"), &chat);
         }
-        assert_eq!(sent.task_of("guid-a"), None, "the oldest goes first");
+        assert_eq!(sent.task_of("guid-a", &chat), None, "the oldest goes first");
         assert_eq!(sent.order.len(), SENT_REMEMBERED);
         assert_eq!(sent.by_id.len(), SENT_REMEMBERED);
+    }
+
+    #[test]
+    fn sent_index_survives_restart_via_sqlite_and_never_crosses_chats() {
+        let dir = std::env::temp_dir().join(format!("om-photon-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+
+        let chat = ThreadKey {
+            channel: CHANNEL,
+            chat_id: "any;-;+15551234567".into(),
+            topic_id: None,
+            task_id: None,
+        };
+        let other_chat = ThreadKey {
+            channel: CHANNEL,
+            chat_id: "any;-;+15559999999".into(),
+            topic_id: None,
+            task_id: None,
+        };
+        let task = chat.with_task(Some("t1".into()));
+
+        // First run records outbound message ids.
+        {
+            let mut sent = SentIndex::with_store(Store::open(&db).unwrap());
+            sent.record("spc-msg-out-1", &task);
+            sent.record("spc-msg-main", &chat);
+        }
+
+        // Core also records an inbound message sent by the user to `task`.
+        Store::open(&db)
+            .unwrap()
+            .record_message_thread(CHANNEL, "spc-msg-in-1", &task.to_string())
+            .unwrap();
+
+        // After restart, in-memory map is empty, yet SQLite resolves both.
+        let reloaded = SentIndex::with_store(Store::open(&db).unwrap());
+        assert_eq!(reloaded.task_of("spc-msg-out-1", &chat), Some(task.clone()));
+        assert_eq!(reloaded.task_of("spc-msg-main", &chat), Some(chat.clone()));
+        assert_eq!(reloaded.task_of("spc-msg-in-1", &chat), Some(task.clone()));
+        // Never routes into another chat.
+        assert_eq!(reloaded.task_of("spc-msg-out-1", &other_chat), None);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -995,6 +1102,7 @@ mod tests {
             port: 8789,
             allowed_users: vec![],
             inbox_dir: PathBuf::from("/nonexistent"),
+            state_path: None,
         };
         assert!(config.allowed_users.is_empty());
     }

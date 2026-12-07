@@ -95,10 +95,11 @@ message rather than being cut.
 
 | Command | Effect |
 |---|---|
-| `/new` | Fresh session, starting in `~/Work` (or `OMATETHER_WORK_DIR`) if it exists |
-| `/stop` | Interrupt the running turn |
-| `/task` | The next message starts another task alongside this one |
+| `/new` | Stop all subtasks and start a fresh main session in `~/Work` (or `OMATETHER_WORK_DIR`) if it exists |
+| `/stop` | Interrupt the running turn (and clear queued messages) |
+| `/task [prompt]` | Start another task alongside this one (with no prompt, the next message starts it) |
 | `/tasks` | List tasks. Tap one in Telegram, or reply with its number |
+| `/close [n ...\|all]` | Close the current subtask, numbered subtasks, or all subtasks |
 | `/cd <path>` | Change the working directory (starts a fresh session) |
 | `/agent <name>` | Switch agent: claude, codex, pi, opencode, copilot, omp, crush, grok, agy. Switching back resumes that agent's conversation |
 | `/handoff <name> [what to do]` | Pass the task to another agent with what has happened so far, and start it working |
@@ -124,17 +125,11 @@ record behind this is omatether's own, `$XDG_STATE_HOME/omatether/journal/`:
 requests, the agents' words, and which tools ran, but not their output.
 `/new` clears it.
 
-A chat can run more than one task. `/task`, then the next message, starts
-another and names it from that message; `/task` again cancels. The task you
-are in gets ordinary replies. `/tasks` lists them. `/new` still throws the
-current task's conversation away. Once there are two, every reply starts with
-its task's number and name, e.g. `[2] login timeout`. On iMessage, replying to
-a task's message (swipe it, or tap and hold, then Reply) sends your message to
-that task and switches to it.
+A chat can run more than one task. `/task <prompt>` starts one immediately, or `/task` then the next message starts another and names it from that message (`/task` again cancels). If a task is mid-turn when you send another message, you can queue it to run when the turn finishes, interrupt and send it immediately, or start a new subtask with it (via buttons on Telegram/Web, or by replying `1` / `2` / `3` on iMessage). The task you are in gets ordinary replies. `/tasks` lists them. `/close [n ...|all]` closes subtasks, and `/new` stops all subtasks and starts a completely fresh main session. Once there are two, every reply starts with its task's number and name, e.g. `[2] login timeout`. On iMessage, replying to a task's message (swipe it, or tap and hold, then Reply) sends your message to that task and switches to it — persisted across restarts.
 
 **Or just ask the agent.** "Spin this off as its own task", "switch to the
 other task", "work in `~/src/foo`", "give this to codex": the agent can do these itself with
-`omatether task new|list|switch`, `omatether cd`, `omatether agent list`, `omatether
+`omatether task new|list|switch|close`, `omatether cd`, `omatether agent list`, `omatether
 handoff`, `omatether agent` and `omatether send`, which talk to the running
 service over a private socket. `send` reaches you right away, mid-turn or
 when a background job it started finishes, and only in the chat the agent is
