@@ -1,9 +1,11 @@
 //! The web channel: a chat page served by omatether itself, for a phone on the
 //! same LAN or tailnet, with no Telegram or iMessage in between.
 //!
-//! **Off by default** (`OMATETHER_WEB=on`), like MCP: it is a listener, and a
-//! machine should not start listening because a package was upgraded. On, it
-//! binds the tailnet addresses only; `OMATETHER_WEB_LAN=on` adds the LAN.
+//! **Off by default**, like MCP: it is a listener, and a machine should not
+//! start listening because a package was upgraded. `OMATETHER_WEB` says where
+//! it may be reached from — a comma-separated list of `tailnet`, `lan` and
+//! `local` — and nothing set is off. A page on `local` (localhost) needs no
+//! pairing: whoever can reach the loopback already has this machine.
 //!
 //! **Always HTTPS**, from omatether's own name-constrained CA ([`tls`]). The
 //! tailnet is already encrypted, but a page with a certificate error is not a
@@ -62,6 +64,9 @@ const NAME: &str = "web";
 /// The one conversation every paired device shares.
 const CHAT: &str = "owner";
 
+/// The device name a pairing-free local page gets.
+const LOCAL_DEVICE: &str = "local";
+
 /// Where the page is served when no port is configured. One past MCP's.
 pub const DEFAULT_PORT: u16 = 8743;
 
@@ -84,10 +89,67 @@ const PAIR_WINDOW: Duration = Duration::from_secs(600);
 /// Keepalive. Mobile networks and NATs drop a quiet socket within a minute.
 const PING_EVERY: Duration = Duration::from_secs(25);
 
+/// Where the web page may be reached from, as `OMATETHER_WEB` names them: a
+/// comma-separated list of `tailnet`, `lan` and `local`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Modes {
+    /// Tailscale's addresses; the listener binds those and nothing else.
+    pub tailnet: bool,
+    /// The LAN as well: the listener binds the wildcard and
+    /// [`Web::peer_allowed`] turns away anything that is not local.
+    pub lan: bool,
+    /// This machine alone. A page on the loopback needs no pairing — see
+    /// [`Web::pairing_free`] — because anything that can reach it can
+    /// already read this machine's config and store.
+    pub local: bool,
+}
+
+impl Modes {
+    /// Whether any mode is on: nothing set, nothing listens.
+    pub fn is_on(&self) -> bool {
+        self.tailnet || self.lan || self.local
+    }
+
+    /// A comma-separated list. Case and padding are not fussed over; an
+    /// unknown word is refused by name rather than guessed at.
+    pub fn parse(value: &str) -> Result<Self> {
+        let mut modes = Self::default();
+        for part in value.split(',').map(str::trim) {
+            match part.to_ascii_lowercase().as_str() {
+                "tailnet" => modes.tailnet = true,
+                "lan" => modes.lan = true,
+                "local" => modes.local = true,
+                // A trailing comma, and nothing at all: neither is a mode.
+                "" => {}
+                other => bail!(
+                    "unknown web mode '{other}' — OMATETHER_WEB takes a comma-separated \
+                     list of tailnet, lan, local"
+                ),
+            }
+        }
+        Ok(modes)
+    }
+
+    /// The modes by name, for the log: "tailnet, lan, local".
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.tailnet {
+            parts.push("tailnet");
+        }
+        if self.lan {
+            parts.push("lan");
+        }
+        if self.local {
+            parts.push("local");
+        }
+        parts.join(", ")
+    }
+}
+
 pub struct Config {
     pub port: u16,
-    /// Also listen on the LAN, not just the tailnet.
-    pub lan: bool,
+    /// Where the page may be reached from.
+    pub modes: Modes,
     pub inbox_dir: PathBuf,
     pub devices_file: PathBuf,
     pub tls: Arc<tls::Tls>,
@@ -179,7 +241,7 @@ pub struct Web {
     inbox_dir: PathBuf,
     devices_file: PathBuf,
     tls: Arc<tls::Tls>,
-    lan: bool,
+    modes: Modes,
     failures: Mutex<VecDeque<Instant>>,
     history_file: Option<PathBuf>,
     /// Set by every change, cleared by the write that saves it.
@@ -232,7 +294,7 @@ impl Web {
             inbox_dir: config.inbox_dir.clone(),
             devices_file: config.devices_file.clone(),
             tls: config.tls.clone(),
-            lan: config.lan,
+            modes: config.modes,
             failures: Mutex::new(VecDeque::new()),
             history_file: config.history_file.clone(),
             dirty: AtomicBool::new(false),
@@ -286,16 +348,35 @@ impl Web {
 
     /// Bind and serve in the background, retrying until the addresses exist
     /// (Tailscale may come up after this service at boot). Returns at once.
+    /// When `lan` is off, `local` and `tailnet` bind independently so a
+    /// delayed Tailscale start never holds up localhost.
     pub fn serve(self: Arc<Self>, port: u16) {
         self.clone().keep_history();
+        if self.modes.lan {
+            self.spawn_bind_loop(port, "lan", bind_wildcard);
+            return;
+        }
+        if self.modes.local {
+            self.clone().spawn_bind_loop(port, "local", bind_loopback);
+        }
+        if self.modes.tailnet {
+            self.spawn_bind_loop(port, "tailnet", super::mcp::bind);
+        }
+    }
+
+    fn spawn_bind_loop<F, Fut>(self: Arc<Self>, port: u16, label: &'static str, bind: F)
+    where
+        F: Fn(u16) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Vec<tokio::net::TcpListener>>> + Send,
+    {
         tokio::spawn(async move {
             let mut warned = false;
             loop {
-                match self.bind(port).await {
+                match bind(port).await {
                     Ok(listeners) => {
                         for listener in listeners {
                             tracing::info!(
-                                "web listening on https://{}",
+                                "web ({label}) listening on https://{}",
                                 listener
                                     .local_addr()
                                     .map(|a| a.to_string())
@@ -307,7 +388,7 @@ impl Web {
                     }
                     Err(e) => {
                         if !warned {
-                            tracing::warn!("web not serving yet, retrying: {e:#}");
+                            tracing::warn!("web ({label}) not serving yet, retrying: {e:#}");
                             warned = true;
                         }
                         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -317,30 +398,19 @@ impl Web {
         });
     }
 
-    /// The tailnet addresses alone, or every address when the LAN is on —
-    /// and then [`Web::peer_allowed`] turns away anything that is not local.
-    /// Binding the wildcard rather than today's LAN address is what survives
-    /// a DHCP lease changing under a running service.
-    async fn bind(&self, port: u16) -> Result<Vec<tokio::net::TcpListener>> {
-        if !self.lan {
-            return super::mcp::bind(port).await;
-        }
-        // `[::]` is dual-stack on Linux and macOS; a host with IPv6 off
-        // refuses it, and then IPv4 alone is what there is.
-        match tokio::net::TcpListener::bind(SocketAddr::from(([0u16; 8], port))).await {
-            Ok(listener) => Ok(vec![listener]),
-            Err(_) => Ok(vec![tokio::net::TcpListener::bind(SocketAddr::from((
-                [0, 0, 0, 0],
-                port,
-            )))
-            .await
-            .with_context(|| format!("binding port {port}"))?]),
-        }
-    }
-
     fn peer_allowed(&self, ip: IpAddr) -> bool {
         let ip = tls::canonical(ip);
-        super::mcp::in_tailnet(ip) || (self.lan && is_local(ip))
+        (self.modes.tailnet && super::mcp::in_tailnet(ip))
+            || (self.modes.lan && is_lan(ip))
+            || (self.modes.local && ip.is_loopback())
+    }
+
+    /// A page on the loopback of a `local` mode machine is the machine
+    /// itself: pairing it would be theatre, since anything that can reach
+    /// it can already read the config and the store. The Origin check in
+    /// [`Web::handle`] is what keeps a page elsewhere from riding along.
+    fn pairing_free(&self, peer: IpAddr) -> bool {
+        self.modes.local && tls::canonical(peer).is_loopback()
     }
 
     async fn accept(self: Arc<Self>, listener: tokio::net::TcpListener) {
@@ -361,7 +431,11 @@ impl Web {
                 }
             };
             if !self.peer_allowed(peer.ip()) {
-                tracing::warn!(%peer, "web: refused a connection from outside the LAN and tailnet");
+                tracing::warn!(
+                    %peer,
+                    "web: refused a connection from outside {}",
+                    self.modes.label()
+                );
                 continue;
             }
             let this = self.clone();
@@ -448,17 +522,17 @@ impl Web {
                 None => plain(StatusCode::NOT_FOUND, "notifications are not set up here"),
             },
             (Method::POST, "/api/push/subscribe" | "/api/push/unsubscribe") => {
-                match self.authenticate(request.headers()) {
+                match self.authenticate(request.headers(), peer.ip()) {
                     Ok(device) => self.subscription(request, &device, &path).await,
                     Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
                 }
             }
-            (Method::POST, "/api/upload") => match self.authenticate(request.headers()) {
+            (Method::POST, "/api/upload") => match self.authenticate(request.headers(), peer.ip()) {
                 Ok(device) => self.upload(request, &device).await,
                 Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
             },
             (Method::GET, p) if p.starts_with("/api/file/") => {
-                match self.authenticate(request.headers()) {
+                match self.authenticate(request.headers(), peer.ip()) {
                     Ok(_) => self.file(&p["/api/file/".len()..]).await,
                     Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
                 }
@@ -481,16 +555,21 @@ impl Web {
         }
     }
 
-    /// The device a request's `Authorization: Bearer <key>` belongs to.
-    fn authenticate(&self, headers: &hyper::HeaderMap) -> Result<String> {
+    /// The device a request's `Authorization: Bearer <key>` belongs to. A
+    /// loopback page on a `local` mode machine needs no key at all; a key
+    /// that *is* presented is checked either way, so revoking cuts it off.
+    fn authenticate(&self, headers: &hyper::HeaderMap, peer: IpAddr) -> Result<String> {
         let presented = headers
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .context("this device is not paired")?;
-        self.device_for(presented)
+            .filter(|k| !k.is_empty());
+        match presented {
+            Some(key) => self.device_for(key),
+            None if self.pairing_free(peer) => Ok(LOCAL_DEVICE.to_string()),
+            None => bail!("this device is not paired"),
+        }
     }
 
     fn device_for(&self, key: &str) -> Result<String> {
@@ -779,23 +858,51 @@ impl Web {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let (mut tx, mut rx) = ws.split();
-        let key = match tokio::time::timeout(AUTH_TIMEOUT, rx.next()).await {
+        let auth = match tokio::time::timeout(AUTH_TIMEOUT, rx.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(text.as_str())
                 .ok()
                 .filter(|v| v.get("t").and_then(Value::as_str) == Some("auth"))
-                .and_then(|v| v.get("key").and_then(Value::as_str).map(str::to_string)),
+                .map(|v| {
+                    v.get("key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .map(str::to_string)
+                }),
             _ => None,
         };
-        let device = match key.as_deref().map(|k| self.device_for(k)) {
-            Some(Ok(device)) => device,
-            Some(Err(e)) => {
-                tracing::warn!(%peer, "web: socket refused: {e:#}");
-                let frame = json!({ "t": "denied", "text": format!("{e:#}") }).to_string();
+        let Some(key) = auth else {
+            let _ = tx.close().await;
+            return;
+        };
+        // A key that is presented is always checked, so revoking cuts a
+        // local page off too; only a *missing* key leans on `local` mode.
+        let pair_free = key.is_none() && self.pairing_free(peer.ip());
+        let device = match key.as_deref() {
+            Some(k) => match self.device_for(k) {
+                Ok(device) => device,
+                Err(e) => {
+                    tracing::warn!(%peer, "web: socket refused: {e:#}");
+                    let frame = json!({ "t": "denied", "text": format!("{e:#}") }).to_string();
+                    let _ = tx.send(Message::Text(frame.into())).await;
+                    let _ = tx.close().await;
+                    return;
+                }
+            },
+            None if pair_free => LOCAL_DEVICE.to_string(),
+            // Nothing presented and nothing to lean on: say so rather than
+            // hang up in silence, so the page can show the pairing form.
+            None => {
+                let frame = json!({
+                    "t": "denied",
+                    "text": "this device is not paired; run `omatether web pair <name>` \
+                             on the computer"
+                })
+                .to_string();
                 let _ = tx.send(Message::Text(frame.into())).await;
                 let _ = tx.close().await;
                 return;
             }
-            None => return,
         };
         let key = key.unwrap_or_default();
         tracing::info!(%peer, %device, "web: connected");
@@ -828,11 +935,14 @@ impl Web {
                 }
                 incoming = rx.next() => match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        // Re-checked per message, so a revoked device stops at once.
-                        if let Err(e) = self.device_for(&key) {
-                            let frame = json!({ "t": "denied", "text": format!("{e:#}") }).to_string();
-                            let _ = tx.send(Message::Text(frame.into())).await;
-                            break;
+                        // Re-checked per message, so a revoked device stops at
+                        // once. A pairing-free local page has no key to check.
+                        if !pair_free {
+                            if let Err(e) = self.device_for(&key) {
+                                let frame = json!({ "t": "denied", "text": format!("{e:#}") }).to_string();
+                                let _ = tx.send(Message::Text(frame.into())).await;
+                                break;
+                            }
                         }
                         // Whether this page is in front of someone, so a
                         // notification is not sent to a phone already showing it.
@@ -862,9 +972,8 @@ impl Web {
                     Some(Ok(_)) => {}
                 },
                 _ = ping.tick() => {
-                    if self.device_for(&key).is_err()
-                        || tx.send(Message::Ping(Bytes::new())).await.is_err()
-                    {
+                    let revoked = !pair_free && self.device_for(&key).is_err();
+                    if revoked || tx.send(Message::Ping(Bytes::new())).await.is_err() {
                         break;
                     }
                 }
@@ -1184,15 +1293,68 @@ fn load_history(path: &Path) -> Saved {
     saved
 }
 
-/// A private, link-local or loopback address: what "the LAN" means here.
-fn is_local(ip: IpAddr) -> bool {
-    match tls::canonical(ip) {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+/// A private or link-local LAN address — excluding loopback (which belongs
+/// to `local` mode) and Tailscale's ULA range (which belongs to `tailnet`).
+fn is_lan(ip: IpAddr) -> bool {
+    let ip = tls::canonical(ip);
+    if super::mcp::in_tailnet(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];
-            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
         }
     }
+}
+
+/// Bind the wildcard for `lan` mode — and then [`Web::peer_allowed`] turns
+/// away anything outside the enabled modes. Binding the wildcard rather than
+/// today's LAN address is what survives a DHCP lease changing under a running
+/// service.
+async fn bind_wildcard(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
+    // `[::]` is dual-stack on Linux and macOS; a host with IPv6 off refuses
+    // it, and then IPv4 alone is what there is.
+    match tokio::net::TcpListener::bind(SocketAddr::from(([0u16; 8], port))).await {
+        Ok(listener) => Ok(vec![listener]),
+        Err(_) => Ok(vec![tokio::net::TcpListener::bind(SocketAddr::from((
+            [0, 0, 0, 0],
+            port,
+        )))
+        .await
+        .with_context(|| format!("binding port {port}"))?]),
+    }
+}
+
+/// Listeners on this machine's own loopback, for the `local` mode. Both
+/// families are tried: a host with IPv6 off refuses `[::1]` and still has
+/// `127.0.0.1`, and the reverse is rare but not the failure worth stopping
+/// for. An address that will not bind is skipped, not fatal — the mode is
+/// up as long as one family answered.
+async fn bind_loopback(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
+    let mut listeners = Vec::new();
+    let mut last_error = None;
+    for ip in [
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    ] {
+        let addr = SocketAddr::new(ip, port);
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => listeners.push(listener),
+            Err(e) => {
+                tracing::debug!("web: not listening on {addr}: {e}");
+                last_error = Some(e);
+            }
+        }
+    }
+    if listeners.is_empty() {
+        match last_error {
+            Some(e) => bail!("binding loopback port {port}: {e}"),
+            None => bail!("no loopback address to bind on port {port}"),
+        }
+    }
+    Ok(listeners)
 }
 
 // ---- pairing codes ------------------------------------------------------------
@@ -1294,11 +1456,19 @@ mod tests {
     use super::*;
 
     fn web() -> (Arc<Web>, mpsc::Receiver<Inbound>, PathBuf) {
+        web_in(Modes {
+            tailnet: true,
+            lan: true,
+            local: true,
+        })
+    }
+
+    fn web_in(modes: Modes) -> (Arc<Web>, mpsc::Receiver<Inbound>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("omt-web-{}", uuid::Uuid::new_v4()));
         let tls = Arc::new(tls::Tls::load_or_create(&dir.join("tls"), Vec::new()).unwrap());
         let (web, rx) = Web::new(&Config {
             port: 0,
-            lan: true,
+            modes,
             inbox_dir: dir.join("in"),
             devices_file: dir.join("web-devices"),
             tls,
@@ -1345,8 +1515,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_lan_and_tailnet_get_in_and_the_lan_only_when_asked() {
+    fn each_mode_lets_its_own_addresses_in() {
         let (web, _rx, dir) = web();
+        // The helper runs all three modes: the union of what they allow.
         for ip in [
             "192.168.1.9",
             "10.1.2.3",
@@ -1355,18 +1526,205 @@ mod tests {
             "::ffff:192.168.0.2",
             "fe80::1",
             "fd00::5",
+            "127.0.0.1",
+            "::1",
         ] {
             assert!(web.peer_allowed(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["8.8.8.8", "2001:db8::1", "172.32.0.1", "::ffff:1.1.1.1"] {
             assert!(!web.peer_allowed(ip.parse().unwrap()), "{ip}");
         }
-        let tailnet_only = Web {
-            lan: false,
-            ..Arc::try_unwrap(web).ok().unwrap()
-        };
-        assert!(!tailnet_only.peer_allowed("192.168.1.9".parse().unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (tailnet_only, _rx, dir) = web_in(Modes {
+            tailnet: true,
+            ..Modes::default()
+        });
         assert!(tailnet_only.peer_allowed("100.101.1.1".parse().unwrap()));
+        assert!(!tailnet_only.peer_allowed("192.168.1.9".parse().unwrap()));
+        assert!(!tailnet_only.peer_allowed("127.0.0.1".parse().unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (lan_only, _rx, dir) = web_in(Modes {
+            lan: true,
+            ..Modes::default()
+        });
+        assert!(lan_only.peer_allowed("192.168.1.9".parse().unwrap()));
+        assert!(lan_only.peer_allowed("fd00::5".parse().unwrap()));
+        assert!(!lan_only.peer_allowed("100.101.1.1".parse().unwrap()));
+        assert!(!lan_only.peer_allowed("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(!lan_only.peer_allowed("127.0.0.1".parse().unwrap()));
+        assert!(!lan_only.peer_allowed("::1".parse().unwrap()));
+        assert!(!lan_only.peer_allowed("8.8.8.8".parse().unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (local_only, _rx, dir) = web_in(Modes {
+            local: true,
+            ..Modes::default()
+        });
+        assert!(local_only.peer_allowed("127.0.0.1".parse().unwrap()));
+        assert!(local_only.peer_allowed("::1".parse().unwrap()));
+        assert!(local_only.peer_allowed("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!local_only.peer_allowed("192.168.1.9".parse().unwrap()));
+        assert!(!local_only.peer_allowed("100.101.1.1".parse().unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_local_page_needs_no_pairing_and_only_from_the_loopback() {
+        let (web, _rx, dir) = web();
+        assert!(web.pairing_free(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        assert!(web.pairing_free(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
+        assert!(web.pairing_free("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!web.pairing_free("192.168.1.9".parse().unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+
+        // No `local` mode, no exemption — a loopback page pairs like any
+        // other.
+        let (web, _rx, dir) = web_in(Modes {
+            lan: true,
+            ..Modes::default()
+        });
+        assert!(!web.pairing_free(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_modes_are_read_the_way_people_write_them() {
+        assert_eq!(
+            Modes::parse("tailnet, lan, local").unwrap(),
+            Modes {
+                tailnet: true,
+                lan: true,
+                local: true
+            }
+        );
+        assert_eq!(
+            Modes::parse(" TAILNET ,, lan ,").unwrap(),
+            Modes {
+                tailnet: true,
+                lan: true,
+                ..Modes::default()
+            }
+        );
+        assert!(!Modes::parse("").unwrap().is_on(), "nothing set is off");
+        assert!(!Modes::parse("   ").unwrap().is_on());
+        assert!(Modes::parse("on").is_err());
+        assert!(Modes::parse("off").is_err());
+        assert!(Modes::parse("wan").is_err());
+        assert!(Modes::parse("tailnet, wan").is_err());
+        assert_eq!(
+            Modes {
+                tailnet: true,
+                lan: true,
+                local: true
+            }
+            .label(),
+            "tailnet, lan, local"
+        );
+        assert_eq!(Modes::default().label(), "");
+    }
+
+    #[test]
+    fn http_auth_accepts_loopback_without_key_only_in_local_mode() {
+        let (web, _rx, dir) = web();
+        let empty = hyper::HeaderMap::new();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan_ip: IpAddr = "192.168.1.10".parse().unwrap();
+
+        assert_eq!(web.authenticate(&empty, loopback).unwrap(), LOCAL_DEVICE);
+        assert!(web.authenticate(&empty, lan_ip).is_err());
+
+        // Presenting a bad/revoked key is still refused even from loopback.
+        let mut bad = hyper::HeaderMap::new();
+        bad.insert(
+            hyper::header::AUTHORIZATION,
+            "Bearer revoked-key".parse().unwrap(),
+        );
+        assert!(web.authenticate(&bad, loopback).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (lan_only, _rx, dir) = web_in(Modes {
+            lan: true,
+            ..Modes::default()
+        });
+        assert!(lan_only.authenticate(&empty, loopback).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ws_session_handles_local_pairing_free_and_rejects_bad_first_frame() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (web, _rx, dir) = web();
+        let loopback: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let lan_peer: SocketAddr = "192.168.1.20:40000".parse().unwrap();
+
+        // 1. Loopback + local mode + auth frame without key => hello as "local".
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None)
+                .await;
+        let mut client_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
+                .await;
+        let w = web.clone();
+        let task = tokio::spawn(async move { w.session(server_ws, loopback).await });
+        client_ws
+            .send(Message::Text(r#"{"t":"auth","key":null}"#.into()))
+            .await
+            .unwrap();
+        let reply = match client_ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => serde_json::from_str::<Value>(t.as_str()).unwrap(),
+            other => panic!("expected hello text frame, got {other:?}"),
+        };
+        assert_eq!(reply["t"], "hello");
+        assert_eq!(reply["device"], LOCAL_DEVICE);
+        client_ws.close(None).await.ok();
+        task.await.unwrap();
+
+        // 2. Non-loopback without key => denied frame.
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None)
+                .await;
+        let mut client_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
+                .await;
+        let w = web.clone();
+        let task = tokio::spawn(async move { w.session(server_ws, lan_peer).await });
+        client_ws
+            .send(Message::Text(r#"{"t":"auth","key":null}"#.into()))
+            .await
+            .unwrap();
+        let reply = match client_ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => serde_json::from_str::<Value>(t.as_str()).unwrap(),
+            other => panic!("expected denied text frame, got {other:?}"),
+        };
+        assert_eq!(reply["t"], "denied");
+        task.await.unwrap();
+
+        // 3. Loopback + non-auth first frame => closed without sending hello.
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None)
+                .await;
+        let mut client_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
+                .await;
+        let w = web.clone();
+        let task = tokio::spawn(async move { w.session(server_ws, loopback).await });
+        client_ws
+            .send(Message::Text(r#"{"t":"say","text":"sneak"}"#.into()))
+            .await
+            .unwrap();
+        let reply = client_ws.next().await;
+        assert!(
+            !matches!(reply, Some(Ok(Message::Text(_)))),
+            "non-auth frame must not open a session: {reply:?}"
+        );
+        task.await.unwrap();
+
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1490,7 +1848,7 @@ mod tests {
         let tls = Arc::new(tls::Tls::load_or_create(&dir.join("tls"), Vec::new()).unwrap());
         let config = Config {
             port: 0,
-            lan: false,
+            modes: Modes::default(),
             inbox_dir: dir.join("in"),
             devices_file: dir.join("web-devices"),
             tls,

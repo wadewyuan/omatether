@@ -71,7 +71,6 @@ function connect() {
   ws = sock;
   sock.onopen = () => {
     sock.send(JSON.stringify({ t: "auth", key: key() }));
-    seen();
   };
   sock.onmessage = (e) => {
     let frame;
@@ -81,8 +80,10 @@ function connect() {
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
+    // On the pairing form there is nothing to retry: what the page waits
+    // for now is a code, and a code is what a person types.
+    if (!$("pair").hidden) return;
     status("offline", "off");
-    if (!key()) return;
     // Back off to 15s; a phone coming back to the foreground retries at once.
     const wait = Math.min(15000, 500 * 2 ** retry++);
     retryTimer = setTimeout(connect, wait);
@@ -93,6 +94,7 @@ function onFrame(f) {
   switch (f.t) {
     case "hello":
       retry = 0;
+      show("chat");
       status(f.device, "on");
       commands = f.commands || [];
       $("log").replaceChildren();
@@ -100,6 +102,8 @@ function onFrame(f) {
       for (const m of f.msgs) put(m);
       setTyping(f.typing);
       scrollDown(true);
+      drawBell();
+      seen();
       break;
     case "msg": {
       const near = nearBottom();
@@ -117,13 +121,23 @@ function onFrame(f) {
     case "typing":
       setTyping(f.on);
       break;
-    case "denied":
+    case "denied": {
+      const hadKey = !!key();
       localStorage.removeItem(KEY);
       if (ws) ws.close();
       show("pair");
-      $("pair-error").textContent = f.text;
-      $("pair-error").hidden = false;
+      status("not paired", "off");
+      // A fresh unpaired phone lands on the form cleanly; only show the
+      // error banner when a stored key was rejected or revoked.
+      if (hadKey) {
+        $("pair-error").textContent = f.text;
+        $("pair-error").hidden = false;
+      } else {
+        $("pair-error").hidden = true;
+      }
+      drawBell();
       break;
+    }
     case "error":
       notice(f.text);
       break;
@@ -229,14 +243,16 @@ function decide(m, allow, row) {
   }
 }
 
-// Files need the device key, which an <img src> cannot send; fetch it and
-// hand the element a blob.
+// Files come down with the device key when there is one, which an <img src>
+// cannot send; a local page has no key and fetches without.
 async function drawFile(bubble, m) {
   const label = el("div", null, `📄 ${m.name} (${human(m.size)})`);
   bubble.append(label);
   if (m.caption) bubble.append(el("div", null, m.caption));
   try {
-    const res = await fetch(`/api/file/${m.file}`, { headers: { Authorization: `Bearer ${key()}` } });
+    const res = await fetch(`/api/file/${m.file}`, {
+      headers: key() ? { Authorization: `Bearer ${key()}` } : {},
+    });
     if (!res.ok) throw new Error((await res.text()).trim());
     const url = URL.createObjectURL(await res.blob());
     if (m.mime.startsWith("image/")) {
@@ -387,7 +403,7 @@ async function upload(file) {
     const res = await fetch("/api/upload", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${key()}`,
+        ...(key() ? { Authorization: `Bearer ${key()}` } : {}),
         "X-File-Name": encodeURIComponent(file.name),
         "Content-Type": file.type || "application/octet-stream",
       },
@@ -419,14 +435,16 @@ function drawPending() {
 // ---- start ---------------------------------------------------------------
 
 function start() {
-  if (!key()) {
-    show("pair");
-    status("not paired", "off");
-    return;
+  // Whether this page needs a key is the server's call: a hello opens the
+  // chat (a page on localhost needs no pairing), a denied frame opens the
+  // form. When a key is already stored, show the chat screen right away;
+  // without one, stay blank for the brief handshake so an unpaired phone
+  // never flashes the chat screen.
+  if (key()) {
+    show("chat");
+    drawBell();
   }
-  show("chat");
   connect();
-  drawBell();
 }
 
 // Whether this page is in front of someone. The server only sends a
@@ -439,12 +457,14 @@ function seen() {
 
 document.addEventListener("visibilitychange", () => {
   seen();
-  if (document.visibilityState === "visible" && key()) {
+  // Any screen other than the pairing form reconnects; one sitting on the
+  // pairing form waits for its code.
+  if (document.visibilityState === "visible" && $("pair").hidden) {
     retry = 0;
     connect();
   }
 });
-window.addEventListener("online", () => { if (key()) { retry = 0; connect(); } });
+window.addEventListener("online", () => { if ($("pair").hidden) { retry = 0; connect(); } });
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
@@ -466,7 +486,7 @@ async function currentSub() {
 }
 
 async function drawBell() {
-  if (!canPush || !key()) { $("bell").hidden = true; return; }
+  if (!canPush || $("chat").hidden) { $("bell").hidden = true; return; }
   const on = Notification.permission === "granted" && !!(await currentSub());
   $("bell").textContent = on ? "🔔" : "🔕";
   $("bell").title = on ? "Notifications on — tap to turn off" : "Turn on notifications";
@@ -476,7 +496,10 @@ async function drawBell() {
 async function api(path, body) {
   const res = await fetch(path, {
     method: "POST",
-    headers: { Authorization: `Bearer ${key()}`, "Content-Type": "application/json" },
+    headers: {
+      ...(key() ? { Authorization: `Bearer ${key()}` } : {}),
+      "Content-Type": "application/json",
+    },
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);

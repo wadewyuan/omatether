@@ -73,12 +73,21 @@ pub async fn run() -> Result<()> {
     if env.photon().is_some() {
         println!("  iMessage: your Photon line (`omatether photon-setup --phone …` shows it)");
     }
-    if env.switch("OMATETHER_WEB") {
-        println!("  Web: pair your phone with `omatether web pair phone`");
-        if env.switch("OMATETHER_WEB_LAN") && cfg!(target_os = "macos") {
+    let web = env.web_modes();
+    if web.is_on() {
+        if web.tailnet || web.lan {
+            println!("  Web: pair your phone with `omatether web pair phone`");
+            if web.lan && cfg!(target_os = "macos") {
+                println!(
+                    "       (if the phone times out on the LAN, allow omatether under System \
+                     Settings › Network › Firewall › Options)"
+                );
+            }
+        }
+        if web.local {
             println!(
-                "       (if the phone times out on the LAN, allow omatether under System \
-                 Settings › Network › Firewall › Options)"
+                "  Web (local): open https://localhost:{} on this machine (no pairing needed)",
+                crate::channel::web::DEFAULT_PORT
             );
         }
     }
@@ -308,13 +317,9 @@ async fn photon(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
 async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
     println!("Web page served from this machine (optional):");
 
-    if env.switch("OMATETHER_WEB") {
-        let reach = if env.switch("OMATETHER_WEB_LAN") {
-            "LAN and tailnet"
-        } else {
-            "tailnet only"
-        };
-        println!("  ✓ already on, {reach}\n");
+    let current = env.web_modes();
+    if current.is_on() {
+        println!("  ✓ already on ({})\n", current.label());
         return Ok(());
     }
 
@@ -338,14 +343,24 @@ async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
             !tailscale,
         )
         .await?;
-    if !lan && !tailscale {
-        println!("  · with neither the LAN nor Tailscale, nothing can reach it yet");
+    let local = prompter
+        .confirm(
+            "  Also allow localhost on this machine (no pairing needed)?",
+            false,
+        )
+        .await?;
+
+    let modes = crate::channel::web::Modes {
+        tailnet: tailscale,
+        lan,
+        local,
+    };
+    if !modes.is_on() {
+        println!("  · no mode selected, leaving the web page off\n");
+        return Ok(());
     }
 
-    env.set("OMATETHER_WEB", "on");
-    if lan {
-        env.set("OMATETHER_WEB_LAN", "on");
-    }
+    env.set("OMATETHER_WEB", &modes.label());
     println!();
     Ok(())
 }
@@ -417,13 +432,20 @@ impl EnvFile {
         )
     }
 
+    /// Which web modes `OMATETHER_WEB` asks for. Unset or unparseable values
+    /// count as off here; `serve` is the one that refuses a garbled value.
+    fn web_modes(&self) -> crate::channel::web::Modes {
+        crate::channel::web::Modes::parse(self.get("OMATETHER_WEB").unwrap_or_default())
+            .unwrap_or_default()
+    }
+
     /// Whether `serve` would have anything to listen on. Mirrors the
     /// channel list in `main::serve`: a web-only or MCP-only setup is a
     /// setup, and refusing it left no way to install the service.
     fn any_channel(&self) -> bool {
         self.telegram().is_some()
             || self.photon().is_some()
-            || self.switch("OMATETHER_WEB")
+            || self.web_modes().is_on()
             || self.switch("OMATETHER_MCP")
     }
 
@@ -855,10 +877,23 @@ mod tests {
         // reached only through the web page could never get its service.
         let mut env = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();
         assert!(!env.any_channel());
-        env.set("OMATETHER_WEB", "off");
+        env.set("OMATETHER_WEB", "");
         assert!(!env.any_channel());
-        env.set("OMATETHER_WEB", " On ");
+        env.set("OMATETHER_WEB", "on");
+        assert!(!env.any_channel());
+        env.set("OMATETHER_WEB", "tailnet, lan, local");
         assert!(env.any_channel());
+        assert_eq!(
+            env.web_modes(),
+            crate::channel::web::Modes {
+                tailnet: true,
+                lan: true,
+                local: true,
+            }
+        );
+        env.set("OMATETHER_WEB", "local");
+        assert!(env.any_channel());
+        assert_eq!(env.web_modes().label(), "local");
 
         let mut mcp = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();
         mcp.set("OMATETHER_MCP", "1");

@@ -731,11 +731,13 @@ tailnet, opened and read back by a real Claude turn.
 ## Web (a chat page served from here)
 
 `src/channel/web/`: HTTPS + one WebSocket, the page compiled in
-(`assets/`, no build step). Off unless `OMATETHER_WEB=on`; tailnet
-addresses only (MCP's `bind`), and `OMATETHER_WEB_LAN=on` binds `[::]`
-instead and drops any peer that is not private, link-local, loopback or
-tailnet before TLS. The wildcard is deliberate: a DHCP lease that moves
-under a running `serve` must not break it.
+(`assets/`, no build step). Off unless `OMATETHER_WEB` lists one or more of
+`tailnet`, `lan`, `local`. `lan` binds `[::]` and drops any peer outside the
+enabled modes before TLS; without `lan`, `local` binds loopback and `tailnet`
+binds Tailscale addresses (MCP's `bind`) independently so a slow Tailscale
+start never blocks localhost. A loopback page under `local` mode needs no
+pairing. The wildcard for `lan` is deliberate: a DHCP lease that moves under a
+running `serve` must not break it.
 
 **HTTPS from omatether's own CA, not self-signed, not app-layer crypto.**
 iOS refuses a WebSocket under a certificate it does not trust even after the

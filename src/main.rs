@@ -275,19 +275,22 @@ fn web_command(action: WebAction) -> Result<()> {
         WebAction::Pair { name, minutes } => {
             let (_, ca) = web::tls::load_or_create_ca(&tls_dir)?;
             let code = web::offer_pairing(&devices, &name, minutes)?;
-            let lan = env_switch("OMATETHER_WEB_LAN")?;
+            let modes = web_modes()?;
             let mut hosts = Vec::new();
-            if lan {
+            if modes.lan {
                 hosts.extend(lan_addresses());
             }
-            hosts.extend(tailnet_addresses());
+            if modes.tailnet {
+                hosts.extend(tailnet_addresses());
+            }
             if hosts.is_empty() {
                 hosts.push(crate::core::hostname());
             }
-            if !env_switch("OMATETHER_WEB")? {
+            if !modes.is_on() {
                 eprintln!(
-                    "Note: the web channel is off. Set OMATETHER_WEB=on in {} and restart \
-                     omatether before pairing.\n",
+                    "Note: the web channel is off. Set OMATETHER_WEB — a comma-separated \
+                     list of tailnet, lan, local — in {} and restart omatether before \
+                     pairing.\n",
                     config::env_path().display()
                 );
             }
@@ -407,14 +410,11 @@ fn tailnet_addresses() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// An on/off setting; unset is off.
-fn env_switch(var: &str) -> Result<bool> {
-    let value = std::env::var(var).unwrap_or_default();
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" | "false" | "no" => Ok(false),
-        "1" | "on" | "true" | "yes" => Ok(true),
-        other => bail!("{var} should be on or off, not '{other}'"),
-    }
+/// What `OMATETHER_WEB` asks for: a comma-separated list of `tailnet`,
+/// `lan` and `local`; nothing set, nothing listens.
+fn web_modes() -> Result<web::Modes> {
+    let value = std::env::var("OMATETHER_WEB").unwrap_or_default();
+    web::Modes::parse(&value)
 }
 
 fn web_port() -> Result<u16> {
@@ -427,24 +427,26 @@ fn web_port() -> Result<u16> {
     }
 }
 
-/// The web channel is on when `OMATETHER_WEB` says so; off by default, like
-/// MCP, because it listens. `OMATETHER_WEB_LAN` adds the LAN to the tailnet.
+/// The web channel is on when `OMATETHER_WEB` says so — a comma-separated
+/// list of `tailnet`, `lan` and `local`; nothing set is off, like MCP,
+/// because it listens.
 async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::Config>> {
-    if !env_switch("OMATETHER_WEB")? {
+    let modes = web_modes()?;
+    if !modes.is_on() {
         return Ok(None);
     }
     let port = web_port()?;
-    let lan = env_switch("OMATETHER_WEB_LAN")?;
     let magic_dns = magic_dns_name().await;
-    let names = web::tls::leaf_names(&crate::core::hostname(), magic_dns.as_deref());
+    let mut names = web::tls::leaf_names(&crate::core::hostname(), magic_dns.as_deref());
+    if modes.local {
+        // The local page is opened as https://localhost:…; the CA may vouch
+        // for that name, so the leaf has to carry it.
+        names.push("localhost".to_string());
+    }
     let tls = web::tls::Tls::load_or_create(&web::tls::default_dir(), names)?;
     tracing::info!(
-        "web on port {port}, {}; CA SHA-256 {}",
-        if lan {
-            "LAN and tailnet"
-        } else {
-            "tailnet only"
-        },
+        "web on port {port}, modes {}; CA SHA-256 {}",
+        modes.label(),
         tls.fingerprint()
     );
     // Notifications are a nicety: a key that cannot be made or read costs
@@ -469,7 +471,7 @@ async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::
     }
     Ok(Some(web::Config {
         port,
-        lan,
+        modes,
         inbox_dir,
         devices_file,
         tls: Arc::new(tls),
@@ -790,7 +792,7 @@ async fn serve(
             "no channels configured. Set OMATETHER_TELEGRAM_TOKEN (with \
              OMATETHER_TELEGRAM_ALLOWED_USERS), or OMATETHER_PHOTON_PROJECT_ID \
              (with _SECRET and OMATETHER_PHOTON_ALLOWED_USERS), or OMATETHER_MCP=on, \
-             or OMATETHER_WEB=on."
+             or OMATETHER_WEB (tailnet, lan or local)."
         );
     }
 

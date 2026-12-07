@@ -208,10 +208,13 @@ It is off until you turn it on, either in `omatether setup` or in
 `~/.config/omatether/env`:
 
 ```
-OMATETHER_WEB=on
-# OMATETHER_WEB_LAN=on        # also your LAN; without it, the tailnet only
-# OMATETHER_WEB_PORT=8743     # the default
+OMATETHER_WEB=tailnet, lan, local   # any combination of tailnet, lan, local; unset is off
+# OMATETHER_WEB_PORT=8743           # the default
 ```
+
+`local` serves on `https://localhost:8743` without pairing (whoever can reach
+loopback already has this machine); `tailnet` and `lan` require pairing once
+from your phone.
 
 Restart omatether, then pair your phone:
 
@@ -429,8 +432,7 @@ OMATETHER_PHOTON_ALLOWED_USERS=<your phone, e.g. +15551234567>
 
 OMATETHER_MCP=on
 
-OMATETHER_WEB=on
-# OMATETHER_WEB_LAN=on
+OMATETHER_WEB=tailnet, lan, local
 
 # OMATETHER_AGENT=codex          # the agent new threads start on
 # OMATETHER_WORK_DIR=~/src       # where /new starts; default ~/Work
