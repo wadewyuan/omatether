@@ -214,6 +214,7 @@ impl Agent for CodexSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_events(
     stdout: tokio::process::ChildStdout,
     tx: mpsc::Sender<AgentEvent>,
