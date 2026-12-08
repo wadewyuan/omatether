@@ -89,4 +89,18 @@ mod tests {
             assert!(SKILL.contains(&format!("omatether {command}")), "{command}");
         }
     }
+
+    /// The Agent Skills spec caps `description` at 1024 characters, and an
+    /// agent that enforces it drops the whole skill: crush 0.105 logged
+    /// "description exceeds 1024 characters" for every turn and never loaded
+    /// it, so its agents could not reach `omatether task …` at all.
+    #[test]
+    fn the_description_fits_the_skills_spec() {
+        let description = SKILL
+            .lines()
+            .find_map(|line| line.strip_prefix("description: "))
+            .expect("a description line");
+        let length = description.chars().count();
+        assert!(length <= 1024, "description is {length} characters");
+    }
 }
