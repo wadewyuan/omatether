@@ -520,7 +520,7 @@ async function currentSub() {
 async function drawBell() {
   if (!canPush || $("chat").hidden) { $("bell").hidden = true; return; }
   const on = Notification.permission === "granted" && !!(await currentSub());
-  $("bell").textContent = on ? "🔔" : "🔕";
+  $("bell").classList.toggle("on", on);
   $("bell").title = on ? "Notifications on — tap to turn off" : "Turn on notifications";
   $("bell").hidden = false;
 }

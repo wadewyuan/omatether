@@ -22,11 +22,17 @@ body {
   background: var(--bg); color: var(--fg);
   font: 16px/1.4 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
   display: flex; flex-direction: column;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
+/* Sticky with an opaque background, and reaching up under the status bar:
+   iOS 26 lays a blur over the top of a web app's page unless it finds a
+   fixed or sticky bar there to take the edge's colour from, and that blur
+   is what made the title soft. */
 header {
+  position: sticky; top: 0; z-index: 10; background: var(--bg);
   display: flex; align-items: center; justify-content: space-between;
-  padding: 10px 14px; border-bottom: 1px solid var(--line); flex: none;
+  padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+  border-bottom: 1px solid var(--line); flex: none;
 }
 #title { font-weight: 600; }
 .status { font-size: 12px; color: var(--muted); }
@@ -146,4 +152,9 @@ li.mine .meta { color: rgba(255,255,255,.75); }
 #commands span { display: block; font-size: 13px; color: var(--muted); }
 
 header .right { display: flex; align-items: center; gap: 10px; }
-#bell { background: none; padding: 2px 4px; font-size: 18px; line-height: 1; }
+#bell {
+  background: none; padding: 4px; line-height: 0; color: var(--muted);
+  display: grid; place-items: center;
+}
+#bell.on { color: var(--accent); }
+#bell.on .slash { display: none; }
