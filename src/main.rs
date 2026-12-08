@@ -13,6 +13,7 @@ mod command;
 mod config;
 mod control;
 mod core;
+mod crush;
 mod event;
 mod journal;
 mod launchd;

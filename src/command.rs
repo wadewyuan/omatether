@@ -189,8 +189,8 @@ Not every agent can be gated at all, even with /auto off:
   claude, opencode, grok, copilot, agy
                can ask you before commands, edits and deletes
   codex        approves its own tools inside a sandbox
-  pi           runs and approves its own tools
-  omp, crush (on Omarchy only)
+  pi, crush    run and approve their own tools
+  omp (on Omarchy only)
                runs detached with its own auto-approve flags, unsandboxed,
                and nothing here can stop a tool call";
 
@@ -256,14 +256,14 @@ mod tests {
         for name in crate::agent::gating_agents() {
             assert!(names.contains(&name), "help omits {name}, which can ask");
         }
-        for name in ["codex", "pi", "omp", "crush"] {
+        for name in ["codex", "pi", "crush", "omp"] {
             assert!(!names.contains(&name), "{name} cannot ask");
         }
         let detached = HELP
             .lines()
             .find(|line| line.contains("on Omarchy only"))
             .expect("help names the detached tier");
-        assert!(detached.contains("omp") && detached.contains("crush"));
+        assert!(detached.contains("omp") && !detached.contains("crush"));
         assert!(!detached.contains("grok"));
     }
 

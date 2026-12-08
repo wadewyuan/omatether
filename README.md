@@ -170,7 +170,8 @@ Only Claude, opencode, Copilot, Grok and Antigravity (`agy`) can be asked at all
 | `opencode`, `copilot`, `grok`, `agy` | yes | **yes** | yes |
 | `codex` | yes | no | yes |
 | `pi` | yes | no | yes |
-| omp, crush (Omarchy only) | no | no | no |
+| `crush` | yes (text only, no tool lines) | no | yes |
+| omp (Omarchy only) | no | no | no |
 
 opencode, Copilot, Grok and Antigravity are driven over the
 [Agent Client Protocol](https://agentclientprotocol.com) (`opencode acp`,
@@ -184,13 +185,17 @@ along, and
 opencode treats a refusal as the end of the turn. Copilot needs `copilot login`
 run once on the machine first; Grok and agy need to be logged in the same way.
 
-> **Codex, Pi, omp and crush run their tools as they decide, and omatether
+> **Codex, Pi, crush and omp run their tools as they decide, and omatether
 > cannot stop them.** Switching to one is one `/agent` away for anyone on the
 > allowlist. `/agent` says so when you switch.
 
-omp and crush run in a tmux session through Omarchy's `omarchy-agent`, so
-they're only offered where Omarchy is installed. Their replies appear in that
-terminal rather than in the chat; `/attach` gives you the command to open it.
+crush runs as `crush run`, one process per message. Its reply streams into the
+chat, but it reports no tool calls, so `/log` shows only its text. It needs a
+provider set up in crush first (run `crush` once).
+
+omp runs in a tmux session through Omarchy's `omarchy-agent`, so it's only
+offered where Omarchy is installed. Its replies appear in that terminal rather
+than in the chat; `/attach` gives you the command to open it.
 
 ## Your own chat page (web)
 

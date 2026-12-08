@@ -2326,7 +2326,7 @@ impl Core {
             "Take over at a terminal:\n\n  ssh {host} -t tmux attach -t {session}\n\n\
              That session exists only for detached agents ({}). For {} the \
              conversation lives in the agent's own store — resume it with its session id: {}",
-            "omp, crush",
+            "omp",
             state.agent,
             state.session_id.as_deref().unwrap_or("(none yet)")
         );
@@ -4708,6 +4708,11 @@ fn switch_warning(name: &str) -> String {
         Some(agent::Backend::Pi) => {
             "\n\nPi runs and approves its own tools — no Allow/Deny here.".into()
         }
+        Some(agent::Backend::Crush) => {
+            "\n\nCrush runs and approves its own tools — no Allow/Deny here, and its \
+             tool calls do not show in /log."
+                .into()
+        }
         // The gate is this product's one safety feature, and this tier does
         // not have it. Someone who just approved a Bash call on claude is one
         // command away from an agent that approves its own — that difference
@@ -6341,7 +6346,7 @@ mod tests {
         // tmux tier approve their own tools no matter what /auto says.
         assert!(approvals("claude", false).contains("ask"));
         assert!(!approvals("claude", true).contains("cannot"));
-        for agent in ["codex", "pi", "omp"] {
+        for agent in ["codex", "pi", "crush", "omp"] {
             assert!(
                 approvals(agent, false).contains("cannot be gated"),
                 "{agent}"
@@ -6669,7 +6674,7 @@ mod tests {
         // Set directly rather than through /agent, which refuses the tier on
         // a machine without Omarchy's launcher — this is about /model.
         let mut state = core.state(&key).unwrap();
-        state.agent = "crush".into();
+        state.agent = "omp".into();
         core.store.put(&state).unwrap();
         core.on_model(&key, ModelRequest::Set("gpt-5".into()))
             .await

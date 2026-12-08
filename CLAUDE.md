@@ -222,6 +222,38 @@ twice. Vocabulary is confirmed against both a live run and pi's own
 `docs/json.md` (pi 0.84.4) — note there is **no** `turn_aborted` frame, despite
 it being an obvious guess.
 
+## Crush adapter
+
+`crush run`, one process per turn, verified against crush 0.105 with a local
+OpenAI-compatible provider (no cloud key was set up for crush on this machine).
+It used to sit on the tmux tier, which from a phone meant a launch with no
+reply. **stdout is the reply and nothing else**, plain markdown, streamed by
+line. There is no JSON mode, so no tool events: `/log` and the handoff journal
+see crush's prose only. Everything else comes off `-v` on stderr. `Created
+session for non-interactive run session_id=<uuid>` (or `Continuing …` on
+`--session`) is the only place the session id appears. Fatal errors are an
+indented `ERROR` box, not a log line. `ERROR Title generation …` *log* lines
+are routine and not failures. `--session` takes the uuid or the short id. A
+stale one exits 1 with `Session not found`.
+
+**It cannot gate.** With no terminal, `crush run` wrote a file without asking,
+and so did `--normal`, the flag documented as "ask before running commands".
+
+**The brief goes through `CRUSH_GLOBAL_CONFIG`, which replaces, not adds.**
+Pointing it at a directory drops `~/.config/crush/crush.json`. Providers that
+`crush` itself set up live in the *data* dir's `crush.json` and still load. So
+the directory we hand it holds a copy of the operator's global config with the
+brief appended to `options.context_paths`. A config that is not plain JSON is
+left alone and the session runs without the brief. `--prompt` replaces a
+built-in prompt and is not an append. **`crush dirs` prints to stderr**, which
+cost a silent brief-less first attempt. `crush models` lists its whole
+catalog (~1,900), so `/model` filters it to providers named in a config file.
+`cargo test -- --ignored live_crush` checks brief, session id and resume
+against a real model (point `XDG_CONFIG_HOME`/`XDG_DATA_HOME` at a scratch
+crush setup). **Unverified:** crush from a real chat thread, and on a Mac.
+crush also makes a `.crush/` directory in the working tree, as it does when
+run by hand.
+
 ## ACP adapter (opencode, copilot, grok)
 
 `src/acp.rs` is one generic Agent Client Protocol client — JSON-RPC 2.0, one
@@ -370,7 +402,7 @@ chat thread, and the brief through this adapter's spawn — the repl passes no
 brief, so `_meta.rules` on that path is what `cargo test -- --ignored
 live_brief` checks.
 
-## Detached tier (omp and crush)
+## Detached tier (omp)
 
 `omarchy-agent --inline` execs the agent directly instead of opening a terminal
 window, so it runs under tmux with no compositor. That is the whole trick. No
@@ -393,13 +425,16 @@ string. Verified, not assumed.
 
 **The tier exists only where Omarchy does.** omatether is not an Omarchy-only
 tool any more, and `omarchy-agent` is Omarchy's, so `agent::available` hides
-these two from `/agent`'s list and from the default-agent choice when it
+omp from `/agent`'s list and from the default-agent choice when it
 is not on `PATH`, and a spawn of one (a thread switched before Omarchy went
 away) fails saying so rather than "not found". Checked per call, like `~/Work`.
 Do not fix this by building their command lines here — see the next paragraph.
-Grok used to sit on this tier and now does not: it is the ACP profile
-`grok agent --no-leader stdio`. That is the route off Omarchy for omp or crush
-too, and the only one — a second copy of their flags is the wrong thing to own.
+Grok and crush used to sit on this tier and now do not: grok is the ACP
+profile `grok agent --no-leader stdio`, crush is `crush run` (above). A
+structured mode of the agent's own is the route off this tier for omp too,
+and the only one — a second copy of its flags is the wrong thing to own. From
+a phone this tier is launch-and-forget (no reply, no gate, typing blind into a
+TUI), so it should not grow.
 
 **No model can be passed through this tier.** `omarchy-agent` takes `--inline`,
 `--pick` and `--prompt`, exits on anything else, and holds each agent's own

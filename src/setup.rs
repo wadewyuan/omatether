@@ -112,7 +112,7 @@ fn check_dependencies() {
         .collect();
     if found.is_empty() {
         println!("  ✗ no agent CLI found — the bridge has nothing to drive.");
-        println!("    Install one of: claude, codex, pi, opencode, grok, copilot, agy");
+        println!("    Install one of: claude, codex, pi, crush, opencode, grok, copilot, agy");
         if omarchy {
             println!("    e.g. omarchy-pkg-add claude-code");
         }
@@ -124,7 +124,7 @@ fn check_dependencies() {
     // there is nothing to report and nothing to install for it.
     if omarchy {
         if on_path("tmux") {
-            println!("  ✓ tmux (detached agents through omarchy-agent: omp, crush)");
+            println!("  ✓ tmux (detached agent through omarchy-agent: omp)");
         } else {
             println!("  · tmux missing — the detached agents need it: omarchy-pkg-add tmux");
         }

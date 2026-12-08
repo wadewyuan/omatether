@@ -125,6 +125,9 @@ pub enum Backend {
     Codex,
     /// `pi -p --mode json`: one process per turn, continuity via `--session`.
     Pi,
+    /// `crush run`: one process per turn, plain text out, continuity via
+    /// `--session`.
+    Crush,
     /// The Agent Client Protocol over one long-lived process: streaming,
     /// gated, and a model that can be changed mid-conversation.
     Acp,
@@ -145,7 +148,7 @@ pub const AGENTS: &[(&str, Backend)] = &[
     ("pi", Backend::Pi),
     ("omp", Backend::Tmux),
     ("opencode", Backend::Acp),
-    ("crush", Backend::Tmux),
+    ("crush", Backend::Crush),
     ("grok", Backend::Acp),
     ("copilot", Backend::Acp),
     ("agy", Backend::Acp),
@@ -299,7 +302,11 @@ pub struct SpawnConfig {
 pub fn takes_model(agent: &str) -> bool {
     matches!(
         backend_for(agent),
-        Some(Backend::Claude) | Some(Backend::Codex) | Some(Backend::Pi) | Some(Backend::Acp)
+        Some(Backend::Claude)
+            | Some(Backend::Codex)
+            | Some(Backend::Pi)
+            | Some(Backend::Crush)
+            | Some(Backend::Acp)
     )
 }
 
@@ -384,6 +391,9 @@ pub async fn probe_models(
             crate::codex::probe_models(cwd, requested_model, requested_effort).await
         }
         Some(Backend::Pi) => crate::pi::probe_models(cwd, requested_model, requested_effort).await,
+        Some(Backend::Crush) => {
+            crate::crush::probe_models(cwd, requested_model, requested_effort).await
+        }
         Some(Backend::Claude) => bail!(
             "claude's model list comes with a live session — send it a message \
              first, and /model will show it"
@@ -417,6 +427,9 @@ pub async fn probe_defaults(
         }
         Some(Backend::Pi) => {
             crate::pi::probe_defaults(cwd, requested_model, requested_effort).await
+        }
+        Some(Backend::Crush) => {
+            crate::crush::probe_defaults(cwd, requested_model, requested_effort).await
         }
         Some(Backend::Claude) => ActiveDefaults {
             model: requested_model
@@ -505,6 +518,18 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
             Ok((Box::new(session), events))
         }
 
+        Backend::Crush => {
+            let (session, events) = crate::crush::CrushSession::new(crate::crush::Config {
+                cwd: config.cwd,
+                session_id: config.session_id,
+                model: config.model,
+                effort: config.effort,
+                brief: config.brief,
+                env: config.env,
+            });
+            Ok((Box::new(session), events))
+        }
+
         Backend::Acp => {
             let profile = crate::acp::Profile::for_agent(&config.agent)
                 .ok_or_else(|| anyhow::anyhow!("{} has no ACP profile", config.agent))?;
@@ -565,7 +590,7 @@ mod tests {
         // tier is there exactly when omarchy-agent is, and nothing else is
         // ever held back.
         let omarchy = on_path(OMARCHY_AGENT);
-        for name in ["omp", "crush"] {
+        for name in ["omp"] {
             assert_eq!(available(name), omarchy, "{name}");
             match unavailable_reason(name) {
                 Some(why) => {
@@ -576,7 +601,7 @@ mod tests {
             }
         }
         for name in [
-            "claude", "codex", "pi", "opencode", "grok", "copilot", "agy",
+            "claude", "codex", "pi", "crush", "opencode", "grok", "copilot", "agy",
         ] {
             assert!(available(name), "{name}");
             assert!(unavailable_reason(name).is_none(), "{name}");
@@ -607,12 +632,12 @@ mod tests {
         // The ones with a command line of our own making. The detached tier
         // runs through omarchy-agent, which has nowhere to put one.
         for name in [
-            "claude", "codex", "pi", "opencode", "grok", "copilot", "agy",
+            "claude", "codex", "pi", "crush", "opencode", "grok", "copilot", "agy",
         ] {
             assert!(takes_model(name), "{name} takes a model");
             assert!(takes_effort(name), "{name} takes an effort level");
         }
-        for name in ["omp", "crush"] {
+        for name in ["omp"] {
             assert!(!takes_model(name), "{name} has no way to be told one");
             assert!(!takes_effort(name), "{name} has no way to be told one");
         }
@@ -673,6 +698,8 @@ mod tests {
         assert_eq!(backend_for("codex"), Some(Backend::Codex));
         assert_eq!(backend_for("pi"), Some(Backend::Pi));
         assert_eq!(backend_for("omp"), Some(Backend::Tmux));
+        // crush run approves its own tools, --normal included.
+        assert_eq!(backend_for("crush"), Some(Backend::Crush));
     }
 
     #[tokio::test]
