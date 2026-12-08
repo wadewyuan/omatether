@@ -25,7 +25,7 @@ optdepends=(
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Regenerate with updpkgsums after each tag.
-sha256sums=('72deca5e2e718523e85db2d662d79d016d44888918ad8c67e386d2725c7281d8')
+sha256sums=('cc1a95e9fb27e09b34eead983e3ae36f19d767f80c95e7579f77501f3b3208be')
 
 # Everything that needs the network happens here, so build() and check()
 # run offline, per the Arch Rust package guidelines.
