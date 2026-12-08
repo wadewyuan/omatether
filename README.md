@@ -6,9 +6,8 @@ agent installed on your machine (Claude Code, Codex, Pi, opencode, Grok or Copil
 in your working tree, and sends the answer back to whoever asked.
 
 The name comes from [Omarchy](https://omarchy.org), where it started, and it
-fits in there: it follows `omarchy default agent`, starts sessions where
-Omarchy's agents start, and can drive the extra agents Omarchy knows how to
-launch. None of that is required: on any other Linux, or on a Mac, it is
+fits in there: it follows `omarchy default agent` and starts sessions where
+Omarchy's agents start. None of that is required: on any other Linux, or on a Mac, it is
 simply skipped.
 
 This isn't a general chat assistant. What answers is *your* agent, with your
@@ -47,7 +46,7 @@ you want reachable, turn on *Prevent automatic sleeping when the display is
 off* (on power adapter) in System Settings → Battery → Options.
 
 You need at least one agent CLI on the machine (`claude`, `codex`, `pi`,
-`opencode`, `grok`, `copilot` or `agy`), plus `node` if you want iMessage and
+`crush`, `opencode`, `grok`, `copilot` or `agy`), plus `node` if you want iMessage and
 [Tailscale](https://tailscale.com) if you want MCP or the web page away from
 home.
 
@@ -101,14 +100,13 @@ message rather than being cut.
 | `/tasks` | List tasks. Tap one in Telegram, or reply with its number |
 | `/close [n ...\|all]` | Close the current subtask, numbered subtasks, or all subtasks |
 | `/cd <path>` | Change the working directory (starts a fresh session) |
-| `/agent <name>` | Switch agent: claude, codex, pi, opencode, copilot, omp, crush, grok, agy. Switching back resumes that agent's conversation |
+| `/agent <name>` | Switch agent: claude, codex, pi, crush, opencode, copilot, grok, agy. Switching back resumes that agent's conversation |
 | `/handoff <name> [what to do]` | Pass the task to another agent with what has happened so far, and start it working |
 | `/model [name]` | List models, or switch without losing the conversation |
 | `/effort [level]` | Show or change reasoning/thinking effort (`/effort default` to reset) |
 | `/status` | Agent, model (and effort), directory, and whether a turn is running |
 | `/log` | The last turn in full, with every tool call |
 | `/send <path>` | Send a file from this machine to the chat |
-| `/attach` | The ssh command to take over at a real terminal |
 | `/auto [on\|off]` | Whether tool calls run without asking. **On by default** |
 | `/allow`, `/deny <why>` | Answer a permission question |
 | `/help` | This list |
@@ -171,7 +169,6 @@ Only Claude, opencode, Copilot, Grok and Antigravity (`agy`) can be asked at all
 | `codex` | yes | no | yes |
 | `pi` | yes | no | yes |
 | `crush` | yes (text only, no tool lines) | no | yes |
-| omp (Omarchy only) | no | no | no |
 
 opencode, Copilot, Grok and Antigravity are driven over the
 [Agent Client Protocol](https://agentclientprotocol.com) (`opencode acp`,
@@ -185,17 +182,13 @@ along, and
 opencode treats a refusal as the end of the turn. Copilot needs `copilot login`
 run once on the machine first; Grok and agy need to be logged in the same way.
 
-> **Codex, Pi, crush and omp run their tools as they decide, and omatether
+> **Codex, Pi and crush run their tools as they decide, and omatether
 > cannot stop them.** Switching to one is one `/agent` away for anyone on the
 > allowlist. `/agent` says so when you switch.
 
 crush runs as `crush run`, one process per message. Its reply streams into the
 chat, but it reports no tool calls, so `/log` shows only its text. It needs a
 provider set up in crush first (run `crush` once).
-
-omp runs in a tmux session through Omarchy's `omarchy-agent`, so it's only
-offered where Omarchy is installed. Its replies appear in that terminal rather
-than in the chat; `/attach` gives you the command to open it.
 
 ## Your own chat page (web)
 

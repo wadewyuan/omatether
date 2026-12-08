@@ -34,8 +34,6 @@ pub enum Command {
     Model(ModelRequest),
     /// Read or change the reasoning/thinking effort level.
     Effort(EffortRequest),
-    /// Get the line to type to take over at a real terminal.
-    Attach,
     /// Hand a file on this machine to the chat.
     Send(String),
     /// Report agent, directory, session and whether a turn is running.
@@ -127,7 +125,6 @@ pub fn parse(text: &str) -> Command {
             "default" | "reset" | "auto" => EffortRequest::Reset,
             _ => EffortRequest::Set(rest.to_string()),
         }),
-        "/attach" => Command::Attach,
         "/send" => Command::Send(rest.to_string()),
         "/log" => Command::Log,
         "/auto" | "/yolo" => Command::Auto(match rest.to_ascii_lowercase().as_str() {
@@ -160,7 +157,6 @@ omatether — your coding agent, over chat
                far and start it working — for when one hits its usage limit
 /model [name]  which model the agent runs (/model default to undo)
 /effort [lvl]  reasoning effort level (/effort default to undo)
-/attach        how to take over at a real terminal
 /send <path>   have the bridge send you a file it made
 /status        agent, model, directory, session, whether a turn is running
 /log           the last turn in full, every tool call included
@@ -189,10 +185,7 @@ Not every agent can be gated at all, even with /auto off:
   claude, opencode, grok, copilot, agy
                can ask you before commands, edits and deletes
   codex        approves its own tools inside a sandbox
-  pi, crush    run and approve their own tools
-  omp (on Omarchy only)
-               runs detached with its own auto-approve flags, unsandboxed,
-               and nothing here can stop a tool call";
+  pi, crush    run and approve their own tools";
 
 #[cfg(test)]
 mod tests {
@@ -222,9 +215,8 @@ mod tests {
     }
 
     #[test]
-    fn agent_and_attach_are_omatether_commands() {
+    fn agent_and_log_are_omatether_commands() {
         assert_eq!(parse("/agent codex"), Command::Agent("codex".into()));
-        assert_eq!(parse("/attach"), Command::Attach);
         assert_eq!(parse("/log"), Command::Log);
         assert_eq!(parse("/agent"), Command::Agent(String::new()));
         assert_eq!(
@@ -256,15 +248,9 @@ mod tests {
         for name in crate::agent::gating_agents() {
             assert!(names.contains(&name), "help omits {name}, which can ask");
         }
-        for name in ["codex", "pi", "crush", "omp"] {
+        for name in ["codex", "pi", "crush"] {
             assert!(!names.contains(&name), "{name} cannot ask");
         }
-        let detached = HELP
-            .lines()
-            .find(|line| line.contains("on Omarchy only"))
-            .expect("help names the detached tier");
-        assert!(detached.contains("omp") && !detached.contains("crush"));
-        assert!(!detached.contains("grok"));
     }
 
     #[test]
@@ -330,8 +316,8 @@ mod tests {
         // The gate is the one safety feature this product has. A tier without
         // it has to say so somewhere a person reads before switching, not only
         // in the reply to /agent after they already have.
-        assert!(HELP.contains("unsandboxed"), "the tmux tier's terms");
         assert!(HELP.contains("sandbox"), "codex's terms");
+        assert!(HELP.contains("pi, crush"), "and the two with no sandbox");
     }
 
     #[test]

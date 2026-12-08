@@ -2373,7 +2373,6 @@ Available models:
         assert_eq!(Profile::for_agent("grok"), Some(Profile::Grok));
         assert_eq!(Profile::for_agent("agy"), Some(Profile::Agy));
         assert_eq!(Profile::for_agent("crush"), None);
-        assert_eq!(Profile::for_agent("omp"), None);
     }
 
     #[test]

@@ -15,7 +15,7 @@ license=('MIT')
 options=('!debug')
 provides=('omatether')
 conflicts=('omatether')
-depends=('gcc-libs' 'glibc' 'systemd' 'tmux')
+depends=('gcc-libs' 'glibc' 'systemd')
 optdepends=(
   'nodejs: iMessage channel via Photon (Telegram-only installs do not need it)'
   'claude-code: Claude agent backend'

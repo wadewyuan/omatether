@@ -25,7 +25,6 @@ mod sendfile;
 mod setup;
 mod skill;
 mod store;
-mod tmux;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -1111,7 +1110,6 @@ async fn repl(
         session_id,
         model,
         effort,
-        label: "repl".to_string(),
         brief: None,
         env: Vec::new(),
     })
@@ -1386,9 +1384,8 @@ async fn handle_input(
                 command::ModelRequest::Report => {
                     // What the agent volunteered; codex and pi volunteer
                     // nothing, so ask their CLI instead, the same way serve
-                    // does. The error is the answer: the tmux tier takes no
-                    // model at all, and claude's list comes with the session
-                    // the repl always has.
+                    // does. Claude's list comes with the session the repl
+                    // always has.
                     let mut current = session.current_model();
                     let offered = session.models();
                     let offered = if offered.is_empty() {
@@ -1476,7 +1473,6 @@ async fn handle_input(
         | command::Command::Cd(_)
         | command::Command::Agent(_)
         | command::Command::Handoff { .. }
-        | command::Command::Attach
         | command::Command::Task(_)
         | command::Command::Tasks
         | command::Command::Close(_)

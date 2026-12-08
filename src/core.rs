@@ -302,7 +302,7 @@ impl Core {
     ) -> Self {
         let (agent_tx, agent_rx) = mpsc::channel(256);
         let (model_probe_tx, model_probe_rx) = mpsc::unbounded_channel();
-        // Pay for the lookup now, not inside the first /attach.
+        // Pay for the lookup now, not inside the first message that needs it.
         hostname();
         let journal = Journal::new(state_dir.join("journal"));
         Self {
@@ -827,7 +827,6 @@ impl Core {
             Command::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await?,
             Command::Model(want) => self.on_model(key, want).await?,
             Command::Effort(want) => self.on_effort(key, want).await?,
-            Command::Attach => self.on_attach(key).await?,
             Command::Send(path) => self.on_send(key, &path).await?,
             Command::Log => self.on_log(key)?,
             Command::Auto(want) => self.on_auto(key, want).await?,
@@ -1024,7 +1023,7 @@ impl Core {
         self.store.put(&state)?;
         self.labeled.insert(chat, false);
 
-        if agent::takes_model(&state.agent) {
+        {
             let defaults = self.resolve_defaults(&platform, &state).await;
             let mut dirty = false;
             if let Some(model) = defaults.model {
@@ -1155,7 +1154,7 @@ impl Core {
     async fn on_status(&mut self, key: &ThreadKey) -> Result<()> {
         let mut state = self.state(key)?;
 
-        if (state.model.is_none() || state.effort.is_none()) && agent::takes_model(&state.agent) {
+        if state.model.is_none() || state.effort.is_none() {
             let defaults = self.resolve_defaults(key, &state).await;
             let mut dirty = false;
             if state.model.is_none() && defaults.model.is_some() {
@@ -1685,7 +1684,7 @@ impl Core {
         state.requested_effort = parked.as_ref().and_then(|p| p.requested_effort.clone());
         self.store.put(&state)?;
 
-        if (state.model.is_none() || state.effort.is_none()) && agent::takes_model(&state.agent) {
+        if state.model.is_none() || state.effort.is_none() {
             let defaults = self.resolve_defaults(key, &state).await;
             let mut dirty = false;
             if state.model.is_none() && defaults.model.is_some() {
@@ -1774,15 +1773,6 @@ impl Core {
             ModelRequest::Set(name) => Some(name),
         };
 
-        if !agent::takes_model(&state.agent) {
-            return Ok(Err(format!(
-                "{} runs through omarchy-agent, which takes no model. Set it in \
-                 {}'s own config, or /attach and change it there. /agent claude, \
-                 codex, pi, opencode or copilot for one that can be told from here.",
-                state.agent, state.agent
-            )));
-        }
-
         // Tell the session, when one is up. This is also the only place a name
         // is checked: Claude Code answers a bad one with a reason, while
         // `--model` at spawn takes anything and fails a turn later instead.
@@ -1865,15 +1855,6 @@ impl Core {
             }
             EffortRequest::Set(level) => Some(level),
         };
-
-        if !agent::takes_effort(&state.agent) {
-            return Ok(Err(format!(
-                "{} runs through omarchy-agent, which takes no effort level. \
-                 /agent claude, codex, pi, opencode, grok or agy for one that can \
-                 be told from here.",
-                state.agent
-            )));
-        }
 
         // For long-lived sessions (Claude, ACP) in live mode, prewarm so the
         // agent validates and applies the effort level immediately rather than
@@ -1983,14 +1964,6 @@ impl Core {
         key: &ThreadKey,
         mut state: crate::store::ThreadState,
     ) -> Result<()> {
-        if !agent::takes_effort(&state.agent) {
-            let note = format!(
-                "{} runs through omarchy-agent, which takes no effort level.",
-                state.agent
-            );
-            return self.say(key, &note);
-        }
-
         if !self.threads.contains_key(key)
             && matches!(self.model_probe, ModelProbe::Live)
             && agent::supports_session_prewarm(&state.agent)
@@ -2133,20 +2106,6 @@ impl Core {
         key: &ThreadKey,
         mut state: crate::store::ThreadState,
     ) -> Result<()> {
-        if !agent::takes_model(&state.agent) {
-            let mut note = format_model_header(
-                &state.agent,
-                state.model.as_deref(),
-                state.requested_model.as_deref(),
-                state.effort.as_deref().or(state.requested_effort.as_deref()),
-            );
-            note.push_str(
-                "\n\nThis one launches through omarchy-agent, which takes no \
-                 model, so /model cannot change it from here.",
-            );
-            return self.say(key, &note);
-        }
-
         // Agents whose CLIs have no standalone model-list command (Claude Code,
         // Copilot) report both their current model and full catalog during the
         // session handshake (no prompt / no token spend). Prewarm the live
@@ -2317,21 +2276,6 @@ impl Core {
         Ok(())
     }
 
-    async fn on_attach(&mut self, key: &ThreadKey) -> Result<()> {
-        let state = self.state(key)?;
-        let session = crate::tmux::session_name(&key.to_string());
-        let host = hostname();
-
-        let note = format!(
-            "Take over at a terminal:\n\n  ssh {host} -t tmux attach -t {session}\n\n\
-             That session exists only for detached agents ({}). For {} the \
-             conversation lives in the agent's own store — resume it with its session id: {}",
-            "omp",
-            state.agent,
-            state.session_id.as_deref().unwrap_or("(none yet)")
-        );
-        self.say(key, &note)
-    }
 
     /// A button tap. Unlike `/allow` typed as text, this names the question it
     /// was asked under, because the buttons under an old question stay tappable
@@ -3483,8 +3427,7 @@ impl Core {
         if !can_send {
             return self.say(
                 key,
-                "This chat cannot carry a file. /attach gets you to the machine, \
-                 where you can open it yourself.",
+                "This chat cannot carry a file — open it on the machine itself.",
             );
         }
         if written.trim().is_empty() {
@@ -4079,12 +4022,6 @@ impl Core {
 
             Op::ModelReport => {
                 let state = self.state(key)?;
-                if !agent::takes_model(&state.agent) {
-                    return Ok(Reply::err(format!(
-                        "{} runs through omarchy-agent, which takes no model",
-                        state.agent
-                    )));
-                }
                 let (mut active_model, mut active_effort, mut offered) = match self.threads.get(key)
                 {
                     Some(thread) => (
@@ -4140,12 +4077,6 @@ impl Core {
 
             Op::Model { name } => {
                 let state = self.state(key)?;
-                if !agent::takes_model(&state.agent) {
-                    return Ok(Reply::err(format!(
-                        "{} runs through omarchy-agent, which takes no model",
-                        state.agent
-                    )));
-                }
                 let want = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     None => ModelRequest::Reset,
                     Some(s)
@@ -4191,12 +4122,6 @@ impl Core {
 
             Op::EffortReport => {
                 let state = self.state(key)?;
-                if !agent::takes_effort(&state.agent) {
-                    return Ok(Reply::err(format!(
-                        "{} runs through omarchy-agent, which takes no effort level",
-                        state.agent
-                    )));
-                }
                 let (mut active_model, mut active_effort, mut offered) = match self.threads.get(key)
                 {
                     Some(thread) => (
@@ -4252,12 +4177,6 @@ impl Core {
 
             Op::Effort { level } => {
                 let state = self.state(key)?;
-                if !agent::takes_effort(&state.agent) {
-                    return Ok(Reply::err(format!(
-                        "{} runs through omarchy-agent, which takes no effort level",
-                        state.agent
-                    )));
-                }
                 let want = match level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     None => EffortRequest::Reset,
                     Some(s)
@@ -4414,7 +4333,6 @@ impl Core {
             // pinning itself to whatever it happened to default to once.
             model: state.requested_model.clone(),
             effort: state.requested_effort.clone(),
-            label: key.to_string(),
             brief,
             env,
         })
@@ -4551,8 +4469,8 @@ fn key_from_stored(platform: &ThreadKey, stored: &str) -> ThreadKey {
 ///
 /// A path rather than the bytes, because every agent here is a CLI with
 /// filesystem tools and a path is the one thing all of them understand — claude
-/// opens an image with `Read`, codex and pi read files, and the detached tier
-/// gets this string as argv. It is also why nothing about this is per-agent.
+/// opens an image with `Read`, and codex, pi and the rest read files. It is
+/// also why nothing about this is per-agent.
 ///
 /// Files that failed to arrive are named too, with the reason. The person
 /// attached them; an answer that never mentions them reads as a reply to a
@@ -4718,11 +4636,6 @@ fn switch_warning(name: &str) -> String {
         // command away from an agent that approves its own — that difference
         // has to be visible at the moment it changes, not discovered when a
         // prompt never arrives.
-        Some(agent::Backend::Tmux) => "\n\nNo Allow/Deny on this tier: it runs with its own \
-             auto-approve flags, unsandboxed, and nothing here can stop a tool call. It \
-             has no structured output either, so nothing streams back — /attach to take \
-             over at a terminal."
-            .into(),
         // Claude and the ACP agents are gated, so nothing to warn about.
         _ => String::new(),
     }
@@ -4822,7 +4735,7 @@ fn question_token() -> String {
 /// `/etc/hostname` where there is one; macOS has none, and there `uname -n`
 /// answers (`name.local`, which resolves on the LAN). Worked out once and
 /// kept: it is asked for on the core's task, where a process spawn per
-/// `/attach` is exactly the kind of wait that must not happen — so
+/// message is exactly the kind of wait that must not happen — so
 /// [`Core::new`] asks first, before any message is being handled.
 pub fn hostname() -> String {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -6343,10 +6256,10 @@ mod tests {
     #[test]
     fn an_ungatable_agent_says_so_whichever_way_the_switch_is_set() {
         // "gate on" would be a promise nothing is keeping: codex, pi and the
-        // tmux tier approve their own tools no matter what /auto says.
+        // crush approve their own tools no matter what /auto says.
         assert!(approvals("claude", false).contains("ask"));
         assert!(!approvals("claude", true).contains("cannot"));
-        for agent in ["codex", "pi", "crush", "omp"] {
+        for agent in ["codex", "pi", "crush"] {
             assert!(
                 approvals(agent, false).contains("cannot be gated"),
                 "{agent}"
@@ -6661,32 +6574,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_agent_with_nowhere_to_put_a_model_says_so() {
-        // The detached tier launches through omarchy-agent, which takes no
-        // model. Remembering one would mean promising a switch that never
-        // happens.
-        let dir = std::env::temp_dir().join(format!("sb-model5-{}", std::process::id()));
-        let channel = CountingChannel::write_only();
-        let key = fake_key();
-        let mut core = core_with(channel.clone(), &dir);
-
-        // Set directly rather than through /agent, which refuses the tier on
-        // a machine without Omarchy's launcher — this is about /model.
-        let mut state = core.state(&key).unwrap();
-        state.agent = "omp".into();
-        core.store.put(&state).unwrap();
-        core.on_model(&key, ModelRequest::Set("gpt-5".into()))
-            .await
-            .unwrap();
-        settle().await;
-
-        assert_eq!(core.state(&key).unwrap().requested_model, None);
-        let sent = channel.sent.lock().unwrap().clone();
-        let last = sent.last().unwrap();
-        assert!(last.contains("omarchy-agent"), "why not: {last}");
-        assert!(last.contains("/attach"), "and what to do instead: {last}");
-    }
 
     #[tokio::test]
     async fn asking_for_nothing_reports_what_is_running_and_what_is_on_offer() {

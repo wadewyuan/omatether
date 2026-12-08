@@ -15,8 +15,8 @@ install=omatether.install
 # objects that rust-lld silently drops at the final link — the binary then
 # fails with undefined sqlite3_* symbols. Rust PKGBUILDs turn it off.
 options=('!lto')
-# systemd: the bridge runs as a user service. tmux: the detached agent tier.
-depends=('gcc-libs' 'glibc' 'systemd' 'tmux')
+# systemd: the bridge runs as a user service.
+depends=('gcc-libs' 'glibc' 'systemd')
 makedepends=('cargo' 'nodejs' 'npm')
 optdepends=(
   'nodejs: iMessage channel via Photon (Telegram-only installs do not need it)'

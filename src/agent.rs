@@ -131,33 +131,23 @@ pub enum Backend {
     /// The Agent Client Protocol over one long-lived process: streaming,
     /// gated, and a model that can be changed mid-conversation.
     Acp,
-    /// A detached tmux session, launched through Omarchy's `omarchy-agent`.
-    /// No streaming and no gating, and only where Omarchy is installed — see
-    /// [`available`].
-    Tmux,
 }
 
 /// Every agent omatether knows how to drive, and how.
 ///
-/// The list mirrors `omarchy-default-agent` so that on Omarchy `/agent <name>`
-/// accepts whatever the desktop accepts. Off Omarchy the [`Backend::Tmux`]
-/// rows are known but not [`available`]: their launcher is Omarchy's.
+/// Every one is driven through a structured mode of its own CLI, so every
+/// one replies in the chat. omp, which Omarchy also offers, has none we
+/// drive, and is left out rather than launched with no way to answer.
 pub const AGENTS: &[(&str, Backend)] = &[
     ("claude", Backend::Claude),
     ("codex", Backend::Codex),
     ("pi", Backend::Pi),
-    ("omp", Backend::Tmux),
     ("opencode", Backend::Acp),
     ("crush", Backend::Crush),
     ("grok", Backend::Acp),
     ("copilot", Backend::Acp),
     ("agy", Backend::Acp),
 ];
-
-/// The launcher the detached tier execs. Omarchy's, not ours: it holds each
-/// agent's own "don't stop to ask" flags, and a second copy of those here
-/// would be the wrong thing to own.
-pub const OMARCHY_AGENT: &str = "omarchy-agent";
 
 /// Whether `name` is an executable file in a `$PATH` directory.
 pub fn on_path(name: &str) -> bool {
@@ -166,21 +156,13 @@ pub fn on_path(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether this machine can run `name` at all, as far as omatether can tell
-/// before trying.
+/// Whether omatether knows how to drive `name`.
 ///
-/// Only the detached tier is checked: its launcher is part of Omarchy, so on
-/// any other machine those agents would fail at every spawn. The others are
-/// left to fail at the spawn with their own "is it on PATH?" — they are
-/// installed one at a time and checking each here would hide which one is
-/// missing behind a shorter list. Checked per call, not once, so installing
-/// Omarchy's launcher needs no restart.
+/// Not whether its CLI is installed: an agent that is missing fails at the
+/// spawn with its own "is it on PATH?", which names the one that is missing
+/// rather than hiding it behind a shorter list.
 pub fn available(name: &str) -> bool {
-    match backend_for(name) {
-        Some(Backend::Tmux) => on_path(OMARCHY_AGENT),
-        Some(_) => true,
-        None => false,
-    }
+    backend_for(name).is_some()
 }
 
 /// The agents [`available`] on this machine, in [`AGENTS`] order.
@@ -198,11 +180,6 @@ pub fn unavailable_reason(name: &str) -> Option<String> {
     match backend_for(name) {
         None => Some(format!(
             "unknown agent '{name}' — try one of: {}",
-            available_agents().join(", ")
-        )),
-        Some(Backend::Tmux) if !on_path(OMARCHY_AGENT) => Some(format!(
-            "{name} launches through {OMARCHY_AGENT}, which is part of Omarchy and \
-             is not installed here — try one of: {}",
             available_agents().join(", ")
         )),
         Some(_) => None,
@@ -241,7 +218,6 @@ pub fn default_agent() -> String {
 fn first_installed(installed: impl Fn(&str) -> bool) -> Option<&'static str> {
     AGENTS
         .iter()
-        .filter(|(_, backend)| *backend != Backend::Tmux)
         .map(|(name, _)| *name)
         .find(|name| installed(name))
 }
@@ -275,44 +251,18 @@ pub struct SpawnConfig {
     pub model: Option<String>,
     /// The effort level `/effort` asked for, or `None` to let the agent choose.
     pub effort: Option<String>,
-    /// Label for a detached tmux session, so it can be found again.
-    pub label: String,
     /// Said to the agent on top of its own system prompt: where its replies
     /// are read, and what reaches the reader. `None` for the repl, which is a
     /// terminal and needs no telling.
     ///
     /// Each adapter puts it where its CLI keeps instructions rather than in
     /// the prompt, so it is not part of the transcript and cannot be
-    /// compacted away. The detached tier ignores it: that agent's replies are
-    /// read at the terminal `/attach` names, not in the chat.
+    /// compacted away.
     pub brief: Option<String>,
     /// Extra environment for the agent's process. The core sets
     /// `OMATETHER_THREAD` and `OMATETHER_CTL` here, which is how `omatether
     /// task …` run by the agent reaches the thread that ran it.
     pub env: Vec<(String, String)>,
-}
-
-/// Whether this agent can be told which model to run at all.
-///
-/// The detached tier cannot: it launches through Omarchy's `omarchy-agent`, which takes
-/// `--inline`, `--pick` and `--prompt`, rejects anything else, and holds each
-/// agent's own auto-approve spelling. Passing a model would mean either
-/// changing Omarchy or copying that table in here, and a stale copy of the
-/// flags that decide whether an agent stops to ask is the wrong thing to own.
-pub fn takes_model(agent: &str) -> bool {
-    matches!(
-        backend_for(agent),
-        Some(Backend::Claude)
-            | Some(Backend::Codex)
-            | Some(Backend::Pi)
-            | Some(Backend::Crush)
-            | Some(Backend::Acp)
-    )
-}
-
-/// Whether this agent can be told a reasoning/thinking effort level at all.
-pub fn takes_effort(agent: &str) -> bool {
-    takes_model(agent)
 }
 
 /// Whether this agent's tool calls can be put to a person — the static answer
@@ -404,7 +354,6 @@ pub async fn probe_models(
             }
             None => bail!("{agent} has no ACP profile"),
         },
-        Some(Backend::Tmux) => bail!("{agent} runs through omarchy-agent, which takes no model"),
         None => bail!("unknown agent '{agent}'"),
     }
 }
@@ -445,7 +394,7 @@ pub async fn probe_defaults(
             }
             None => ActiveDefaults::default(),
         },
-        Some(Backend::Tmux) | None => ActiveDefaults::default(),
+        None => ActiveDefaults::default(),
     }
 }
 
@@ -458,8 +407,8 @@ pub async fn list_models(agent: &str, cwd: &Path) -> Result<Vec<String>> {
 
 /// Start an agent, whichever backend drives it.
 pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receiver<AgentEvent>)> {
-    // A thread may have been switched to a detached agent on a machine that
-    // has since lost Omarchy, or the database moved: say why, not "not found".
+    // A thread saved under an agent that is no longer driven (omp, once):
+    // say which ones are, not "not found".
     if let Some(reason) = unavailable_reason(&config.agent) {
         bail!("{reason}");
     }
@@ -546,15 +495,6 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
             Ok((Box::new(session), events))
         }
 
-        Backend::Tmux => {
-            let (session, events) = crate::tmux::TmuxSession::new(crate::tmux::Config {
-                agent: canonical_name(&config.agent).unwrap_or("claude"),
-                cwd: config.cwd,
-                label: config.label,
-                env: config.env,
-            });
-            Ok((Box::new(session), events))
-        }
     }
 }
 
@@ -563,56 +503,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_omarchy_agent_has_a_backend() {
+    fn every_omarchy_agent_but_omp_has_a_backend() {
         // From `omarchy default agent`'s list, minus gemini: Google refuses
         // the Gemini CLI to individual accounts now ("no longer supported for
         // Gemini Code Assist for individuals", gemini 0.68.0 over ACP), and
-        // Omarchy itself maps the name to Antigravity.
+        // Omarchy itself maps the name to Antigravity. And minus omp, which
+        // has no structured mode driven here, so nothing could reply.
         for name in [
-            "pi", "omp", "opencode", "claude", "codex", "crush", "grok", "copilot", "agy",
+            "pi", "opencode", "claude", "codex", "crush", "grok", "copilot", "agy",
         ] {
             assert!(backend_for(name).is_some(), "{name} has no backend");
+            assert!(available(name), "{name}");
+            assert!(unavailable_reason(name).is_none(), "{name}");
         }
+        assert_eq!(available_agents().len(), AGENTS.len());
     }
 
     #[test]
     fn unknown_agents_are_rejected() {
-        assert!(backend_for("emacs").is_none());
-        assert!(!available("emacs"));
-        assert!(unavailable_reason("emacs")
-            .unwrap()
-            .contains("unknown agent"));
+        // omp included: a thread saved under it before it was dropped is
+        // told what to use instead.
+        for name in ["emacs", "omp"] {
+            assert!(backend_for(name).is_none());
+            assert!(!available(name));
+            let why = unavailable_reason(name).unwrap();
+            assert!(why.contains("unknown agent") && why.contains("claude"), "{why}");
+        }
     }
 
     #[test]
-    fn the_detached_tier_is_offered_only_where_its_launcher_is() {
-        // Whatever this machine has, the answer has to agree with it: the
-        // tier is there exactly when omarchy-agent is, and nothing else is
-        // ever held back.
-        let omarchy = on_path(OMARCHY_AGENT);
-        for name in ["omp"] {
-            assert_eq!(available(name), omarchy, "{name}");
-            match unavailable_reason(name) {
-                Some(why) => {
-                    assert!(!omarchy);
-                    assert!(why.contains("Omarchy"), "say why, not 'unknown': {why}");
-                }
-                None => assert!(omarchy),
-            }
-        }
-        for name in [
-            "claude", "codex", "pi", "crush", "opencode", "grok", "copilot", "agy",
-        ] {
-            assert!(available(name), "{name}");
-            assert!(unavailable_reason(name).is_none(), "{name}");
-        }
-        let listed = available_agents();
-        assert!(listed.contains(&"claude"));
-        assert_eq!(listed.contains(&"omp"), omarchy);
-    }
-
-    #[test]
-    fn the_fallback_default_is_an_installed_agent_we_drive_ourselves() {
+    fn the_fallback_default_is_an_installed_agent() {
         assert_eq!(first_installed(|_| true), Some("claude"));
         assert_eq!(
             first_installed(|name| name == "codex" || name == "pi"),
@@ -620,29 +540,8 @@ mod tests {
         );
         assert_eq!(first_installed(|name| name == "copilot"), Some("copilot"));
         assert_eq!(first_installed(|name| name == "grok"), Some("grok"));
-        // A detached agent's CLI being installed is not enough: without
-        // Omarchy's launcher it cannot be started, and with it the Omarchy
-        // default has already answered.
         assert_eq!(first_installed(|name| name == "omp"), None);
         assert_eq!(first_installed(|_| false), None);
-    }
-
-    #[test]
-    fn only_the_agents_omatether_spawns_itself_can_be_told_a_model() {
-        // The ones with a command line of our own making. The detached tier
-        // runs through omarchy-agent, which has nowhere to put one.
-        for name in [
-            "claude", "codex", "pi", "crush", "opencode", "grok", "copilot", "agy",
-        ] {
-            assert!(takes_model(name), "{name} takes a model");
-            assert!(takes_effort(name), "{name} takes an effort level");
-        }
-        for name in ["omp"] {
-            assert!(!takes_model(name), "{name} has no way to be told one");
-            assert!(!takes_effort(name), "{name} has no way to be told one");
-        }
-        assert!(!takes_model("emacs"));
-        assert!(!takes_effort("emacs"));
     }
 
     #[tokio::test]
@@ -654,7 +553,6 @@ mod tests {
             session_id: None,
             model: None,
             effort: None,
-            label: "t".into(),
             brief: None,
             env: Vec::new(),
         };
@@ -671,8 +569,6 @@ mod tests {
             e.to_string().contains("live session"),
             "the claude answer has to say how to get a list: {e}"
         );
-        let e = list_models("omp", &dir).await.unwrap_err();
-        assert!(e.to_string().contains("omarchy-agent"), "{e}");
         assert!(list_models("emacs", &dir).await.is_err());
     }
 
@@ -690,14 +586,13 @@ mod tests {
         for name in gating_agents() {
             assert!(gates(name), "{name}");
         }
-        for name in ["codex", "pi", "omp", "crush", "emacs"] {
+        for name in ["codex", "pi", "crush", "emacs"] {
             assert!(!gates(name), "{name}");
         }
         // codex exec's only approval mode is automatic; pi -p runs its tools
         // as it decides on them. Neither has a callback to route to a human.
         assert_eq!(backend_for("codex"), Some(Backend::Codex));
         assert_eq!(backend_for("pi"), Some(Backend::Pi));
-        assert_eq!(backend_for("omp"), Some(Backend::Tmux));
         // crush run approves its own tools, --normal included.
         assert_eq!(backend_for("crush"), Some(Backend::Crush));
     }

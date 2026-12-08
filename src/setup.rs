@@ -103,10 +103,9 @@ pub async fn run() -> Result<()> {
 fn check_dependencies() {
     println!("Checking what this machine has:");
 
-    let omarchy = on_path(agent::OMARCHY_AGENT);
+    let omarchy = on_path("omarchy-default-agent");
     let found: Vec<&str> = agent::AGENTS
         .iter()
-        .filter(|(_, backend)| *backend != agent::Backend::Tmux)
         .map(|(name, _)| *name)
         .filter(|name| on_path(name))
         .collect();
@@ -118,16 +117,6 @@ fn check_dependencies() {
         }
     } else {
         println!("  ✓ agents: {}", found.join(", "));
-    }
-
-    // The detached tier is Omarchy's launcher run under tmux, so off Omarchy
-    // there is nothing to report and nothing to install for it.
-    if omarchy {
-        if on_path("tmux") {
-            println!("  ✓ tmux (detached agent through omarchy-agent: omp)");
-        } else {
-            println!("  · tmux missing — the detached agents need it: omarchy-pkg-add tmux");
-        }
     }
 
     if on_path("node") {

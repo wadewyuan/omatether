@@ -128,8 +128,7 @@ ones codex keeps out of its own picker and are left off) and `pi
 --list-models` (a table; `provider/model` is the name `--model` takes —
 the very command pi's "Model … not found" error points at). Both CLIs
 print the mise activation line to *stdout* first, which is why the parsers
-find the payload rather than assume line one. The detached tier still
-answers "takes no model", which is the honest answer there.
+find the payload rather than assume line one.
 
 **Claude Code exports session-identity env vars to its children**
 (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_SESSION`, …). A
@@ -226,8 +225,8 @@ it being an obvious guess.
 
 `crush run`, one process per turn, verified against crush 0.105 with a local
 OpenAI-compatible provider (no cloud key was set up for crush on this machine).
-It used to sit on the tmux tier, which from a phone meant a launch with no
-reply. **stdout is the reply and nothing else**, plain markdown, streamed by
+It used to sit on the tmux tier (now removed), which from a phone meant a
+launch with no reply. **stdout is the reply and nothing else**, plain markdown, streamed by
 line. There is no JSON mode, so no tool events: `/log` and the handoff journal
 see crush's prose only. Everything else comes off `-v` on stderr. `Created
 session for non-interactive run session_id=<uuid>` (or `Continuing …` on
@@ -402,58 +401,29 @@ chat thread, and the brief through this adapter's spawn — the repl passes no
 brief, so `_meta.rules` on that path is what `cargo test -- --ignored
 live_brief` checks.
 
-## Detached tier (omp)
+## No tmux tier (removed 2026-12-08)
 
-`omarchy-agent --inline` execs the agent directly instead of opening a terminal
-window, so it runs under tmux with no compositor. That is the whole trick. No
-structured output means no streaming and no gating, and the code says so to the
-user rather than pretending — in `/agent`'s reply, in `/help` and in the
-README, because "no gate" is a security property and inferring it from "does
-not stream" is not reasonable to ask of anyone.
-
-A second prompt to a live session goes in via `send-keys` rather than starting
-a new one. **It must be `send-keys -l -- <text>`**, with the newline sent
-separately. Without `-l`, tmux reads key *names*: a message of exactly `C-c` is
-not typed but pressed, which interrupts the agent it was meant for — the probe
-that found this killed its own test session, because `cat` took the SIGINT and
-the pane closed. `Enter`, `Space` and `BSpace` are the same trap. Without `--`,
-a message starting with `-` is parsed as flags. Verified against tmux 3.7c.
-
-The `new-session` path is fine as it is: tmux passes the prompt to
-`omarchy-agent` as argv with no shell in between, so `foo; rm -rf ~` stays a
-string. Verified, not assumed.
-
-**The tier exists only where Omarchy does.** omatether is not an Omarchy-only
-tool any more, and `omarchy-agent` is Omarchy's, so `agent::available` hides
-omp from `/agent`'s list and from the default-agent choice when it
-is not on `PATH`, and a spawn of one (a thread switched before Omarchy went
-away) fails saying so rather than "not found". Checked per call, like `~/Work`.
-Do not fix this by building their command lines here — see the next paragraph.
-Grok and crush used to sit on this tier and now do not: grok is the ACP
-profile `grok agent --no-leader stdio`, crush is `crush run` (above). A
-structured mode of the agent's own is the route off this tier for omp too,
-and the only one — a second copy of its flags is the wrong thing to own. From
-a phone this tier is launch-and-forget (no reply, no gate, typing blind into a
-TUI), so it should not grow.
-
-**No model can be passed through this tier.** `omarchy-agent` takes `--inline`,
-`--pick` and `--prompt`, exits on anything else, and holds each agent's own
-spelling of "don't stop to ask". Getting a model in would mean either changing
-Omarchy or building these command lines here — and a stale second copy of the
-flags that decide whether an agent pauses for permission is the wrong thing to
-own. `agent::takes_model` is false for the tier and `/model` says why.
+omp and crush used to run through `omarchy-agent --inline` in a detached tmux
+session. It was removed because from a phone it was launch-and-forget. The
+chat got a `tmux attach` line and never a reply. Nothing could gate it, since
+`omarchy-agent` applies each agent's own auto-approve flags. A follow-up was
+typed blind into a TUI that might be showing a menu or a y/n prompt, and
+`/model`, `/effort` and the handoff journal had nothing to work with. crush
+moved to `crush run` (above). omp has no adapter: a thread saved under it gets
+"unknown agent" at its next spawn. **The rule that came out of it: an agent is
+added only through a structured mode of its own CLI, one that can answer in
+the chat.** If a terminal tier ever comes back, the hard-won detail was that
+`send-keys` needs `-l --` (without `-l` a message of `C-c` interrupts the agent
+instead of being typed). It is in git history with `src/tmux.rs`.
 
 ## Omarchy is optional
 
 The project started on Omarchy and keeps the name, but nothing requires it.
-Three things key off it, all by detection, never by a flag: the default agent
+Two things key off it, both by detection, never by a flag: the default agent
 (`OMATETHER_AGENT`, then `omarchy-default-agent`, then the first installed CLI
-of the agents we drive ourselves — `agent::default_agent`), the detached tier
-(below), and `/new`'s `~/Work`, which is simply absent on most other machines,
-and then `/new` keeps the thread where it was. `cargo test` is green with
-Omarchy off `PATH` as well as on it; note that Omarchy installs
-`omarchy-agent` into `/usr/bin` too, so take *both* off `PATH` (an `env -i`
-with a scratch bin dir) to check the off-Omarchy branch.
+of the agents we drive — `agent::default_agent`), and `/new`'s `~/Work`, which
+is simply absent on most other machines, and then `/new` keeps the thread
+where it was. `cargo test` is green with Omarchy off `PATH` as well as on it.
 
 ## macOS
 
@@ -877,9 +847,8 @@ writes the bytes under `$XDG_STATE_HOME/omatether/in/<thread>/` and
 `core::compose` appends one `[attachment: name — /path (mime, size)]` line per
 file after the person's words. That is the only reason this works across eight
 agents at once: every one of them is a CLI with filesystem tools, so a path is
-the single representation claude, codex, pi *and* the tmux tier can all act on.
-Base64 up a vision API would have been per-agent work eight times over, and
-would have skipped the detached tier entirely. Seam B never learned about it —
+the single representation every one of them can act on. Base64 up a vision
+API would have been per-agent work eight times over. Seam B never learned about it —
 `Agent::prompt` still takes a `&str`.
 
 **The download happens after the allowlist, on both channels, and that shapes
@@ -1034,8 +1003,8 @@ worst kind of bug to find.
   it at moments when no agent process exists, so `threads.model` holds whatever
   the last `AgentEvent::Ready` reported. Two consequences: a `Ready` with
   `model: None` means "this adapter does not report one" and must not erase
-  what claude already told us (codex, pi and the tmux tier all send `None`
-  today), and `/agent` swaps it for the new agent's own parked one (or none),
+  what claude already told us (codex sends `None` today, and crush sends
+  only what `/model` asked for), and `/agent` swaps it for the new agent's own parked one (or none),
   because claude's model under codex's name is a confident lie. Unknown prints
   as unknown.
 - **`threads.model` and `threads.requested_model` are different facts, and
@@ -1135,8 +1104,8 @@ worst kind of bug to find.
   which channel it is: only a channel that cannot edit gets the "only your
   final message arrives" clause, because elsewhere the narration streams in
   and saying otherwise would change how the agent writes, for no reason. The
-  repl passes `None` and the tmux tier ignores it (it is read at a
-  terminal). Grok gets it as `_meta.rules` on `session/new` (see the ACP
+  repl passes `None`. Crush gets it as a context file (see the Crush
+  section). Grok gets it as `_meta.rules` on `session/new` (see the ACP
   section). Verified: claude (sonnet) obeys it with a clean env, haiku
   obeyed a weaker wording less reliably; codex 0.154 accepts the key under
   `--strict-config`, which rejects an unknown one; pi 0.85 accepts the flag,
@@ -1204,9 +1173,7 @@ spawn gets `OMATETHER_THREAD` (the key as `Display` spells it) and
 `OMATETHER_CTL` (the socket of the `serve` that spawned it, so a scratch
 `--state` instance is never asked by mistake). **A key cannot be parsed back
 from its spelling** — `mcp:a:b` is chat `a` topic `b` or chat `a:b` — so the
-core resolves it from `spawned`, the keys it has started an agent for. A
-detached-tier agent that outlives a restart is therefore refused until its
-thread spawns again.
+core resolves it from `spawned`, the keys it has started an agent for.
 
 **A switch asked for mid-turn waits for the turn to end** (`deferred`, run
 from the `TurnEnd` branch of `on_agent_event`). The agent asking is in the
@@ -1346,10 +1313,6 @@ exclusive, so for as long as the second one runs the two steal each other's
 messages and some arrive nowhere. Check `systemctl --user is-active omatether`
 first, and use the repl — which touches no channel — for anything that does not
 specifically need one.
-
-To exercise the detached tier without launching a real agent, put a stub
-`omarchy-agent` earlier on `PATH` and point `TMUX_TMPDIR` at a scratch
-directory so the test server is isolated from your own tmux.
 
 `omatether photon-setup --phone +…` is a live, idempotent check of the Photon
 credentials, registration and assigned line.

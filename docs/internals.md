@@ -11,7 +11,8 @@ channel adapters  →  core  →  agent adapters
    telegram            │         claude   (one long-lived stream-json process)
    photon ── node      │         codex    (one process per turn)
      sidecar         seam A      pi       (one process per turn)
-                     seam B      tmux     (the detached tier)
+                     seam B      crush    (one process per turn)
+                                 acp      (opencode, copilot, grok, agy)
 ```
 
 Both seams are Rust traits: `Channel` (`src/channel/mod.rs`) and `Agent`
@@ -50,7 +51,7 @@ else's.
 | `src/codex.rs` | `codex exec --json`, `resume` for continuity. |
 | `src/pi.rs` | `pi -p --mode json`, `--session` for continuity. |
 | `src/acp.rs` | Agent Client Protocol: opencode, copilot and grok, one process each. |
-| `src/tmux.rs` | The detached tier, for agents with no structured output. |
+| `src/crush.rs` | `crush run`, `--session` for continuity. |
 | `src/channel/mod.rs` | Seam A: the trait every channel implements. |
 | `src/channel/telegram.rs` | Bot API client and the long-poll loop. |
 | `src/channel/markup.rs` | Markdown → the HTML subset Telegram parses. |
@@ -161,8 +162,6 @@ Checked against the real tool or service rather than inferred:
 - **Telegram**, in daily use, and **Photon/iMessage** end to end.
 - **The Claude adapter**, including the gate blocking a tool call and a
   denial's reason reaching the model.
-- **The detached tier**: a real tmux session, the exact `omarchy-agent
-  --inline --prompt …` invocation, and a second prompt via `send-keys`.
 - **The Codex adapter's lifecycle** up to the model call.
 - **The store migration**, on a live database.
 

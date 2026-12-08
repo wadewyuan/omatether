@@ -2,11 +2,10 @@
 //!
 //! The whole of the attachment design is here in one sentence: **the bytes go
 //! to a file and the agent is told the path.** Every agent this bridge drives
-//! is a CLI with filesystem tools — claude reads an image through `Read`, codex
-//! and pi read files too, and the detached tier gets the prompt as argv — so a
-//! path in the prompt is the one representation all nine understand. Sending
-//! base64 up a vision API would be nine separate pieces of work and would skip
-//! the tmux tier entirely.
+//! is a CLI with filesystem tools — claude reads an image through `Read`, and
+//! codex, pi and the rest read files too — so a path in the prompt is the one
+//! representation all of them understand. Sending base64 up a vision API would
+//! be a separate piece of work per agent.
 //!
 //! Files land under the state directory rather than in the thread's working
 //! directory. A screenshot dropped into a git checkout shows up in `git status`
