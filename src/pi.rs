@@ -141,9 +141,6 @@ impl Agent for PiSession {
         false
     }
 
-    fn streams(&self) -> bool {
-        true
-    }
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)

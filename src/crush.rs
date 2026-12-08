@@ -133,9 +133,6 @@ impl Agent for CrushSession {
         false
     }
 
-    fn streams(&self) -> bool {
-        true
-    }
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)

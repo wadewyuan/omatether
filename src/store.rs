@@ -17,8 +17,8 @@ pub struct ThreadState {
     /// The agent's handle for this conversation, so a restart resumes rather
     /// than starting cold.
     ///
-    /// A string rather than a UUID because the two agents disagree about who
-    /// owns it: Claude accepts one we choose, Codex assigns its own and reports
+    /// A string rather than a UUID because agents disagree about who owns it:
+    /// Claude accepts one we choose, most others assign their own and report
     /// it back. Whoever decides, it round-trips through here.
     pub session_id: Option<String>,
     pub cwd: String,

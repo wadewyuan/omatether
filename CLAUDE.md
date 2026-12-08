@@ -845,10 +845,10 @@ app (iOS 16.4+), never in Safari itself.
 **A file becomes a path in the prompt, not an upload.** `src/channel/inbox.rs`
 writes the bytes under `$XDG_STATE_HOME/omatether/in/<thread>/` and
 `core::compose` appends one `[attachment: name — /path (mime, size)]` line per
-file after the person's words. That is the only reason this works across eight
-agents at once: every one of them is a CLI with filesystem tools, so a path is
+file after the person's words. That is the only reason this works across every
+agent at once: every one of them is a CLI with filesystem tools, so a path is
 the single representation every one of them can act on. Base64 up a vision
-API would have been per-agent work eight times over. Seam B never learned about it —
+API would have been separate work for each agent. Seam B never learned about it —
 `Agent::prompt` still takes a `&str`.
 
 **The download happens after the allowlist, on both channels, and that shapes
@@ -895,7 +895,7 @@ to text the line.
 **The agent asks in text, and the core decides.** A `[send-file: /path — caption]`
 line is lifted out of the prose by the renderer and drained once
 (`take_files`), so a turn re-composed on every flush cannot send twice. It is
-text rather than a tool because that is the one thing all eight agents can do,
+text rather than a tool because that is the one thing every agent can do,
 the same reason an inbound file is a path. `/send <path>` goes through the same
 check, `sendfile::resolve`, and the brief only offers the marker when
 `can_send_files` is true.
@@ -958,10 +958,11 @@ worst kind of bug to find.
 
 ## Invariants worth preserving
 
-- **Capabilities, not names.** The core branches on `Channel::can_edit`,
-  `Agent::streams` and `Agent::gates_tools`, never on which channel or agent it
-  is talking to. Both seams grew a capability the moment a second
-  implementation arrived; expect the third to do it again.
+- **Capabilities, not names.** The core branches on `Channel::can_edit` and
+  `Agent::gates_tools`, never on which channel or agent it is talking to. Both
+  seams grew a capability the moment a second implementation arrived; expect
+  the third to do it again. And drop one when nothing differs on it any more:
+  `Agent::streams` went with the tmux tier, the only agent that did not.
 - **Parse loosely at the edges, strictly inside.** Adapter frames are
   `serde_json::Value`; unrecognized ones become `AgentEvent::Unknown` and are
   never dropped. Agent wire formats are unversioned and will move. This is what
@@ -1128,7 +1129,7 @@ That keeps it small, and it means the handoff prompt has to send the new agent
 to `git status`/`git diff`. This is not the "second source of truth" that
 `store.rs` refuses: nothing resumes from it, and it is never read back by
 omatether except to cut a handoff file. Reading each agent's own store was
-the alternative: eight parsers of unversioned private formats, for the same
+the alternative: one parser per agent, of unversioned private formats, for the same
 reason inbound files are paths.
 
 The handoff file goes into the thread's **inbox** (`in/<thread>/`) through
@@ -1166,7 +1167,7 @@ real possibility.
 
 **An agent asks for a task or a handoff by running `omatether task …`.** Skills
 are only instructions; something has to carry the request back, and a shell
-command is the one thing all eight agents can run and get an answer from.
+command is the one thing every agent can run and get an answer from.
 `serve` binds `ctl.sock` beside `state.db` (0600, directory 0700) and
 `src/control.rs` passes each line of JSON to the core's select loop. Every
 spawn gets `OMATETHER_THREAD` (the key as `Display` spells it) and

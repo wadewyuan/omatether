@@ -28,8 +28,7 @@ claude, codex and pi keep hand-written adapters for their own JSON, which
 reach further into those CLIs than ACP wrappers would.
 
 The core never asks which channel or agent it is talking to. It branches on
-capabilities instead — `Channel::can_edit`, `Agent::streams`,
-`Agent::gates_tools` — and every channel call goes through a per-thread
+capabilities instead — `Channel::can_edit`, `Agent::gates_tools` — and every channel call goes through a per-thread
 outbox (`src/outbox.rs`), so a rate-limited chat waits on its own and no one
 else's.
 
@@ -137,7 +136,7 @@ Deliberately the simplest option in each case; revisit when something hurts.
 | One send, several messages | Held ~600ms and joined | iMessage splits a captioned photo in two; Telegram splits an album per photo. |
 | Restart with a turn in flight | Kill the child, resume the conversation | The turn is lost; the conversation is not. |
 | Long output | Paged into further messages | Never cut, never a file to read over ssh from a phone. |
-| Files sent in chat | A path in the prompt | Every agent here has filesystem tools; one representation serves all nine. |
+| Files sent in chat | A path in the prompt | Every agent here has filesystem tools; one representation serves them all. |
 | Whether tools ask at all | No, by default (`/auto off` per thread) | A gate on every `Bash` from a phone becomes a tap-Allow reflex. |
 | Which tools ask, with the gate on | `Bash`/`Write`/`Edit`/`NotebookEdit` | A prompt per file read trains you to tap Allow without reading it. |
 | `/cd` on a live thread | Starts a fresh session | `cwd` is fixed when the agent process starts. |

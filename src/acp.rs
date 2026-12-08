@@ -1347,9 +1347,6 @@ impl Agent for AcpSession {
         true
     }
 
-    fn streams(&self) -> bool {
-        true
-    }
 
     fn is_busy(&self) -> bool {
         self.shared.busy.load(Ordering::SeqCst)

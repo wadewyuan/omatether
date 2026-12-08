@@ -34,9 +34,6 @@ pub trait Agent: Send {
     /// someone switches to it from a chat thread.
     fn gates_tools(&self) -> bool;
 
-    /// Whether replies arrive progressively or all at once at the end.
-    fn streams(&self) -> bool;
-
     /// Send a prompt to the agent.
     ///
     /// Errors if a turn is already running. One turn at a time per session is

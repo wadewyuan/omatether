@@ -162,13 +162,13 @@ buttons; on iMessage you reply `/allow` or `/deny`.
 
 Only Claude, opencode, Copilot, Grok and Antigravity (`agy`) can be asked at all:
 
-| Agent | Streams replies | Can ask before a tool call | Model choice |
-|---|---|---|---|
-| `claude` | yes | **yes** | yes |
-| `opencode`, `copilot`, `grok`, `agy` | yes | **yes** | yes |
-| `codex` | yes | no | yes |
-| `pi` | yes | no | yes |
-| `crush` | yes (text only, no tool lines) | no | yes |
+| Agent | Can ask before a tool call |
+|---|---|
+| `claude`, `opencode`, `copilot`, `grok`, `agy` | **yes** |
+| `codex` | no (approves inside its sandbox) |
+| `pi`, `crush` | no |
+
+Every agent streams its reply and takes `/model` and `/effort`.
 
 opencode, Copilot, Grok and Antigravity are driven over the
 [Agent Client Protocol](https://agentclientprotocol.com) (`opencode acp`,

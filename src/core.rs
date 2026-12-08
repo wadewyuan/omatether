@@ -1740,8 +1740,8 @@ impl Core {
     /// The one switch here that keeps the conversation. `/cd` and `/agent`
     /// start a fresh session because a directory is fixed when a process
     /// starts and a transcript cannot move between agents; a model is neither.
-    /// Claude Code changes it on the live session, and the two agents that run
-    /// a process per turn simply pass a different flag to the next one.
+    /// A long-lived session (Claude Code, ACP) changes it in place, and an
+    /// agent that runs a process per turn passes a different flag to the next.
     async fn on_model(&mut self, key: &ThreadKey, want: ModelRequest) -> Result<()> {
         let state = self.state(key)?;
         if matches!(want, ModelRequest::Report) {
@@ -3185,11 +3185,9 @@ impl Core {
 
         let text = match self.threads.get(key) {
             Some(thread) => {
-                // Two reasons to hold a turn back until it is done: a channel
-                // that cannot rewrite a message, and an agent that produces
-                // nothing worth showing until the end. Either makes a mid-turn
-                // flush a wasted message.
-                let deliver_whole = !can_edit || !thread.session.streams();
+                // A channel that cannot rewrite a message gets the turn once,
+                // when it is done: a mid-turn flush there is a wasted message.
+                let deliver_whole = !can_edit;
                 if deliver_whole && !thread.renderer.is_finished() {
                     return;
                 }
@@ -5691,9 +5689,6 @@ mod tests {
             "stub"
         }
         fn gates_tools(&self) -> bool {
-            true
-        }
-        fn streams(&self) -> bool {
             true
         }
         fn is_busy(&self) -> bool {
