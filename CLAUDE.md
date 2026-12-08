@@ -146,6 +146,15 @@ on the first turn and reports it back through `AgentEvent::Ready`, which is why
 `ThreadState::session_id` is an `Option<String>` the agent fills in rather than
 a UUID we choose.
 
+**`codex exec` refuses any directory that is not a git repo, trusted or
+not**, with `Not inside a trusted directory and --skip-git-repo-check was not
+specified.` on stderr, and exits before a turn. Trust is a TUI thing: on 0.174
+neither a `[projects."<dir>"] trust_level = "trusted"` entry nor `exec --trust`
+got past it outside a repo, so "it works in my terminal" proves nothing. Every
+turn passes `--skip-git-repo-check` (both `exec` and `exec resume` take it). An
+early exit now quotes codex's last stderr line in the chat instead of only
+"codex exited without completing the turn".
+
 **Codex cannot gate tools.** `--approve-for-me` is the only non-interactive
 approval mode and reviews automatically inside a workspace-write sandbox. There
 is no callback for a human, so `gates_tools()` is false and `/agent codex` says

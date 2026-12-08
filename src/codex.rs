@@ -156,6 +156,7 @@ impl Agent for CodexSession {
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled = Some(cancelled.clone());
 
+        let stderr = tokio::spawn(log_stderr(stderr));
         tokio::spawn(read_events(
             stdout,
             self.events.clone(),
@@ -164,8 +165,8 @@ impl Agent for CodexSession {
             self.thread_id.clone(),
             self.child.clone(),
             resume.is_none(),
+            stderr,
         ));
-        tokio::spawn(log_stderr(stderr));
 
         Ok(())
     }
@@ -221,6 +222,7 @@ async fn read_events(
     thread_id: Arc<Mutex<Option<String>>>,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
     announce_ready: bool,
+    stderr: tokio::task::JoinHandle<Option<String>>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
     let mut ended = false;
@@ -271,10 +273,17 @@ async fn read_events(
     // means it died rather than finished — say so instead of leaving the chat
     // waiting forever.
     if !ended {
+        // stdout has closed, so the process is exiting and stderr closes with
+        // it; the cap only guards against a grandchild holding the pipe open.
+        let last = tokio::time::timeout(Duration::from_secs(2), stderr)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
         let _ = tx
             .send(AgentEvent::TurnEnd {
                 ok: false,
-                detail: Some("codex exited without completing the turn".into()),
+                detail: Some(exit_detail(last.as_deref())),
             })
             .await;
     }
@@ -545,6 +554,13 @@ fn exec_args(
         args.push("resume".into());
         args.push(id.into());
     }
+    // `codex exec` runs only inside a git repo without this: it refuses
+    // anything else with "Not inside a trusted directory", and a trusted
+    // directory does not count. Trust is honored by the interactive TUI, not
+    // by `exec`. On 0.174, neither a `[projects."<dir>"] trust_level =
+    // "trusted"` entry nor `exec --trust` got past it outside a repo. Both
+    // `exec` and `exec resume` take the flag.
+    args.push("--skip-git-repo-check".into());
     if let Some(effort) = effort {
         args.push("-c".into());
         args.push(reasoning_effort_override(effort));
@@ -779,10 +795,28 @@ fn item_events(item: &Value) -> Vec<AgentEvent> {
     }
 }
 
-async fn log_stderr(stderr: tokio::process::ChildStderr) {
+/// Logs codex's stderr and returns its last non-empty line: when codex exits
+/// before a turn, that line is the reason ("Not inside a trusted directory …"),
+/// and the chat should quote it rather than point at a log.
+async fn log_stderr(stderr: tokio::process::ChildStderr) -> Option<String> {
     let mut lines = BufReader::new(stderr).lines();
+    let mut last = None;
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::codex", "{line}");
+        if !line.trim().is_empty() {
+            last = Some(line);
+        }
+    }
+    last
+}
+
+fn exit_detail(last_stderr: Option<&str>) -> String {
+    match last_stderr.map(str::trim) {
+        Some(reason) => {
+            let reason: String = reason.chars().take(500).collect();
+            format!("codex exited without completing the turn: {reason}")
+        }
+        None => "codex exited without completing the turn".into(),
     }
 }
 
@@ -815,6 +849,25 @@ mod tests {
         let args = exec_args(None, None, None, None, "hi");
         assert!(!args.iter().any(|arg| arg == "resume"));
         assert!(args.starts_with(&["--approve-for-me".into(), "exec".into()]));
+    }
+
+    #[test]
+    fn every_turn_runs_outside_a_git_repo() {
+        for resume in [None, Some("thread-1")] {
+            let args = exec_args(resume, None, None, None, "hi");
+            let at = |flag: &str| args.iter().position(|arg| arg == flag).unwrap();
+            assert!(at("exec") < at("--skip-git-repo-check"));
+            assert!(at("--skip-git-repo-check") < at("--"));
+        }
+    }
+
+    #[test]
+    fn an_early_exit_quotes_codex() {
+        assert_eq!(
+            exit_detail(Some("Not inside a trusted directory and --skip-git-repo-check was not specified.")),
+            "codex exited without completing the turn: Not inside a trusted directory and --skip-git-repo-check was not specified."
+        );
+        assert_eq!(exit_detail(None), "codex exited without completing the turn");
     }
 
     #[test]
