@@ -17,9 +17,11 @@ back to the chat.
 
 ### What it does
 
-You start a task at your desk, walk away, and keep going from your phone.
-It isn't a new chatbot. What answers is **your own agent**, with your
+Away from your desk, your computer keeps working for you: message it from
+your phone and your agent gets the job done there. It isn't a new chatbot. What answers is **your own agent**, with your
 projects, your settings and your tools, running on your own computer.
+Chats from your phone are their own conversations: a session you started in
+a terminal doesn't show up there, but the agent works on the same files.
 
 ### What you can do with it
 
