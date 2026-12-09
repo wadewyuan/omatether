@@ -1,6 +1,6 @@
 # omatether internals
 
-How it is built, for whoever changes it. Using it is in the [README](../README.md);
+How it is built, for whoever changes it. Using it is in the [README](../README.md) and the [guide](guide.md);
 the hard-won facts about each agent and channel — the ones that cost real
 time to find — are in [CLAUDE.md](../CLAUDE.md).
 

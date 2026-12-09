@@ -1,499 +1,177 @@
 # omatether
 
-Your coding agent, over chat. Text it from your phone on Telegram or iMessage,
-or let another AI agent on your tailnet hand it work over MCP. It runs a coding
-agent installed on your machine (Claude Code, Codex, Pi, opencode, Grok or Copilot)
-in your working tree, and sends the answer back to whoever asked.
+**Text your coding agent from your phone.**
 
-The name comes from [Omarchy](https://omarchy.org), where it started, and it
-fits in there: it follows `omarchy default agent` and starts sessions where
-Omarchy's agents start. None of that is required: on any other Linux, or on a Mac, it is
-simply skipped.
+omatether runs on your computer and connects the coding agent you already use
+(Claude Code, Codex, Copilot and others) to a chat on your phone. You send a
+message, the agent works on your machine, in your files, and the answer comes
+back to the chat.
 
-This isn't a general chat assistant. What answers is *your* agent, with your
-`CLAUDE.md`, your MCP servers and your files.
+- [For people](#for-people): what it does and how to start
+- [For AI agents](#for-ai-agents): facts and commands, if an agent is reading this repo
+- [The full guide](docs/guide.md): every option, command and setting
 
-Four channels, all optional, all running the same sessions and commands:
+---
 
-| Channel | Who uses it | How it reaches this machine |
-|---|---|---|
-| Telegram | You, from your phone | Polled from here; opens no port |
-| iMessage | You, from your phone | Via [Photon](https://app.photon.codes/); helper on localhost |
-| Web | You, from any browser on your LAN or tailnet | HTTPS served from here, off until turned on, each device paired |
-| MCP | Other AI agents on your tailnet | HTTP on this machine's Tailscale address only, API key required |
+## For people
 
-## Install
+### What it does
 
-On Linux (x86_64) or macOS, the install script fetches the prebuilt binary
-from the latest [release](https://github.com/wadewyuan/omatether/releases),
-checks its checksum, and puts it in `~/.local/bin`:
+Away from your desk, your computer keeps working for you: message it from
+your phone and your agent gets the job done there. It isn't a new chatbot. What answers is **your own agent**, with your
+projects, your settings and your tools, running on your own computer.
+Chats from your phone are their own conversations: a session you started in
+a terminal doesn't show up there, but the agent works on the same files.
+
+### What you can do with it
+
+- **Chat from anywhere.** Use Telegram, iMessage, or omatether's own private
+  chat page in your phone's browser. On Telegram and the chat page, replies
+  show up as the agent writes them.
+- **Just say what you want.** No commands to learn. Tell the agent "switch
+  to sonnet", "think harder", "hand this to codex" or "start this as a
+  separate task", and it does it for you. Switching agents, models or effort,
+  handing off and managing tasks all work this way.
+- **Use the agent you like.** Works with Claude Code, Codex, Copilot,
+  opencode, Grok, Pi, crush and Antigravity, each with its own models. Switch
+  any time, mid-conversation.
+- **Keep going when one runs out.** If an agent hits its usage limit, say
+  "hand this to codex" (or type `/handoff codex`). The task, with everything
+  done so far, goes to the other agent, which carries on where it stopped.
+- **Run several tasks at once.** `/task` starts another one alongside the
+  first, and `/tasks` lets you jump between them.
+- **Send and get files.** Send a photo or a file and the agent can use it.
+  Ask for a file back and it arrives in the chat.
+- **Let your other AI agents use it.** An agent on another of your machines
+  can hand work to this one (over MCP on your Tailscale network).
+
+### Is it safe?
+
+- **Only you can use it.** It answers only your Telegram account, your phone
+  number or devices you've paired, and ignores everyone else.
+- **It opens no ports by default.** The chat page and the AI-agent access
+  stay off until you turn them on, and even then only your home network or
+  your Tailscale network can reach them.
+- **Heads-up: the agent doesn't ask before acting.** By default it runs
+  commands and edits files without asking you first. Asking from a phone
+  every time quickly turns into tapping "Allow" without reading. Type
+  `/auto off` if you want to approve each step. (Codex, Pi and crush can't
+  be made to ask.)
+
+### Get started
+
+You need Linux or a Mac, and at least one coding agent already installed.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wadewyuan/omatether/main/install.sh | sh
 omatether setup
 ```
 
-Run the same line again to upgrade. `OMATETHER_VERSION=0.2.0` picks a release
-and `PREFIX=/usr/local` another location. If you'd rather not pipe to `sh`,
-download the tarball for your platform from the release page yourself: the
-binary and `photon-sidecar/` go side by side.
+On a Mac you can use Homebrew instead: `brew install wadewyuan/tap/omatether`.
 
-On macOS you can use Homebrew instead (new, and less travelled than Linux, so
-reports are welcome):
+`omatether setup` walks you through connecting Telegram (or iMessage, or the
+chat page) and starts omatether in the background. Then send your bot a
+message. On Windows, see the [WSL note](docs/guide.md#install).
 
-```bash
-brew install wadewyuan/tap/omatether
-omatether setup
-```
+### Handy commands
 
-On Arch, `contrib/PKGBUILD` (from source) and `contrib/PKGBUILD.bin`
-(prebuilt) build with `makepkg -si`; they are not on the AUR yet.
+Type these in the chat:
 
-Windows has no native build. Under WSL2 the Linux install script should
-work, but this is untested: setup needs systemd, so turn it on first by
-putting
+- `/new`: start fresh
+- `/stop`: stop what the agent is doing
+- `/agent codex`: switch agents
+- `/handoff claude`: give the task to another agent, with its history
+- `/task`: start a second task, `/tasks` to list them
+- `/status`: which agent, model and folder you're on
+- `/help`: the full list
 
-```ini
-[boot]
-systemd=true
-```
+Most of these you can also just ask for in plain words. `/new`, `/stop` and
+approving the agent's actions stay as commands, so they're always yours.
+Anything that isn't a command goes straight to the agent.
 
-in `/etc/wsl.conf` and running `wsl --shutdown` from Windows. The agents
-have to be installed inside WSL too. The bot is only reachable while WSL is
-running, so it goes quiet when Windows sleeps or WSL shuts down.
+### Learn more
 
-Anywhere else, build it with `cargo install --locked --path .` from a checkout and run
-`omatether setup`. It runs as a systemd user service on Linux and a
-LaunchAgent on macOS. A Mac that is asleep can't answer, so if it's a laptop
-you want reachable, turn on *Prevent automatic sleeping when the display is
-off* (on power adapter) in System Settings → Battery → Options.
+The [full guide](docs/guide.md) covers
+[setup in detail](docs/guide.md#setup),
+[every command](docs/guide.md#using-it),
+[the chat page](docs/guide.md#your-own-chat-page-web),
+[access for other agents](docs/guide.md#other-agents-on-your-tailnet-mcp),
+[checking on it](docs/guide.md#running-it) and
+[uninstalling](docs/guide.md#uninstall).
 
-You need at least one agent CLI on the machine (`claude`, `codex`, `pi`,
-`crush`, `opencode`, `grok`, `copilot` or `agy`), plus `node` if you want iMessage and
-[Tailscale](https://tailscale.com) if you want MCP or the web page away from
-home.
+The name comes from [Omarchy](https://omarchy.org), where it started. It fits
+in there, but works on any Linux or Mac.
 
-The agent a new thread starts on is `OMATETHER_AGENT` if you set it, else
-`omarchy default agent` on Omarchy, else the first of those CLIs that is
-installed. `/agent` switches it per thread, and `/handoff` passes a task to
-another agent mid-way (see below).
+---
 
-## Setup
+## For AI agents
 
-`omatether setup` walks you through it. It checks each credential the moment
-you paste it, writes `~/.config/omatether/env` (mode 600), then starts the
-service (systemd on Linux, launchd on macOS) and confirms it stayed up. Running it again is safe: anything already
-configured is kept.
+Facts for an agent reading this repository. Details are in
+[docs/guide.md](docs/guide.md); how it's built is in
+[docs/internals.md](docs/internals.md) and [CLAUDE.md](CLAUDE.md).
 
-**Telegram.** Create a **new** bot with [@BotFather](https://t.me/BotFather)
-and paste its token. Don't reuse a bot another program uses: only one program
-can read a bot's messages, and two would steal each other's. Setup then asks
-you to message the bot once, and takes your user id from that message.
+**What it is.** A Rust daemon (`omatether serve`) that bridges chat channels
+(Telegram, iMessage via Photon, a built-in HTTPS web page, MCP over
+Tailscale) to agent CLIs on the same machine: `claude`, `codex`, `pi`,
+`crush`, `opencode`, `grok`, `copilot`, `agy`. Each chat thread is a session
+with its own agent, working directory and conversation. It runs as a systemd
+user service on Linux and a LaunchAgent on macOS.
 
-**iMessage (optional).** Uses [Photon](https://app.photon.codes/), a hosted
-service, so no Mac is needed. Create a project there, and give setup its id,
-its secret and your phone number. Setup registers your number and prints the
-number you text. Each project gets its own line, so a new project means a new
-number to text.
+**Installing it for a user.**
 
-**Web page (optional).** omatether serves its own chat page that your phone
-opens directly; see [Your own chat page](#your-own-chat-page-web). Setup asks whether to
-turn it on, and whether to listen on the LAN (the default when Tailscale is
-not installed). You can skip Telegram and iMessage and use only this. Pair
-the phone afterwards with `omatether web pair phone`.
+- `curl -fsSL https://raw.githubusercontent.com/wadewyuan/omatether/main/install.sh | sh`
+  is non-interactive. It installs to `~/.local/bin` (`PREFIX` and
+  `OMATETHER_VERSION` override that). Supported: Linux x86_64, macOS arm64 and
+  x86_64. No native Windows build.
+- `omatether setup` is **interactive** and needs the human: a Telegram bot
+  token from @BotFather, then a message to the bot so setup learns their user
+  id. Have the user run it in a terminal. Don't pipe input into it.
+- The non-interactive alternative is writing `~/.config/omatether/env`
+  (mode 600) yourself and starting the service; see
+  [Manual setup](docs/guide.md#running-it).
 
-Only the Telegram user and phone number you give setup can use the bridge. A
-message from anyone else is ignored and never answered.
+**Files and service.**
 
-**MCP** is not part of `omatether setup`; it is off until you turn it on. See
-[Other agents on your tailnet](#other-agents-on-your-tailnet-mcp).
-
-## Using it
-
-Send a message and the agent works on it. On Telegram its reply builds up in
-place as it works. iMessage can't edit a sent message, so there you see typing
-dots, then the answer arrives whole. A long answer continues in the next
-message rather than being cut.
-
-| Command | Effect |
+| What | Where |
 |---|---|
-| `/new` | Stop all subtasks and start a fresh main session in `~/Work` (or `OMATETHER_WORK_DIR`) if it exists |
-| `/stop` | Interrupt the running turn (and clear queued messages) |
-| `/task [prompt]` | Start another task alongside this one (with no prompt, the next message starts it) |
-| `/tasks` | List tasks. Tap one in Telegram, or reply with its number |
-| `/close [n ...\|all]` | Close the current subtask, numbered subtasks, or all subtasks |
-| `/cd <path>` | Change the working directory (starts a fresh session) |
-| `/agent <name>` | Switch agent: claude, codex, pi, crush, opencode, copilot, grok, agy. Switching back resumes that agent's conversation |
-| `/handoff <name> [what to do]` | Pass the task to another agent with what has happened so far, and start it working |
-| `/model [name]` | List models, or switch without losing the conversation |
-| `/effort [level]` | Show or change reasoning/thinking effort (`/effort default` to reset) |
-| `/status` | Agent, model (and effort), directory, and whether a turn is running |
-| `/log` | The last turn in full, with every tool call |
-| `/send <path>` | Send a file from this machine to the chat |
-| `/auto [on\|off]` | Whether tool calls run without asking. **On by default** |
-| `/allow`, `/deny <why>` | Answer a permission question |
-| `/help` | This list |
-
-**Handing a task to another agent.** When an agent stops mid-task, often
-because it hit its usage limit, `/handoff codex` (or any other agent) moves
-the thread over and starts it at once. It gets a file of what this thread was
-asked and what the last agent said and ran, and is told to check the working
-tree before it touches anything. Add words to give it a different
-instruction: `/handoff pi finish the tests and commit`. When a turn fails on
-what looks like a limit, the chat suggests this itself. Each agent keeps its
-own conversation in the thread, so `/handoff claude` after the limit resets
-resumes claude where it was and tells it only what happened since. The
-record behind this is omatether's own, `$XDG_STATE_HOME/omatether/journal/`:
-requests, the agents' words, and which tools ran, but not their output.
-`/new` clears it.
-
-A chat can run more than one task. `/task <prompt>` starts one immediately, or `/task` then the next message starts another and names it from that message (`/task` again cancels). If a task is mid-turn when you send another message, you can queue it to run when the turn finishes, interrupt and send it immediately, or start a new subtask with it (via buttons on Telegram/Web, or by replying `1` / `2` / `3` on iMessage). The task you are in gets ordinary replies. `/tasks` lists them. `/close [n ...|all]` closes subtasks, and `/new` stops all subtasks and starts a completely fresh main session. Once there are two, every reply starts with its task's number and name, e.g. `[2] login timeout`. On iMessage, replying to a task's message (swipe it, or tap and hold, then Reply) sends your message to that task and switches to it — persisted across restarts.
-
-**Or just ask the agent.** "Spin this off as its own task", "switch to the
-other task", "work in `~/src/foo`", "switch to sonnet", "set effort to high", "give this to codex": the agent can do these itself with
-`omatether task new|list|switch|close`, `omatether cd`, `omatether agent list`, `omatether model`, `omatether effort`, `omatether
-handoff`, `omatether agent` and `omatether send`, which talk to the running
-service over a private socket. `send` reaches you right away, mid-turn or
-when a background job it started finishes, and only in the chat the agent is
-working for. Agents learn these from a skill that `omatether setup`
-installs into `~/.agents/skills` (read by every agent but Claude Code) and
-`~/.claude/skills`; `omatether skill install` does just that step. A new task started this way runs
-alongside, and the chat stays where it was. A handoff, agent switch, model/effort change or
-directory change waits for the agent's own turn to end, and `/stop` calls it
-off. Approving tool calls (`/auto`, `/allow`, `/deny`) and `/new` are not on
-offer: those stay with you.
-
-Anything else goes to the agent as typed, including its own slash commands,
-so `/review` works.
-
-**Photos and files** are saved to `~/.local/state/omatether/in/` and passed to
-the agent as a file path, with your caption as the prompt. The limit is 20 MB.
-Files are private to you and deleted after a week.
-
-**Files come back too.** Ask the agent for one, or type `/send <path>`. Only
-files in the thread's working directory, omatether's own inbox, or the temp
-directory are sent, up to 50 MB, and nothing hidden, so `~/.ssh` and `.env`
-stay put even when the agent is working in your home directory.
-
-## Agents, and what they may do without asking
-
-**Tool calls run without asking by default.** Asking about every command from
-a phone quickly turns into tapping Allow without reading, which only looks
-like review. Use `/auto off` in a thread to be asked before the agent runs a
-command, edits a file or deletes one. On Telegram you get Allow / Deny
-buttons; on iMessage you reply `/allow` or `/deny`.
-
-Only Claude, opencode, Copilot, Grok and Antigravity (`agy`) can be asked at all:
-
-| Agent | Can ask before a tool call |
-|---|---|
-| `claude`, `opencode`, `copilot`, `grok`, `agy` | **yes** |
-| `codex` | no (approves inside its sandbox) |
-| `pi`, `crush` | no |
-
-Every agent streams its reply and takes `/model` and `/effort`.
-
-opencode, Copilot, Grok and Antigravity are driven over the
-[Agent Client Protocol](https://agentclientprotocol.com) (`opencode acp`,
-`copilot --acp`, `grok agent --no-leader stdio`, `agy acp`). omatether turns opencode's
-asking on for every tool; a rule in opencode's own config that allows a tool
-still wins. Copilot asks the way it does in a terminal: commands it judges
-read-only, like `ls`, run without a question, and a command you told it to
-always allow stays allowed. Grok starts in ask mode, and agy in its default
-mode, so a file write is a question on both. `/deny <why>` refuses the call, but ACP has no way to pass the *why*
-along, and
-opencode treats a refusal as the end of the turn. Copilot needs `copilot login`
-run once on the machine first; Grok and agy need to be logged in the same way.
-
-> **Codex, Pi and crush run their tools as they decide, and omatether
-> cannot stop them.** Switching to one is one `/agent` away for anyone on the
-> allowlist. `/agent` says so when you switch.
-
-crush runs as `crush run`, one process per message. Its reply streams into the
-chat, but it reports no tool calls, so `/log` shows only its text. It needs a
-provider set up in crush first (run `crush` once).
-
-## Your own chat page (web)
-
-If you'd rather not go through Telegram or iMessage at all, omatether can
-serve its own chat page, and your phone talks to it directly: over your home
-Wi-Fi, or from anywhere over [Tailscale](https://tailscale.com). It streams
-like Telegram does, has Allow/Deny buttons, and sends files both ways. Add it
-to your home screen and it opens like an app.
-
-It is off until you turn it on, either in `omatether setup` or in
-`~/.config/omatether/env`:
-
-```
-OMATETHER_WEB=tailnet, lan, local   # any combination of tailnet, lan, local; unset is off
-# OMATETHER_WEB_PORT=8743           # the default
-```
-
-`local` serves on `https://localhost:8743` without pairing (whoever can reach
-loopback already has this machine); `tailnet` and `lan` require pairing once
-from your phone.
-
-Restart omatether, then pair your phone:
-
-```bash
-omatether web pair phone
-```
-
-That prints a link, a QR code and a one-time code good for 15 minutes. On the
-phone:
-
-1. **Trust omatether's certificate, once.** Open the `/ca.crt` link it
-   prints, carry on past the browser's warning (this is the one time you
-   will see it), and check the SHA-256 matches. On an iPhone, install it under
-   Settings › General › VPN & Device Management, then turn it on under
-   Settings › General › About › Certificate Trust Settings. On Android:
-   Settings › Security › Encryption & credentials › Install a certificate ›
-   CA certificate.
-2. **Open the pairing link** (or scan the QR code). The page pairs itself and
-   opens the chat.
-
-**On the LAN, a firewall may be in the way.** If the tailnet link works and
-the LAN one just times out, let the port through from your home network:
-
-- **Linux with ufw:** `sudo ufw allow from 192.168.1.0/24 to any port 8743 proto tcp`
-  (your own subnet; `ip -br addr` shows it). firewalld:
-  `sudo firewall-cmd --zone=home --add-port=8743/tcp --permanent && sudo firewall-cmd --reload`.
-- **macOS:** the firewall is off by default and rules are per app, not per
-  port. If it is on, add the `omatether` binary under System Settings ›
-  Network › Firewall › Options (a background service may never show the
-  usual "accept incoming connections?" prompt), and check it again after
-  `brew upgrade` replaces the binary.
-
-Tailscale traffic usually gets through without this, which is why the tailnet
-can work while the LAN does not.
-
-```bash
-omatether web list            # paired devices, and codes not used yet
-omatether web revoke phone    # unpair; an open page is cut off at once
-omatether web ca              # where the certificate is, and its fingerprint
-```
-
-How it is kept private:
-
-- **Always HTTPS, even on the LAN.** omatether makes its own certificate
-  authority on first use (`~/.config/omatether/web/`). It can only vouch for
-  private and Tailscale addresses and `.local`/`.ts.net` names, never a
-  public website, so trusting it on your phone trusts this bridge and
-  nothing else.
-- **Every device is paired.** A paired device holds a key that is made when
-  it pairs and never shown anywhere. Only its hash is kept here. With no
-  devices paired, nothing gets in.
-- **Only nearby addresses.** Connections from outside your LAN (when it is
-  on) and your tailnet are dropped before TLS.
-
-All your paired devices share one conversation. The page keeps the last 300
-messages, across restarts too (in `web-history.json` beside the state
-database, readable only by you). **Notifications:** tap 🔕 in the page's header to turn them on (on an
-iPhone, from the home-screen app; Safari itself cannot). You then get a
-notification when a reply finishes or a question is waiting, but only while
-no page is open in front of you. They travel through your phone maker's
-push service, encrypted so that only your phone can read them. The pairing code is a credential for 15
-minutes, so don't paste it into a chat you share.
-
-## Other agents on your tailnet (MCP)
-
-omatether can also be an [MCP](https://modelcontextprotocol.io) server, so an
-AI agent on another machine on your Tailscale network (a cloud agent's
-sandbox, a laptop, a CI runner) can hand tasks to the agents on this one and
-get the answers back. To the agents here it is just another channel: each
-caller gets sessions with their own conversation, directory and agent, the
-same commands work, and auto mode applies as it does everywhere.
-
-### Turn it on
-
-Add to `~/.config/omatether/env`, then restart the service
-(`systemctl --user restart omatether`, or on macOS
-`launchctl kickstart -k gui/$(id -u)/com.github.wadewyuan.omatether`):
-
-```
-OMATETHER_MCP=on
-# OMATETHER_MCP_PORT=8742                      # the default
-# OMATETHER_MCP_ALLOWED=laptop,ci-runner       # tailnet device or login names; unset = any
-```
-
-It listens on this machine's Tailscale addresses only, never on the LAN or
-localhost, and starts once Tailscale is up. Every caller has to get past
-three checks:
-
-1. **On your tailnet.** Anything else cannot even connect, and every request's
-   device is looked up with `tailscale whois`.
-2. **An API key.** Each agent gets its own, sent as
-   `Authorization: Bearer omt_...` (or `X-API-Key: omt_...`). No key, or no
-   keys made yet, means the request is refused.
-3. **Not a browser.** A request carrying an `Origin` header is refused, so a
-   web page open on one of your devices cannot reach in.
-
-### Give an agent a key
-
-Let the agent collect its key itself, so it is never shown anywhere else: not
-in your terminal, not in a chat, not to the agent you asked to set it up.
-
-```bash
-omatether mcp-key offer my-agent --node <its tailnet device>   # open 15 min; --minutes N
-```
-
-Then tell that agent to run, once:
-
-```bash
-curl -sS -X POST http://<this-machine>:8742/claim
-```
-
-and keep the output as a secret. The key is created at that moment and is in
-that response only. Only the named device can claim it (Tailscale says which
-device is connecting, not the request), only once, and only before the offer
-expires. `omatether mcp-key withdraw my-agent` cancels an offer.
-
-```bash
-omatether mcp-key list               # keys and open offers, by name
-omatether mcp-key revoke my-agent    # takes effect on the next request
-omatether mcp-key add my-agent       # prints a key here instead, once
-```
-
-Only a SHA-256 of each key is kept, in `~/.config/omatether/mcp-keys`. Use
-`add` only at a terminal you are sitting at: a key printed in a chat or a log
-is a key someone else can use.
-
-### Connect the agent
-
-The endpoint is `http://<this-machine>:8742/mcp`, Streamable HTTP. For Claude
-Code:
-
-```bash
-claude mcp add --transport http omatether http://<this-machine>:8742/mcp \
-  --header "Authorization: Bearer $OMATETHER_MCP_KEY"
-```
-
-Any MCP client that can send a header works the same way.
-
-### What it can do
-
-| Tool | Does |
-|---|---|
-| `run_task` | Send a prompt, and any files, to a session's agent and wait for its answer |
-| `get_result` | Keep waiting on a task that came back `running` |
-| `stop_task` | Interrupt the running task; the conversation is kept |
-| `session_command` | Any chat command: `/status`, `/new`, `/cd`, `/agent`, `/handoff`, `/model`, `/effort`, `/auto`, `/allow`, `/deny`, `/log`, `/send`, `/help` |
-| `list_sessions` | This key's sessions, and which are running |
-
-- **Sessions.** Named by the caller (`default` if not), one conversation each,
-  kept across restarts. They belong to a key, so two agents never share one.
-  Sessions run in parallel; a session runs one task at a time, and a second is
-  refused until the first finishes or is stopped. New sessions start in the
-  service's `--dir`; `/cd` moves them.
-- **Long tasks.** A call waits up to `wait_seconds` (default 45, at most 600)
-  and then returns `running`, so it stays inside the client's timeout. That
-  reply shows how far the agent has got (each tool call and what it has written
-  so far), so the caller can keep waiting with `get_result`, redirect it or
-  stop it. Only the final answer comes back when it finishes; the working is
-  in `/log`. Nothing is streamed.
-- **Files in.** `run_task` takes `files`: each a `name` and its contents as
-  base64 `data`, or plain `text`, up to 20 MB each. They land in the same
-  private inbox as a photo from your phone, deleted after a week, and the agent
-  gets their paths.
-- **Files out.** Whatever the agent hands over (or `/send <path>`) comes back
-  inline in the result, images as images, up to 20 MB, under the same rules as
-  on the chats: only from the working directory, the inbox or the temp
-  directory, and nothing hidden.
-- **The agent here knows who is asking.** It is told an AI agent is calling
-  and that only its final message is returned, so it writes that message to
-  stand on its own: what it did, the result, exact paths and values.
-
-> **Auto mode is on here too.** An agent holding a key can run commands on
-> this machine as you, without asking. `/auto off` in a session makes Claude
-> ask first, and the question comes back as the result for the caller to
-> answer with `/allow` or `/deny`. Give each agent its own key so one can be
-> revoked without the others, and use `OMATETHER_MCP_ALLOWED` or your tailnet
-> ACLs to narrow which devices may connect at all.
-
-## Running it
-
-```bash
-systemctl --user status omatether
-journalctl --user -fu omatether
-```
-
-On macOS:
-
-```bash
-launchctl print gui/$(id -u)/com.github.wadewyuan.omatether | grep state
-tail -f ~/Library/Logs/omatether.log
-```
-
-launchd doesn't rotate that log; truncate it if it ever gets large
-(`: > ~/Library/Logs/omatether.log`).
-
-It opens no ports unless you turn on MCP or the web page: MCP only on the
-tailnet, the web page on the tailnet and, if you ask, the LAN (which may need
-a firewall rule; see the web section).
-Telegram is polled from this machine, and the iMessage helper listens on
-localhost only. Every MCP request is logged with the key and device it came
-from (`journalctl --user -u omatether | grep mcp`, or `grep mcp` the log
-file on macOS). On macOS the Tailscale app's own CLI is used if `tailscale`
-isn't on `PATH`.
-
-**Manual setup**, if you'd rather not use `omatether setup`: write
-`~/.config/omatether/env` with mode 600:
-
-```
-OMATETHER_TELEGRAM_TOKEN=123456:AA...
-OMATETHER_TELEGRAM_ALLOWED_USERS=<your numeric telegram id>
-
-OMATETHER_PHOTON_PROJECT_ID=...
-OMATETHER_PHOTON_PROJECT_SECRET=...
-OMATETHER_PHOTON_ALLOWED_USERS=<your phone, e.g. +15551234567>
-
-OMATETHER_MCP=on
-
-OMATETHER_WEB=tailnet, lan, local
-
-# OMATETHER_AGENT=codex          # the agent new threads start on
-# OMATETHER_WORK_DIR=~/src       # where /new starts; default ~/Work
-```
-
-Any one channel is enough; leave out the ones you don't use.
-
-`serve` reads this file itself, so it works the same from a terminal, from
-systemd and from launchd; anything already set in the environment wins over
-it. Then `systemctl --user enable --now omatether`. A source build runs
-`omatether setup` the same way. It writes a unit (or LaunchAgent) for the
-binary you ran it from, and the iMessage helper needs `npm install` in `vendor/photon-sidecar`
-once (setup offers to run it).
-
-## Uninstall
-
-```bash
-systemctl --user disable --now omatether
-rm -f ~/.config/systemd/user/omatether.service   # not there for the Arch package
-rm -rf ~/.config/omatether ~/.local/state/omatether
-# then whichever way you installed it:
-rm -rf ~/.local/bin/omatether ~/.local/share/omatether   # install script
-sudo pacman -R omatether-bin                             # or omatether
-```
-
-On macOS:
-
-```bash
-launchctl bootout gui/$(id -u)/com.github.wadewyuan.omatether
-rm -f ~/Library/LaunchAgents/com.github.wadewyuan.omatether.plist ~/Library/Logs/omatether.log
-rm -rf ~/.config/omatether ~/.local/state/omatether
-brew uninstall omatether                                 # or, for the install script:
-rm -rf ~/.local/bin/omatether ~/.local/share/omatether
-```
-
-Also revoke the bot with @BotFather if you won't use it again, and remove the
-omatether entry from any agent you gave an MCP key (the keys die with
-`~/.config/omatether`).
-
-## More
-
-[docs/internals.md](docs/internals.md) covers how it's built: architecture,
-how Claude Code's tools are gated, decisions taken, and what is verified.
-[CLAUDE.md](CLAUDE.md) has the per-agent and per-channel details learned the
-hard way.
+| Config and secrets | `~/.config/omatether/env` (mode 600) |
+| State, journal, inbox | `~/.local/state/omatether/` |
+| Status (Linux) | `systemctl --user status omatether`, logs with `journalctl --user -u omatether` |
+| Status (macOS) | `launchctl print gui/$(id -u)/com.github.wadewyuan.omatether`, log at `~/Library/Logs/omatether.log` |
+| Restart after changing env | `systemctl --user restart omatether` (macOS: `launchctl kickstart -k gui/$(id -u)/com.github.wadewyuan.omatether`) |
+
+**If omatether started you** (`OMATETHER_THREAD` is set), you can manage
+your own chat with these commands. They talk to the running service:
+
+- `omatether send "text"` or `omatether send --file <path> [caption]`: message the user now, or send a file
+- `omatether task new|list|switch|close`: tasks in this chat
+- `omatether cd <path>`, `omatether agent <name>`, `omatether model [name]`,
+  `omatether effort [level]`, `omatether handoff <agent> [instruction]`: these
+  apply when your current turn ends
+
+`omatether skill install` installs a skill describing them into every agent
+skills directory that exists (`~/.agents/skills`, `~/.claude/skills`, …). Approving tool calls (`/auto`,
+`/allow`, `/deny`) and `/new` are for the user only.
+
+**Calling it over MCP** (from another machine on the user's tailnet):
+
+- Endpoint: `http://<machine>:8742/mcp`, Streamable HTTP, header
+  `Authorization: Bearer omt_...`. Off unless `OMATETHER_MCP=on`.
+- Getting a key: the user runs `omatether mcp-key offer <name> --node <your device>`,
+  then you `curl -sS -X POST http://<machine>:8742/claim` once, within 15
+  minutes. Store the result as a secret.
+- Tools: `run_task`, `get_result`, `stop_task`, `session_command`,
+  `list_sessions`. Long tasks return `running`; keep polling with
+  `get_result`. See [What it can do](docs/guide.md#what-it-can-do).
+
+**Rules.**
+
+- Never print, paste or send a Telegram token, Photon secret, MCP key or
+  pairing code into a chat or log. Prefer `mcp-key offer` + `/claim` over
+  `mcp-key add`, which prints the key.
+- Auto mode is on by default: tool calls run without asking. Don't turn on
+  the web page or MCP, or change `/auto`, without the user saying so.
+- Files are only sent back from the working directory, omatether's inbox or
+  the temp directory, never hidden files, up to 50 MB (20 MB over MCP).
 
 MIT licensed.
