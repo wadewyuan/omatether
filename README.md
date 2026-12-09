@@ -26,11 +26,16 @@ projects, your settings and your tools, running on your own computer.
 - **Chat from anywhere.** Use Telegram, iMessage, or omatether's own private
   chat page in your phone's browser. On Telegram and the chat page, replies
   show up as the agent writes them.
+- **Just say what you want.** No commands to learn. Tell the agent "switch
+  to sonnet", "think harder", "hand this to codex" or "start this as a
+  separate task", and it does it for you. Switching agents, models or effort,
+  handing off and managing tasks all work this way.
 - **Use the agent you like.** Works with Claude Code, Codex, Copilot,
-  opencode, Grok, Pi, crush and Antigravity. Switch any time with `/agent`.
-- **Keep going when one runs out.** If an agent hits its usage limit,
-  `/handoff codex` passes the task, with everything done so far, to another
-  agent, which carries on.
+  opencode, Grok, Pi, crush and Antigravity, each with its own models. Switch
+  any time, mid-conversation.
+- **Keep going when one runs out.** If an agent hits its usage limit, say
+  "hand this to codex" (or type `/handoff codex`). The task, with everything
+  done so far, goes to the other agent, which carries on where it stopped.
 - **Run several tasks at once.** `/task` starts another one alongside the
   first, and `/tasks` lets you jump between them.
 - **Send and get files.** Send a photo or a file and the agent can use it.
@@ -78,8 +83,9 @@ Type these in the chat:
 - `/status`: which agent, model and folder you're on
 - `/help`: the full list
 
-Anything else goes straight to the agent. You can also just ask it in plain
-words: "switch to codex", "start this as a separate task", "work in ~/src/app".
+Most of these you can also just ask for in plain words. `/new`, `/stop` and
+approving the agent's actions stay as commands, so they're always yours.
+Anything that isn't a command goes straight to the agent.
 
 ### Learn more
 
