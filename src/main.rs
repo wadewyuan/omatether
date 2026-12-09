@@ -261,7 +261,9 @@ enum KeyAction {
     Offer {
         /// A name for the agent it is for, e.g. grokbot.
         name: String,
-        /// The device, by its tailnet name as `tailscale status` shows it.
+        /// The device, by its tailnet name as `tailscale status` shows it, or
+        /// `local` for a program on this machine (OMATETHER_MCP must include
+        /// local). A `local` offer is claimed over the loopback only.
         #[arg(long)]
         node: String,
         /// Minutes the offer stays open.
@@ -549,14 +551,25 @@ fn mcp_key(action: KeyAction) -> Result<()> {
             minutes,
         } => {
             let offer = mcp_keys::offer(&path, &name, &node, minutes)?;
+            let local = offer.node.eq_ignore_ascii_case(mcp::LOCAL_NODE);
+            let host = if local {
+                "127.0.0.1".to_string()
+            } else {
+                crate::core::hostname()
+            };
             println!(
-                "Key '{}' is waiting for {} for {} minutes. On that device:\n  \
+                "Key '{}' is waiting for {} for {} minutes. {}:\n  \
                  curl -sS -X POST http://{}:{}/claim\n\
                  It works once; the key is made then and shown only there.",
                 offer.name,
                 offer.node,
                 minutes.clamp(1, 24 * 60),
-                crate::core::hostname(),
+                if local {
+                    "From the agent, on this machine"
+                } else {
+                    "On that device"
+                },
+                host,
                 std::env::var("OMATETHER_MCP_PORT")
                     .unwrap_or_else(|_| mcp::DEFAULT_PORT.to_string())
             );
@@ -960,11 +973,9 @@ async fn start_photon(
 /// the one channel that listens, and a machine should not start doing that
 /// because a package was upgraded.
 fn mcp_config(inbox_dir: PathBuf) -> Result<Option<mcp::Config>> {
-    let on = std::env::var("OMATETHER_MCP").unwrap_or_default();
-    match on.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" | "false" | "no" => return Ok(None),
-        "1" | "on" | "true" | "yes" => {}
-        other => bail!("OMATETHER_MCP should be on or off, not '{other}'"),
+    let modes = mcp::Modes::parse(&std::env::var("OMATETHER_MCP").unwrap_or_default())?;
+    if !modes.is_on() {
+        return Ok(None);
     }
     let port = match std::env::var("OMATETHER_MCP_PORT") {
         Ok(port) => port
@@ -977,7 +988,8 @@ fn mcp_config(inbox_dir: PathBuf) -> Result<Option<mcp::Config>> {
     // boundary. A list narrows it to named nodes or logins.
     let allowed = allowlist("OMATETHER_MCP_ALLOWED").ok();
     tracing::info!(
-        "mcp on port {port}, allowed: {}",
+        "mcp ({}) on port {port}, tailnet allowed: {}",
+        modes.label(),
         allowed
             .as_ref()
             .map_or("any tailnet node".to_string(), |a| a.join(", "))
@@ -994,6 +1006,7 @@ fn mcp_config(inbox_dir: PathBuf) -> Result<Option<mcp::Config>> {
     }
     Ok(Some(mcp::Config {
         port,
+        modes,
         allowed,
         inbox_dir,
         keys_file,

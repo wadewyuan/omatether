@@ -699,8 +699,22 @@ notifications, 405 for GET, no SSE and no session header. Long turns are
 by `get_result`; one exclusive request per session, `/stop`/`/allow`/`/deny`
 get through anyway. Verified end to end against a real Claude turn with curl
 over the tailnet address: answer, resumed conversation, busy refusal, stop,
-file returned as a resource. **Unverified:** a real MCP client (Claude Code,
-Codex) connecting from another node.
+file returned as a resource. A real MCP client on another node works too:
+the owner reported (2026-12-09) a working connection from their Grokbot
+cloud machine. **Unverified:** Claude Code or Codex as the client.
+
+**`local` mode adds the loopback, and keeps the key** (`OMATETHER_MCP=local`
+or `tailnet,local`; `on` still means the tailnet alone). The owner asked
+whether localhost could go keyless, like the web page's pairing-free
+loopback. It cannot: the agents this service spawns are programs on this
+machine, and a keyless port would let one in a `/auto off` thread run its own
+session with auto on, around everything the control socket keeps from it. A
+loopback caller is node `local`, is never `whois`ed, and is not narrowed by
+`OMATETHER_MCP_ALLOWED`. An offer made `--node local` can be claimed over the
+loopback only, and a tailnet device that happens to be named `local` cannot
+take it. Verified 2026-12-09 on a scratch `serve` (env stripped of every
+`OMATETHER_*`): 401 without a key, local offer claimed once then 404, `Origin`
+refused on `::1`, and a real haiku turn answered over `127.0.0.1`.
 
 **API keys, because the tailnet is not proof.** The owner asked for it after
 the first outside agent connected: a tailnet node says which device, not which

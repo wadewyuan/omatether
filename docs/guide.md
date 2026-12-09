@@ -281,7 +281,8 @@ minutes, so don't paste it into a chat you share.
 omatether can also be an [MCP](https://modelcontextprotocol.io) server, so an
 AI agent on another machine on your Tailscale network (a cloud agent's
 sandbox, a laptop, a CI runner) can hand tasks to the agents on this one and
-get the answers back. To the agents here it is just another channel: each
+get the answers back. An agent on this same machine can use it too, over
+localhost (`local` mode, below). To the agents here it is just another channel: each
 caller gets sessions with their own conversation, directory and agent, the
 same commands work, and auto mode applies as it does everywhere.
 
@@ -292,20 +293,25 @@ Add to `~/.config/omatether/env`, then restart the service
 `launchctl kickstart -k gui/$(id -u)/com.github.wadewyuan.omatether`):
 
 ```
-OMATETHER_MCP=on
+OMATETHER_MCP=on                               # the tailnet; or tailnet,local, or local
 # OMATETHER_MCP_PORT=8742                      # the default
 # OMATETHER_MCP_ALLOWED=laptop,ci-runner       # tailnet device or login names; unset = any
 ```
 
-It listens on this machine's Tailscale addresses only, never on the LAN or
-localhost, and starts once Tailscale is up. Every caller has to get past
-three checks:
+`on` (or `tailnet`) listens on this machine's Tailscale addresses, and starts
+once Tailscale is up. `local` listens on localhost (`127.0.0.1` and `::1`),
+for an agent running on this machine; it needs no Tailscale. It is never on
+the LAN. Every caller has to get past three checks:
 
-1. **On your tailnet.** Anything else cannot even connect, and every request's
-   device is looked up with `tailscale whois`.
+1. **On your tailnet, or on this machine in `local` mode.** Anything else
+   cannot even connect. A tailnet request's device is looked up with
+   `tailscale whois`; `OMATETHER_MCP_ALLOWED` narrows the tailnet only.
 2. **An API key.** Each agent gets its own, sent as
    `Authorization: Bearer omt_...` (or `X-API-Key: omt_...`). No key, or no
-   keys made yet, means the request is refused.
+   keys made yet, means the request is refused. This holds on localhost too:
+   the agents omatether itself runs are programs on this machine, and a
+   keyless port would let one start a session of its own with auto mode on,
+   around a thread where you had turned it off.
 3. **Not a browser.** A request carrying an `Origin` header is refused, so a
    web page open on one of your devices cannot reach in.
 
@@ -324,7 +330,9 @@ Then tell that agent to run, once:
 curl -sS -X POST http://<this-machine>:8742/claim
 ```
 
-and keep the output as a secret. The key is created at that moment and is in
+and keep the output as a secret. For an agent on this machine, offer it with
+`--node local` and have it claim from `http://127.0.0.1:8742/claim`; a
+`local` offer can only be claimed over localhost. The key is created at that moment and is in
 that response only. Only the named device can claim it (Tailscale says which
 device is connecting, not the request), only once, and only before the offer
 expires. `omatether mcp-key withdraw my-agent` cancels an offer.
@@ -341,8 +349,9 @@ is a key someone else can use.
 
 ### Connect the agent
 
-The endpoint is `http://<this-machine>:8742/mcp`, Streamable HTTP. For Claude
-Code:
+The endpoint is `http://<this-machine>:8742/mcp`, or
+`http://127.0.0.1:8742/mcp` from this machine in `local` mode. Streamable
+HTTP. For Claude Code:
 
 ```bash
 claude mcp add --transport http omatether http://<this-machine>:8742/mcp \
@@ -409,7 +418,7 @@ launchd doesn't rotate that log; truncate it if it ever gets large
 (`: > ~/Library/Logs/omatether.log`).
 
 It opens no ports unless you turn on MCP or the web page: MCP only on the
-tailnet, the web page on the tailnet and, if you ask, the LAN (which may need
+tailnet and, if you ask, localhost, the web page on the tailnet and, if you ask, the LAN (which may need
 a firewall rule; see the web section).
 Telegram is polled from this machine, and the iMessage helper listens on
 localhost only. Every MCP request is logged with the key and device it came

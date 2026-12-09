@@ -218,6 +218,7 @@ pub fn withdraw(keys: &Path, name: &str) -> Result<bool> {
 ///
 /// The offer is closed before the key is returned, so a second claim — even
 /// one racing the first — finds nothing.
+#[cfg(test)]
 pub fn claim(keys: &Path, node: &str) -> Result<Option<(String, String)>> {
     claim_matching(keys, |o| o.node.eq_ignore_ascii_case(node))
 }

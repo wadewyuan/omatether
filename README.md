@@ -153,12 +153,16 @@ your own chat with these commands. They talk to the running service:
 skills directory that exists (`~/.agents/skills`, `~/.claude/skills`, …). Approving tool calls (`/auto`,
 `/allow`, `/deny`) and `/new` are for the user only.
 
-**Calling it over MCP** (from another machine on the user's tailnet):
+**Calling it over MCP** (from another machine on the user's tailnet, or from
+this one over localhost):
 
-- Endpoint: `http://<machine>:8742/mcp`, Streamable HTTP, header
-  `Authorization: Bearer omt_...`. Off unless `OMATETHER_MCP=on`.
-- Getting a key: the user runs `omatether mcp-key offer <name> --node <your device>`,
-  then you `curl -sS -X POST http://<machine>:8742/claim` once, within 15
+- Endpoint: `http://<machine>:8742/mcp` (or `http://127.0.0.1:8742/mcp` on the
+  same machine with `OMATETHER_MCP=local` or `tailnet,local`), Streamable HTTP,
+  header `Authorization: Bearer omt_...`, needed on localhost too. Off unless
+  `OMATETHER_MCP` is set.
+- Getting a key: the user runs `omatether mcp-key offer <name> --node <your device>`
+  (`--node local` for this machine), then you `curl -sS -X POST
+  http://<machine>:8742/claim` (`127.0.0.1` for local) once, within 15
   minutes. Store the result as a secret.
 - Tools: `run_task`, `get_result`, `stop_task`, `session_command`,
   `list_sessions`. Long tasks return `running`; keep polling with
