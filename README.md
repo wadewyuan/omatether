@@ -24,20 +24,30 @@ Four channels, all optional, all running the same sessions and commands:
 
 ## Install
 
-On Omarchy, or any Arch:
+On Linux (x86_64) or macOS, the install script fetches the prebuilt binary
+from the latest [release](https://github.com/wadewyuan/omatether/releases),
+checks its checksum, and puts it in `~/.local/bin`:
 
 ```bash
-yay -S omatether-bin    # prebuilt
-yay -S omatether        # or build from source
+curl -fsSL https://raw.githubusercontent.com/wadewyuan/omatether/main/install.sh | sh
 omatether setup
 ```
 
-On macOS (new, and less travelled than Linux, so reports are welcome):
+Run the same line again to upgrade. `OMATETHER_VERSION=0.2.0` picks a release
+and `PREFIX=/usr/local` another location. If you'd rather not pipe to `sh`,
+download the tarball for your platform from the release page yourself: the
+binary and `photon-sidecar/` go side by side.
+
+On macOS you can use Homebrew instead (new, and less travelled than Linux, so
+reports are welcome):
 
 ```bash
 brew install wadewyuan/tap/omatether
 omatether setup
 ```
+
+On Arch, `contrib/PKGBUILD` (from source) and `contrib/PKGBUILD.bin`
+(prebuilt) build with `makepkg -si`; they are not on the AUR yet.
 
 Anywhere else, build it with `cargo install --locked --path .` from a checkout and run
 `omatether setup`. It runs as a systemd user service on Linux and a
@@ -445,9 +455,11 @@ once (setup offers to run it).
 
 ```bash
 systemctl --user disable --now omatether
-rm -f ~/.config/systemd/user/omatether.service   # only exists for source builds
+rm -f ~/.config/systemd/user/omatether.service   # not there for the Arch package
 rm -rf ~/.config/omatether ~/.local/state/omatether
-yay -R omatether-bin                             # or omatether
+# then whichever way you installed it:
+rm -rf ~/.local/bin/omatether ~/.local/share/omatether   # install script
+sudo pacman -R omatether-bin                             # or omatether
 ```
 
 On macOS:
@@ -456,7 +468,8 @@ On macOS:
 launchctl bootout gui/$(id -u)/com.github.wadewyuan.omatether
 rm -f ~/Library/LaunchAgents/com.github.wadewyuan.omatether.plist ~/Library/Logs/omatether.log
 rm -rf ~/.config/omatether ~/.local/state/omatether
-brew uninstall omatether
+brew uninstall omatether                                 # or, for the install script:
+rm -rf ~/.local/bin/omatether ~/.local/share/omatether
 ```
 
 Also revoke the bot with @BotFather if you won't use it again, and remove the
