@@ -49,6 +49,19 @@ omatether setup
 On Arch, `contrib/PKGBUILD` (from source) and `contrib/PKGBUILD.bin`
 (prebuilt) build with `makepkg -si`; they are not on the AUR yet.
 
+Windows has no native build. Under WSL2 the Linux install script should
+work, but this is untested: setup needs systemd, so turn it on first by
+putting
+
+```ini
+[boot]
+systemd=true
+```
+
+in `/etc/wsl.conf` and running `wsl --shutdown` from Windows. The agents
+have to be installed inside WSL too. The bot is only reachable while WSL is
+running, so it goes quiet when Windows sleeps or WSL shuts down.
+
 Anywhere else, build it with `cargo install --locked --path .` from a checkout and run
 `omatether setup`. It runs as a systemd user service on Linux and a
 LaunchAgent on macOS. A Mac that is asleep can't answer, so if it's a laptop
