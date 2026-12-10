@@ -1615,18 +1615,6 @@ mod tests {
     }
 
     #[test]
-    fn long_text_is_clipped_not_split() {
-        let clipped = crate::channel::clip(MAX_TEXT, &"x".repeat(MAX_TEXT + 500));
-        assert!(clipped.ends_with("… truncated"));
-        assert!(clipped.chars().count() < MAX_TEXT + 20);
-    }
-
-    #[test]
-    fn short_text_is_untouched() {
-        assert_eq!(crate::channel::clip(MAX_TEXT, "hello"), "hello");
-    }
-
-    #[test]
     fn a_picture_is_sent_as_a_picture_and_a_file_as_a_file() {
         let mb = 1024 * 1024;
         assert_eq!(

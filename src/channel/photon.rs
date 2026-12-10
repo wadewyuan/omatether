@@ -1087,15 +1087,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn long_text_is_clipped() {
-        let clipped = crate::channel::clip(MAX_TEXT, &"x".repeat(MAX_TEXT + 100));
-        assert!(clipped.ends_with("… truncated"));
-    }
-
-    #[test]
-    fn empty_allowlist_is_refused() {
-        // Constructing Config is enough; start() rejects before spawning.
+    #[tokio::test]
+    async fn empty_allowlist_is_refused() {
         let config = Config {
             sidecar_dir: PathBuf::from("/nonexistent"),
             project_id: "p".into(),
@@ -1105,6 +1098,10 @@ mod tests {
             inbox_dir: PathBuf::from("/nonexistent"),
             state_path: None,
         };
-        assert!(config.allowed_users.is_empty());
+        let err = Photon::start(config)
+            .await
+            .err()
+            .expect("empty allowlist must be refused");
+        assert!(err.to_string().contains("allowlist"), "{err}");
     }
 }

@@ -454,4 +454,16 @@ mod tests {
         assert!(!task.same_chat(&key(None)));
         assert_eq!(task.with_task(None), topic);
     }
+
+    #[test]
+    fn clip_cuts_over_limit_and_counts_characters_not_bytes() {
+        assert_eq!(clip(10, "hello"), "hello");
+        assert_eq!(clip(5, "hello"), "hello");
+        assert_eq!(clip(5, "hello!"), "hello\n\n… truncated");
+
+        // Multibyte characters count as one character each, never split mid-char.
+        assert_eq!(clip(3, "你好世"), "你好世");
+        assert_eq!(clip(3, "你好世界"), "你好世\n\n… truncated");
+        assert_eq!(clip(2, "🎉🚀🔥"), "🎉🚀\n\n… truncated");
+    }
 }
