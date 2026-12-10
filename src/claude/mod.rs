@@ -176,6 +176,8 @@ pub struct ClaudeSession {
     session_id: String,
     /// Shared with the reader task, which clears it when a turn ends.
     busy: Arc<AtomicBool>,
+    /// Shared with the reader task, which clears it when stdout closes.
+    alive: Arc<AtomicBool>,
     /// Interrupted turns whose trailing `result` frame has not arrived yet,
     /// so a `cancel()` followed immediately by a new `prompt()` does not let
     /// the cancelled turn's `TurnEnd` cut off the new turn.
@@ -252,6 +254,7 @@ impl ClaudeSession {
 
         let (tx, rx) = mpsc::channel(EVENT_BUFFER);
         let busy = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let silenced_ends = Arc::new(AtomicUsize::new(0));
         let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let replies: RepliesMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -266,6 +269,7 @@ impl ClaudeSession {
             ReaderState {
                 tx: tx.clone(),
                 busy: busy.clone(),
+                alive: alive.clone(),
                 silenced_ends: silenced_ends.clone(),
                 pending: pending.clone(),
                 replies: replies.clone(),
@@ -288,6 +292,7 @@ impl ClaudeSession {
             stdin,
             session_id: session_id.to_string(),
             busy,
+            alive,
             silenced_ends,
             pending,
             replies,
@@ -377,11 +382,14 @@ impl ClaudeSession {
     async fn write_frame(&mut self, frame: &Value) -> Result<()> {
         let mut line = serde_json::to_vec(frame)?;
         line.push(b'\n');
-        self.stdin
-            .write_all(&line)
-            .await
-            .context("agent stdin closed")?;
-        self.stdin.flush().await?;
+        if let Err(e) = self.stdin.write_all(&line).await {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(e).context("agent stdin closed");
+        }
+        if let Err(e) = self.stdin.flush().await {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -531,6 +539,10 @@ impl Agent for ClaudeSession {
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     async fn prompt(&mut self, text: &str) -> Result<()> {
@@ -694,6 +706,7 @@ impl Agent for ClaudeSession {
 struct ReaderState {
     tx: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     silenced_ends: Arc<AtomicUsize>,
     pending: PendingMap,
     replies: RepliesMap,
@@ -709,6 +722,7 @@ async fn read_events(
     let ReaderState {
         tx,
         busy,
+        alive,
         silenced_ends,
         pending,
         replies,
@@ -835,6 +849,7 @@ async fn read_events(
         }
     }
 
+    alive.store(false, Ordering::SeqCst);
     busy.store(false, Ordering::SeqCst);
     *internal_turn.lock().expect("internal_turn lock poisoned") = None;
 

@@ -319,6 +319,7 @@ fn the_brief_says_only_the_last_message_arrives_where_that_is_true() {
     assert!(brief(Audience::Person, false, false).contains("final message"));
     assert!(!brief(Audience::Person, true, false).contains("final message"));
     assert!(brief(Audience::Person, true, false).contains("phone"));
+    assert!(brief(Audience::Person, true, false).contains("omatether schedule"));
 }
 
 #[test]
@@ -752,6 +753,8 @@ struct StubAgent {
     refuse_prompt: bool,
     /// Simulate an in-flight tool call during an unsolicited wakeup.
     active_tools: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this stub session reports itself alive.
+    alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StubAgent {
@@ -769,6 +772,7 @@ impl StubAgent {
             prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
             refuse_prompt: false,
             active_tools: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
@@ -824,6 +828,9 @@ impl Agent for StubAgent {
     }
     fn is_busy(&self) -> bool {
         self.busy
+    }
+    fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn has_active_tools(&self) -> bool {
         self.active_tools.load(std::sync::atomic::Ordering::SeqCst)
@@ -4851,6 +4858,54 @@ async fn closing_subtask_and_new_cancel_schedules_and_disarm_loop() {
     // `/new` cancels remaining schedules in the chat and disarms the loop.
     core.on_new(&main_key).await.unwrap();
     assert_eq!(core.next_schedule_at, None);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn dead_session_is_dropped_when_turn_fails_so_chat_recovers() {
+    let dir = std::env::temp_dir().join(format!("om-dead-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let channel = CountingChannel::write_only();
+    let key = fake_key();
+    let mut core = core_with(channel.clone(), &dir);
+
+    let stub = StubAgent::idle();
+    let alive = stub.alive.clone();
+    core.threads.insert(
+        key.clone(),
+        Thread {
+            session: Box::new(stub),
+            renderer: TurnRenderer::new(),
+            pending: Some(PendingPermission {
+                request_id: "req-1".into(),
+                question: "tok-1".into(),
+                tool: "Bash".into(),
+            }),
+            auto: false,
+            turn_running: true,
+            limited: false,
+        },
+    );
+
+    // Subprocess exits mid-turn: alive flips false and TurnEnd(ok: false) lands.
+    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    core.on_agent_event(
+        &key,
+        AgentEvent::TurnEnd {
+            ok: false,
+            detail: Some("opencode exited mid-turn".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // The dead handle must be evicted so the next message spawns a fresh
+    // process instead of failing on a dead pipe.
+    assert!(
+        !core.threads.contains_key(&key),
+        "dead session handle must be removed after failed TurnEnd"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

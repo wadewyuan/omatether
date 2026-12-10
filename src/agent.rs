@@ -102,6 +102,15 @@ pub trait Agent: Send {
     /// True while a turn is in flight.
     fn is_busy(&self) -> bool;
 
+    /// True while the underlying session can still accept prompts.
+    ///
+    /// Long-lived adapters (`claude`, ACP) return `false` once their child
+    /// process exits so the core drops the dead handle and respawns (resuming
+    /// the saved session) instead of treating every follow-up as a busy error.
+    fn is_alive(&self) -> bool {
+        true
+    }
+
     /// True while a tool call reported by the agent has not reached a terminal
     /// state (`completed`, `failed`, `cancelled`). Used so an unsolicited
     /// async wakeup does not settle mid-tool.

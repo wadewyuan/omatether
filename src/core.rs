@@ -979,13 +979,34 @@ impl Core {
         // One turn at a time, per task. When busy, hold the message briefly so
         // the user can choose to queue it for this task or run it immediately
         // as a new subtask — without having to retype it.
-        let accepted = self
+        let mut accepted = self
             .threads
             .get_mut(key)
             .expect("just ensured")
             .session
             .prompt(text)
             .await;
+        if accepted.is_err()
+            && self
+                .threads
+                .get(key)
+                .is_some_and(|thread| !thread.session.is_alive())
+        {
+            // The subprocess died before we could write the prompt; drop the
+            // dead handle, respawn (resuming the saved session_id), and retry
+            // once instead of presenting a dead pipe as "Busy".
+            if let Some(mut dead) = self.threads.remove(key) {
+                let _ = dead.session.shutdown().await;
+            }
+            self.ensure_thread(key).await?;
+            accepted = self
+                .threads
+                .get_mut(key)
+                .expect("just ensured")
+                .session
+                .prompt(text)
+                .await;
+        }
         if let Err(e) = accepted {
             if let Some((title, message_ids)) = busy_meta {
                 let chat = key.platform().to_string();
@@ -2626,6 +2647,14 @@ impl Core {
     /// prompt if one is waiting.
     async fn finish_turn(&mut self, key: &ThreadKey) -> Result<()> {
         self.finalize_turn(key)?;
+        if self
+            .threads
+            .get(key)
+            .is_some_and(|thread| !thread.session.is_alive())
+            && let Some(mut dead) = self.threads.remove(key)
+        {
+            let _ = dead.session.shutdown().await;
+        }
         self.run_deferred(key).await?;
         self.drain_queued(key).await?;
         Ok(())
@@ -2648,6 +2677,7 @@ impl Core {
             }
             thread.renderer.reset();
             thread.turn_running = false;
+            thread.pending = None;
             limited = std::mem::take(&mut thread.limited);
         }
         if limited {
@@ -3399,8 +3429,15 @@ impl Core {
     }
 
     async fn ensure_thread(&mut self, key: &ThreadKey) -> Result<()> {
-        if self.threads.contains_key(key) {
-            return Ok(());
+        if let Some(thread) = self.threads.get(key) {
+            if thread.session.is_alive() {
+                return Ok(());
+            }
+            // The subprocess exited; drop the dead handle so a fresh one
+            // resumes the saved session below.
+            if let Some(mut dead) = self.threads.remove(key) {
+                let _ = dead.session.shutdown().await;
+            }
         }
 
         let state = self.state(key)?;
@@ -3631,7 +3668,10 @@ fn brief(audience: Audience, can_edit: bool, can_send_files: bool) -> String {
          Prefer short paragraphs and lists to tables and wide code blocks. \
          A file they send in the chat is saved to disk and appears in their \
          message as an `[attachment: name — /path (type, size)]` line: open \
-         that path to see it, and say so if you cannot read that kind of file.",
+         that path to see it, and say so if you cannot read that kind of file. \
+         To schedule a delayed or recurring task, use `omatether schedule` (see \
+         the `omatether` skill) instead of any built-in timer or automation \
+         tool — built-in timers cannot reach this chat or get tool approval.",
     );
     if !can_edit {
         brief.push_str(
