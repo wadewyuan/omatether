@@ -41,7 +41,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
@@ -265,7 +265,7 @@ async fn read_events(
     child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
     announce_ready: bool,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     let mut ended = false;
     let mut reported_model: Option<String> = None;
 
@@ -802,7 +802,7 @@ fn tool_input(part: &Value) -> Value {
 }
 
 async fn log_stderr(stderr: tokio::process::ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::pi", "{line}");
     }

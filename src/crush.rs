@@ -37,7 +37,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
@@ -266,7 +265,7 @@ async fn read_stdout(
     cancelled: Arc<AtomicBool>,
     child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     while let Ok(Some(line)) = lines.next_line().await {
         if cancelled.load(Ordering::SeqCst) {
             return;
@@ -323,7 +322,7 @@ async fn read_stderr(
     session_id: Arc<Mutex<Option<String>>>,
     model: Option<String>,
 ) -> Vec<String> {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     let mut errors = Vec::new();
     while let Ok(Some(line)) = lines.next_line().await {
         match classify(&line) {

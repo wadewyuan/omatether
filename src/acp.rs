@@ -42,7 +42,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -936,7 +936,7 @@ fn write_brief(profile: Profile, brief: &str) -> Result<Brief> {
 }
 
 async fn read_stderr(stderr: tokio::process::ChildStderr, shared: Arc<Shared>) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::acp", agent = shared.agent, "stderr: {line}");
         let mut tail = shared.stderr.lock().unwrap();
@@ -952,7 +952,7 @@ async fn read_frames(
     shared: Arc<Shared>,
     tx: mpsc::Sender<AgentEvent>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         // A mise shim's activation line, or anything else that is not a
@@ -1905,7 +1905,7 @@ pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>
         .spawn()
         .with_context(|| format!("spawning `{program}` — is it on PATH?"))?;
     let mut stdin = child.stdin.take().expect("stdin was piped");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout was piped")).lines();
+    let mut lines = crate::lines::Lines::new(child.stdout.take().expect("stdout was piped"));
 
     let exchange = async {
         let mut next = 0u64;
@@ -1966,7 +1966,7 @@ pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>
 /// the agent writes first.
 async fn exchange_one(
     stdin: &mut tokio::process::ChildStdin,
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    lines: &mut crate::lines::Lines<tokio::process::ChildStdout>,
     id: u64,
     frame: &Value,
 ) -> Result<Value> {

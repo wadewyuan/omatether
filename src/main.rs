@@ -17,6 +17,7 @@ mod crush;
 mod event;
 mod journal;
 mod launchd;
+mod lines;
 mod mcp_keys;
 mod outbox;
 mod pi;

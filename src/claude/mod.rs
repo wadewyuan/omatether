@@ -17,7 +17,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -699,7 +699,7 @@ async fn read_events(
     raw: bool,
     mut handshake: Option<Handshake>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     let mut ended = false;
     let mut exit_reason = "agent exited".to_string();
 
@@ -1020,7 +1020,7 @@ fn handshake_outcome(frame: &Value, request_id: &str) -> Option<Result<(), Strin
 }
 
 async fn log_stderr(stderr: tokio::process::ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::claude", "{line}");
     }

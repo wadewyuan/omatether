@@ -28,7 +28,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
@@ -219,7 +218,7 @@ async fn read_events(
     announce_ready: bool,
     stderr: tokio::task::JoinHandle<Option<String>>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     let mut ended = false;
 
     while let Ok(Some(line)) = lines.next_line().await {
@@ -788,7 +787,7 @@ fn item_events(item: &Value) -> Vec<AgentEvent> {
 /// before a turn, that line is the reason ("Not inside a trusted directory …"),
 /// and the chat should quote it rather than point at a log.
 async fn log_stderr(stderr: tokio::process::ChildStderr) -> Option<String> {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     let mut last = None;
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::codex", "{line}");
