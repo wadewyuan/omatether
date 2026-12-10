@@ -104,7 +104,7 @@ mod imp {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let set = |get, set, flag| {
+        let set = |get: libc::c_int, set: libc::c_int, flag: libc::c_int| {
             // SAFETY: plain fcntl on the descriptor `accept` just returned.
             let flags = unsafe { libc::fcntl(fd, get) };
             flags >= 0 && unsafe { libc::fcntl(fd, set, flags | flag) } >= 0
