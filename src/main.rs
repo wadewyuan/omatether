@@ -856,7 +856,9 @@ async fn run(args: Args) -> Result<()> {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("list"))
                 .collect();
-            let listing = session.iter().any(|s| s.trim().eq_ignore_ascii_case("list"));
+            let listing = session
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("list"));
             let (agent, which) = takeover::parse_request(&words.join(" "));
             let op = if listing || which.is_empty() {
                 control::Op::ResumeList {
@@ -952,9 +954,10 @@ async fn run(args: Args) -> Result<()> {
                     let mut ids = Vec::new();
                     if !all {
                         for t in targets {
-                            let id: i64 = t.trim().trim_start_matches('#').parse().with_context(
-                                || format!("invalid schedule id '{t}' (use a number or 'all')"),
-                            )?;
+                            let id: i64 =
+                                t.trim().trim_start_matches('#').parse().with_context(|| {
+                                    format!("invalid schedule id '{t}' (use a number or 'all')")
+                                })?;
                             ids.push(id);
                         }
                     }
@@ -1039,7 +1042,10 @@ async fn serve(
 
     // Logged once so a schedule that fires an hour off can be checked
     // against the zone `serve` actually read.
-    tracing::info!("scheduled jobs use time zone {}", schedule::Zone::system().name);
+    tracing::info!(
+        "scheduled jobs use time zone {}",
+        schedule::Zone::system().name
+    );
 
     let default_agent = agent.unwrap_or_else(agent::default_agent);
     if let Some(reason) = agent::unavailable_reason(&default_agent) {

@@ -194,7 +194,11 @@ fn refusal(resp: &Value) -> Option<(Refusal, String)> {
         kind,
         format!(
             "ret={ret} errcode={errcode} errmsg={}",
-            if message.is_empty() { "(none)" } else { &message }
+            if message.is_empty() {
+                "(none)"
+            } else {
+                &message
+            }
         ),
     ))
 }
@@ -234,7 +238,15 @@ impl Weixin {
             "channel_version": CHANNEL_VERSION,
             "bot_agent": bot_agent(),
         });
-        post(&self.http, &self.base_url, endpoint, Some(&self.token), &body, timeout).await
+        post(
+            &self.http,
+            &self.base_url,
+            endpoint,
+            Some(&self.token),
+            &body,
+            timeout,
+        )
+        .await
     }
 
     /// Tell iLink this client is up, as Tencent's does at start. Best effort:
@@ -476,9 +488,9 @@ impl Weixin {
                     context_token = None;
                     self.forget_context_token(to);
                 }
-                Some((Refusal::Stale, why)) => bail!(
-                    "WeChat will not deliver this until you send the bot a message ({why})"
-                ),
+                Some((Refusal::Stale, why)) => {
+                    bail!("WeChat will not deliver this until you send the bot a message ({why})")
+                }
                 Some((Refusal::RateLimited, why)) if attempt < 3 => {
                     attempt += 1;
                     tracing::warn!("weixin: rate limited ({why}); waiting");
@@ -547,7 +559,10 @@ impl Weixin {
         if response.content_length().is_some_and(|len| len > ceiling) {
             bail!("it is over the {} limit", inbox::human(inbox::MAX_BYTES));
         }
-        let bytes = response.bytes().await.context("downloading from WeChat's CDN")?;
+        let bytes = response
+            .bytes()
+            .await
+            .context("downloading from WeChat's CDN")?;
         if bytes.len() as u64 > ceiling {
             bail!("it is over the {} limit", inbox::human(inbox::MAX_BYTES));
         }
@@ -611,7 +626,10 @@ impl Weixin {
             (Some(full), _) => full,
             (None, Some(param)) => reqwest::Url::parse_with_params(
                 &format!("{}/upload", media::CDN_BASE_URL),
-                [("encrypted_query_param", param.as_str()), ("filekey", filekey.as_str())],
+                [
+                    ("encrypted_query_param", param.as_str()),
+                    ("filekey", filekey.as_str()),
+                ],
             )
             .context("building the upload URL")?
             .to_string(),
@@ -996,7 +1014,13 @@ fn rand_u32() -> u32 {
 fn state_path(state_dir: &Path, account_id: &str) -> PathBuf {
     let safe: String = account_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || "@._-".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "@._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     state_dir.join("weixin").join(format!("{safe}.json"))
 }
@@ -1184,9 +1208,7 @@ mod tests {
     fn strangers_groups_and_our_own_echoes_are_dropped() {
         let dir = scratch("drop");
         let wx = channel(&dir);
-        let base = |from: &str| {
-            json!({"from_user_id": from, "message_type": 1, "item_list": [text("hi")]})
-        };
+        let base = |from: &str| json!({"from_user_id": from, "message_type": 1, "item_list": [text("hi")]});
         assert!(wx.parse_message(&base("someone@im.wechat")).is_none());
         assert!(wx.parse_message(&base("bot1@im.bot")).is_none());
         let mut echo = base("me@im.wechat");
@@ -1209,7 +1231,10 @@ mod tests {
     fn quotes_and_voice_read_as_words() {
         let quoted_reply = json!({"type": ITEM_TEXT, "text_item": {"text": "yes, that one"},
             "ref_msg": {"title": "", "message_item": text("Deploy   the\nbuild?")}});
-        assert_eq!(words(&[quoted_reply]), "> Deploy the build?\n\nyes, that one");
+        assert_eq!(
+            words(&[quoted_reply]),
+            "> Deploy the build?\n\nyes, that one"
+        );
 
         let voice = json!({"type": ITEM_VOICE, "voice_item": {"text": "打开浏览器"}});
         assert!(words(&[voice]).ends_with("打开浏览器"));
@@ -1225,8 +1250,10 @@ mod tests {
 
     #[test]
     fn pictures_files_and_videos_are_fetched_words_or_not() {
-        let picture = json!({"type": ITEM_IMAGE, "image_item": {"media": {"encrypt_query_param": "p"}}});
-        let file = json!({"type": ITEM_FILE, "file_item": {"file_name": "report.pdf", "len": "2048"}});
+        let picture =
+            json!({"type": ITEM_IMAGE, "image_item": {"media": {"encrypt_query_param": "p"}}});
+        let file =
+            json!({"type": ITEM_FILE, "file_item": {"file_name": "report.pdf", "len": "2048"}});
         let video = json!({"type": ITEM_VIDEO, "video_item": {}});
 
         let (kind, wanted) = inbound_kind(std::slice::from_ref(&picture)).unwrap();
@@ -1238,8 +1265,14 @@ mod tests {
         let (kind, wanted) = inbound_kind(&[text("what is in these"), file, video]).unwrap();
         assert!(matches!(kind, InboundKind::Text { ref text, .. } if text == "what is in these"));
         assert_eq!(
-            wanted.iter().map(|w| (w.kind, w.name.as_str(), w.size)).collect::<Vec<_>>(),
-            [(Kind::File, "report.pdf", 2048), (Kind::Video, "video.mp4", 0)]
+            wanted
+                .iter()
+                .map(|w| (w.kind, w.name.as_str(), w.size))
+                .collect::<Vec<_>>(),
+            [
+                (Kind::File, "report.pdf", 2048),
+                (Kind::Video, "video.mp4", 0)
+            ]
         );
     }
 
@@ -1276,7 +1309,10 @@ mod tests {
             kind(json!({"ret": -2, "errmsg": "prepare failed"})),
             Refusal::Stale
         );
-        assert_eq!(kind(json!({"errcode": -2, "errmsg": "freq"})), Refusal::RateLimited);
+        assert_eq!(
+            kind(json!({"errcode": -2, "errmsg": "freq"})),
+            Refusal::RateLimited
+        );
         assert_eq!(kind(json!({"ret": -1})), Refusal::Other);
     }
 

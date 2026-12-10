@@ -105,7 +105,6 @@ impl Agent for CodexSession {
         false
     }
 
-
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
     }
@@ -182,8 +181,7 @@ impl Agent for CodexSession {
                 Ok(None)
             }
             Some(level) => {
-                let resolved =
-                    validate_effort(&self.cwd, self.model.as_deref(), level).await?;
+                let resolved = validate_effort(&self.cwd, self.model.as_deref(), level).await?;
                 self.effort = Some(resolved.clone());
                 Ok(Some(resolved))
             }
@@ -366,18 +364,10 @@ pub async fn validate_effort(cwd: &Path, model: Option<&str>, level: &str) -> Re
         let entry = target
             .as_deref()
             .and_then(|m| parsed.find(m))
-            .or_else(|| {
-                parsed
-                    .default_model
-                    .as_deref()
-                    .and_then(|m| parsed.find(m))
-            });
+            .or_else(|| parsed.default_model.as_deref().and_then(|m| parsed.find(m)));
         if let Some(entry) = entry {
             if !entry.efforts.is_empty() {
-                if let Some(matched) = entry
-                    .efforts
-                    .iter()
-                    .find(|e| e.eq_ignore_ascii_case(level))
+                if let Some(matched) = entry.efforts.iter().find(|e| e.eq_ignore_ascii_case(level))
                 {
                     return Ok(matched.clone());
                 }
@@ -468,11 +458,7 @@ pub fn configured_effort(cwd: &Path) -> Option<String> {
     configured_key_from_paths(cwd, codex_home_dir().as_deref(), "model_reasoning_effort")
 }
 
-fn configured_key_from_paths(
-    cwd: &Path,
-    codex_home: Option<&Path>,
-    key: &str,
-) -> Option<String> {
+fn configured_key_from_paths(cwd: &Path, codex_home: Option<&Path>, key: &str) -> Option<String> {
     let mut candidates = vec![cwd.join(".codex").join("config.toml")];
     if let Some(dir) = codex_home {
         candidates.push(dir.join("config.toml"));
@@ -843,7 +829,9 @@ mod tests {
         assert_eq!(args[at("resume") + 1], "thread-1");
         assert!(at("resume") < at("-c"));
         assert!(at("-c") < at("--json"));
-        assert!(args.iter().any(|arg| arg == r#"model_reasoning_effort="high""#));
+        assert!(args
+            .iter()
+            .any(|arg| arg == r#"model_reasoning_effort="high""#));
         assert_eq!(args.last().map(String::as_str), Some("hi"));
     }
 
@@ -870,7 +858,10 @@ mod tests {
             exit_detail(Some("Not inside a trusted directory and --skip-git-repo-check was not specified.")),
             "codex exited without completing the turn: Not inside a trusted directory and --skip-git-repo-check was not specified."
         );
-        assert_eq!(exit_detail(None), "codex exited without completing the turn");
+        assert_eq!(
+            exit_detail(None),
+            "codex exited without completing the turn"
+        );
     }
 
     #[test]

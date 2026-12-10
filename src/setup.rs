@@ -322,7 +322,10 @@ async fn weixin(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
         return Ok(());
     }
     if !prompter
-        .confirm("  Connect WeChat? You scan a code in WeChat on your phone.", false)
+        .confirm(
+            "  Connect WeChat? You scan a code in WeChat on your phone.",
+            false,
+        )
         .await?
     {
         println!("  (skipping WeChat)\n");

@@ -454,7 +454,9 @@ impl ClaudeSession {
     fn active_model_supports_effort(&self) -> bool {
         match self.active_model_choice() {
             Some(choice) => {
-                choice.supports_effort.unwrap_or(!choice.supported_effort_levels.is_empty())
+                choice
+                    .supports_effort
+                    .unwrap_or(!choice.supported_effort_levels.is_empty())
                     || (choice.supports_effort.is_none()
                         && self.models.iter().all(|m| m.supports_effort.is_none()))
             }
@@ -524,7 +526,6 @@ impl Agent for ClaudeSession {
     fn gates_tools(&self) -> bool {
         true
     }
-
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
@@ -617,10 +618,7 @@ impl Agent for ClaudeSession {
             None => (None, "/effort auto".to_string()),
             Some(level) => {
                 if !self.active_model_supports_effort() {
-                    let model = self
-                        .current_model
-                        .as_deref()
-                        .unwrap_or("the active model");
+                    let model = self.current_model.as_deref().unwrap_or("the active model");
                     bail!("claude model {model} does not support effort levels");
                 }
                 let supported = self.efforts();
@@ -822,9 +820,7 @@ async fn read_events(
     }
 
     busy.store(false, Ordering::SeqCst);
-    *internal_turn
-        .lock()
-        .expect("internal_turn lock poisoned") = None;
+    *internal_turn.lock().expect("internal_turn lock poisoned") = None;
 
     // The process is long-lived across turns, so its stdout closing mid-turn
     // is a crash, not a normal end — say so as a failed turn rather than a

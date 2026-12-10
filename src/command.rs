@@ -233,10 +233,7 @@ mod tests {
         assert_eq!(parse("/log"), Command::Log);
         assert_eq!(parse("/resume"), Command::Resume(String::new()));
         assert_eq!(parse("/resume last"), Command::Resume("last".into()));
-        assert_eq!(
-            parse("/resume codex 2"),
-            Command::Resume("codex 2".into())
-        );
+        assert_eq!(parse("/resume codex 2"), Command::Resume("codex 2".into()));
         assert_eq!(parse("/agent"), Command::Agent(String::new()));
         assert_eq!(
             parse("/handoff codex"),

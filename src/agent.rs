@@ -396,9 +396,7 @@ pub async fn probe_defaults(
 
 #[cfg(test)]
 pub async fn list_models(agent: &str, cwd: &Path) -> Result<Vec<String>> {
-    probe_models(agent, cwd, None, None)
-        .await
-        .map(|c| c.models)
+    probe_models(agent, cwd, None, None).await.map(|c| c.models)
 }
 
 /// Start an agent, whichever backend drives it.
@@ -490,7 +488,6 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
             .await?;
             Ok((Box::new(session), events))
         }
-
     }
 }
 
@@ -523,7 +520,10 @@ mod tests {
             assert!(backend_for(name).is_none());
             assert!(!available(name));
             let why = unavailable_reason(name).unwrap();
-            assert!(why.contains("unknown agent") && why.contains("claude"), "{why}");
+            assert!(
+                why.contains("unknown agent") && why.contains("claude"),
+                "{why}"
+            );
         }
     }
 

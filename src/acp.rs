@@ -1893,9 +1893,7 @@ pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>
     let mut command = crate::platform::tokio_command(program);
     command
         .args(args)
-        .current_dir(
-            crate::platform::home_dir().unwrap_or_else(std::env::temp_dir),
-        )
+        .current_dir(crate::platform::home_dir().unwrap_or_else(std::env::temp_dir))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -170,10 +170,7 @@ pub fn open_private_truncate(path: &Path) -> io::Result<File> {
 
 /// Create or append to a file, `0600` on Unix.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
-    private_open_options()
-        .append(true)
-        .create(true)
-        .open(path)
+    private_open_options().append(true).create(true).open(path)
 }
 
 // ---- executable lookup and spawning -----------------------------------------
@@ -335,11 +332,7 @@ fn resolve_windows_invocation(program: &str) -> (PathBuf, Vec<std::ffi::OsString
     }
     (
         PathBuf::from("cmd.exe"),
-        vec![
-            "/D".into(),
-            "/C".into(),
-            resolved.into_os_string(),
-        ],
+        vec!["/D".into(), "/C".into(), resolved.into_os_string()],
     )
 }
 
@@ -604,7 +597,12 @@ mod tests {
     async fn alive_after_a_moment(pid: libc::pid_t) -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'),
+            Ok(stat) => !stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with('Z'),
             // No /proc (macOS): ask the kernel instead.
             Err(_) if !std::path::Path::new("/proc/self").exists() => {
                 // SAFETY: signal 0 only checks that the pid exists.
@@ -621,7 +619,10 @@ mod tests {
         assert!(live_groups().contains(&job.pgid.unwrap()));
         drop(job);
         drop(child);
-        assert!(!alive_after_a_moment(grandchild).await, "sleep {grandchild} survived");
+        assert!(
+            !alive_after_a_moment(grandchild).await,
+            "sleep {grandchild} survived"
+        );
     }
 
     #[cfg(unix)]

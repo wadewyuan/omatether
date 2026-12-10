@@ -1753,8 +1753,7 @@ impl Core {
             takeover::tilde(&target.cwd)
         );
         let warning = still_open_warning(&target);
-        if self.threads.get(key).is_some_and(|t| t.turn_running) || self.wakeups.contains_key(key)
-        {
+        if self.threads.get(key).is_some_and(|t| t.turn_running) || self.wakeups.contains_key(key) {
             // Queued as found: by the time this turn ends, "last" may name
             // something else.
             self.deferred
@@ -4189,12 +4188,7 @@ impl Core {
         ))
     }
 
-    fn schedule_cancel(
-        &mut self,
-        platform: &ThreadKey,
-        ids: &[i64],
-        all: bool,
-    ) -> Result<String> {
+    fn schedule_cancel(&mut self, platform: &ThreadKey, ids: &[i64], all: bool) -> Result<String> {
         let chat = platform.to_string();
         if all {
             let count = self.store.cancel_schedules_for_chat(&chat)?;
@@ -4223,10 +4217,7 @@ impl Core {
         self.refresh_next_schedule();
         self.prune_queued_schedules();
         if cancelled.is_empty() {
-            anyhow::bail!(
-                "no active schedule {} in this chat",
-                missing.join(", ")
-            );
+            anyhow::bail!("no active schedule {} in this chat", missing.join(", "));
         }
         let mut msg = format!("Cancelled {}.", cancelled.join(", "));
         if !missing.is_empty() {
@@ -4248,7 +4239,10 @@ impl Core {
             let rel = if job.status == "queued" {
                 "queued behind a turn".to_string()
             } else if job.next_run_at > now_utc {
-                format!("in {}", schedule::format_duration(job.next_run_at - now_utc))
+                format!(
+                    "in {}",
+                    schedule::format_duration(job.next_run_at - now_utc)
+                )
             } else {
                 "due now".to_string()
             };
@@ -4443,8 +4437,13 @@ impl Core {
         now_utc: i64,
     ) -> Result<()> {
         if kind == schedule::Kind::Once || job.remaining_runs == Some(1) {
-            self.store
-                .update_schedule_state(job.id, Some(now_utc), job.next_run_at, Some(0), "done")?;
+            self.store.update_schedule_state(
+                job.id,
+                Some(now_utc),
+                job.next_run_at,
+                Some(0),
+                "done",
+            )?;
             return Ok(());
         }
 
@@ -10255,7 +10254,14 @@ mod tests {
             core.threads
                 .insert(key.clone(), busy_thread(StubAgent::idle(), true));
             core.schedule_add(
-                &key, Some("5m"), None, None, None, None, "night check", base,
+                &key,
+                Some("5m"),
+                None,
+                None,
+                None,
+                None,
+                "night check",
+                base,
                 &schedule::Zone::utc(),
             )
             .unwrap();
@@ -10324,8 +10330,18 @@ mod tests {
         let zone = schedule::Zone::utc();
         core.schedule_add(&key, Some("5m"), None, None, None, None, "a", base, &zone)
             .unwrap();
-        core.schedule_add(&key, None, None, Some("*/10 * * * *"), None, None, "b", base, &zone)
-            .unwrap();
+        core.schedule_add(
+            &key,
+            None,
+            None,
+            Some("*/10 * * * *"),
+            None,
+            None,
+            "b",
+            base,
+            &zone,
+        )
+        .unwrap();
         core.fire_due_schedules(base + 600).await.unwrap();
         assert_eq!(core.queued.get(&key).map(VecDeque::len), Some(2));
 

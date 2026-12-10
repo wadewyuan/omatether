@@ -527,10 +527,12 @@ impl Web {
                     Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
                 }
             }
-            (Method::POST, "/api/upload") => match self.authenticate(request.headers(), peer.ip()) {
-                Ok(device) => self.upload(request, &device).await,
-                Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
-            },
+            (Method::POST, "/api/upload") => {
+                match self.authenticate(request.headers(), peer.ip()) {
+                    Ok(device) => self.upload(request, &device).await,
+                    Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
+                }
+            }
             (Method::GET, p) if p.starts_with("/api/file/") => {
                 match self.authenticate(request.headers(), peer.ip()) {
                     Ok(_) => self.file(&p["/api/file/".len()..]).await,
@@ -1060,11 +1062,17 @@ impl Web {
                     t => {
                         if let Some(rest) = t.strip_prefix("use:") {
                             TaskPick::Use((!rest.is_empty()).then(|| rest.to_string()))
-                        } else if let Some(rest) = t.strip_prefix("queue:").filter(|s| !s.is_empty()) {
+                        } else if let Some(rest) =
+                            t.strip_prefix("queue:").filter(|s| !s.is_empty())
+                        {
                             TaskPick::BusyQueue(rest.to_string())
-                        } else if let Some(rest) = t.strip_prefix("sendnow:").filter(|s| !s.is_empty()) {
+                        } else if let Some(rest) =
+                            t.strip_prefix("sendnow:").filter(|s| !s.is_empty())
+                        {
                             TaskPick::BusySendNow(rest.to_string())
-                        } else if let Some(rest) = t.strip_prefix("subtask:").filter(|s| !s.is_empty()) {
+                        } else if let Some(rest) =
+                            t.strip_prefix("subtask:").filter(|s| !s.is_empty())
+                        {
                             TaskPick::BusyNew(rest.to_string())
                         } else {
                             bail!("unknown choice")
@@ -1321,9 +1329,9 @@ fn load_history(path: &Path) -> Saved {
     };
     let skip = saved.msgs.len().saturating_sub(HISTORY);
     saved.msgs.drain(..skip);
-    saved.msgs.retain(|msg| {
-        !matches!(&msg.body, Body::Choices { choices, .. } if is_one_shot_choices(choices))
-    });
+    saved.msgs.retain(
+        |msg| !matches!(&msg.body, Body::Choices { choices, .. } if is_one_shot_choices(choices)),
+    );
     for msg in &mut saved.msgs {
         if let Body::Question {
             answer: answer @ None,

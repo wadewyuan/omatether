@@ -53,9 +53,8 @@ const EVENT_BUFFER: usize = 256;
 /// Valid `--thinking` values accepted by Pi (`pi --help`). Pi only logs a
 /// stderr warning on unknown levels rather than exiting non-zero, so we check
 /// against this list up front.
-pub const VALID_THINKING_LEVELS: &[&str] = &[
-    "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
+pub const VALID_THINKING_LEVELS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 pub fn validate_thinking_level(level: &str) -> Result<String> {
     let trimmed = level.trim();
@@ -139,7 +138,6 @@ impl Agent for PiSession {
     fn gates_tools(&self) -> bool {
         false
     }
-
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
@@ -593,7 +591,9 @@ pub async fn probe_defaults(
     .await
     {
         return ActiveDefaults {
-            model: catalog.current.or_else(|| requested_model.map(String::from)),
+            model: catalog
+                .current
+                .or_else(|| requested_model.map(String::from)),
             effort: catalog
                 .current_effort
                 .or_else(|| requested_effort.map(String::from))

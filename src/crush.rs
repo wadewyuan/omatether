@@ -108,7 +108,10 @@ impl CrushSession {
     async fn brief_dir(&mut self) -> Option<PathBuf> {
         if self.brief_dir.is_none() {
             let brief = self.brief.clone()?;
-            match crush_dirs().await.and_then(|dirs| write_brief(&dirs.config, &brief)) {
+            match crush_dirs()
+                .await
+                .and_then(|dirs| write_brief(&dirs.config, &brief))
+            {
                 Ok(dir) => self.brief_dir = Some(dir),
                 Err(e) => {
                     tracing::warn!(target: "omatether::crush", "running without the brief: {e:#}");
@@ -131,7 +134,6 @@ impl Agent for CrushSession {
     fn gates_tools(&self) -> bool {
         false
     }
-
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
@@ -489,7 +491,10 @@ fn write_brief(global_config: &Path, brief: &str) -> Result<PathBuf> {
     let dir = root.join(hex).join("crush");
     crate::platform::create_dir_private(&dir)?;
     // Chmod what is already there — see Storage in CLAUDE.md.
-    for step in dir.ancestors().take_while(|d| d.starts_with(&root) && *d != root) {
+    for step in dir
+        .ancestors()
+        .take_while(|d| d.starts_with(&root) && *d != root)
+    {
         crate::platform::tighten_dir(step)?;
     }
 
@@ -700,13 +705,20 @@ mod tests {
     fn the_brief_is_added_to_the_operators_config_not_put_in_its_place() {
         let brief = Path::new("/state/BRIEF.md");
         let theirs = r#"{"options":{"context_paths":["~/notes.md"],"debug":true},"lsp":{"go":{}}}"#;
-        let merged: Value = serde_json::from_str(&config_with_brief(Some(theirs), brief).unwrap()).unwrap();
-        assert_eq!(merged["options"]["context_paths"], json!(["~/notes.md", "/state/BRIEF.md"]));
+        let merged: Value =
+            serde_json::from_str(&config_with_brief(Some(theirs), brief).unwrap()).unwrap();
+        assert_eq!(
+            merged["options"]["context_paths"],
+            json!(["~/notes.md", "/state/BRIEF.md"])
+        );
         assert_eq!(merged["options"]["debug"], json!(true));
         assert_eq!(merged["lsp"], json!({"go": {}}));
 
         let fresh: Value = serde_json::from_str(&config_with_brief(None, brief).unwrap()).unwrap();
-        assert_eq!(fresh, json!({"options": {"context_paths": ["/state/BRIEF.md"]}}));
+        assert_eq!(
+            fresh,
+            json!({"options": {"context_paths": ["/state/BRIEF.md"]}})
+        );
 
         // Not JSON we understand: leave it alone rather than lose it.
         assert!(config_with_brief(Some("{ // comment\n}"), brief).is_none());
@@ -714,7 +726,8 @@ mod tests {
 
     #[test]
     fn dirs_are_read_off_crush_dirs() {
-        let dirs = parse_dirs("/home/u/.config/crush\n/home/u/.local/share/crush\n/etc/crush\n").unwrap();
+        let dirs =
+            parse_dirs("/home/u/.config/crush\n/home/u/.local/share/crush\n/etc/crush\n").unwrap();
         assert_eq!(dirs.config, PathBuf::from("/home/u/.config/crush"));
         assert_eq!(dirs.data, PathBuf::from("/home/u/.local/share/crush"));
         assert!(parse_dirs("").is_err());
@@ -759,10 +772,18 @@ mod tests {
             }
         }
 
-        let (reply, ready) = turn(&mut session, &mut events, "Remember the codeword MANGO. Reply: noted").await;
+        let (reply, ready) = turn(
+            &mut session,
+            &mut events,
+            "Remember the codeword MANGO. Reply: noted",
+        )
+        .await;
         eprintln!("first: {reply:?} ready={ready:?}");
         assert!(ready.is_some(), "the session id comes off -v");
-        assert!(reply.contains("PINEAPPLE"), "the brief was not applied: {reply}");
+        assert!(
+            reply.contains("PINEAPPLE"),
+            "the brief was not applied: {reply}"
+        );
         let (reply, _) = turn(&mut session, &mut events, "What is the codeword? One word.").await;
         eprintln!("second: {reply:?}");
         assert!(reply.contains("MANGO"), "the resume forgot: {reply}");

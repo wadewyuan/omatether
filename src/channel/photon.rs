@@ -100,16 +100,16 @@ impl SentIndex {
         if let Some(task) = self.by_id.get(id) {
             return task.same_chat(chat).then(|| task.clone());
         }
-        let stored = self
-            .store
-            .as_ref()
-            .and_then(|store| match store.message_thread(CHANNEL, id) {
-                Ok(found) => found,
-                Err(e) => {
-                    tracing::warn!("looking up photon reply target {id}: {e:#}");
-                    None
-                }
-            })?;
+        let stored =
+            self.store
+                .as_ref()
+                .and_then(|store| match store.message_thread(CHANNEL, id) {
+                    Ok(found) => found,
+                    Err(e) => {
+                        tracing::warn!("looking up photon reply target {id}: {e:#}");
+                        None
+                    }
+                })?;
         let base = chat.platform();
         let prefix = base.to_string();
         if stored == prefix {

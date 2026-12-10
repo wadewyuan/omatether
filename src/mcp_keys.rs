@@ -33,7 +33,9 @@ pub struct Entry {
 }
 
 pub fn default_path() -> PathBuf {
-    crate::platform::config_home().join("omatether").join("mcp-keys")
+    crate::platform::config_home()
+        .join("omatether")
+        .join("mcp-keys")
 }
 
 /// Every key in the file. A missing file is no keys, not an error.

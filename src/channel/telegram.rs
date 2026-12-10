@@ -484,7 +484,9 @@ impl Telegram {
 
             if clear_keyboard {
                 if let (Some(chat_id), Some(message_id)) = (
-                    msg.get("chat").and_then(|c| c.get("id")).and_then(Value::as_i64),
+                    msg.get("chat")
+                        .and_then(|c| c.get("id"))
+                        .and_then(Value::as_i64),
                     msg.get("message_id").and_then(Value::as_i64),
                 ) {
                     let mut pending = self.clear_on_ack.lock().expect("clear_on_ack");
@@ -832,7 +834,11 @@ impl Channel for Telegram {
             json!({ "callback_query_id": token, "text": note }),
         )
         .await?;
-        let to_clear = self.clear_on_ack.lock().expect("clear_on_ack").remove(token);
+        let to_clear = self
+            .clear_on_ack
+            .lock()
+            .expect("clear_on_ack")
+            .remove(token);
         if let Some((chat_id, message_id)) = to_clear {
             if let Err(e) = self
                 .call(
@@ -1551,7 +1557,9 @@ mod tests {
                         "use:t1" => assert_eq!(pick, TaskPick::Use(Some("t1".into()))),
                         "new" => assert_eq!(pick, TaskPick::New),
                         "queue:abc123" => assert_eq!(pick, TaskPick::BusyQueue("abc123".into())),
-                        "sendnow:abc123" => assert_eq!(pick, TaskPick::BusySendNow("abc123".into())),
+                        "sendnow:abc123" => {
+                            assert_eq!(pick, TaskPick::BusySendNow("abc123".into()))
+                        }
                         "subtask:abc123" => assert_eq!(pick, TaskPick::BusyNew("abc123".into())),
                         other => panic!("unexpected {other}"),
                     }

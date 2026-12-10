@@ -42,7 +42,11 @@ pub const COMMANDS: &[(&str, &str, bool)] = &[
     ("close", "close a subtask by number, all, or this one", true),
     ("cd", "set the working directory", true),
     ("agent", "switch agent (claude, codex, pi, ...)", true),
-    ("resume", "take over a session started outside the chat", true),
+    (
+        "resume",
+        "take over a session started outside the chat",
+        true,
+    ),
     ("model", "which model the agent runs", true),
     ("effort", "reasoning effort level", true),
     ("send", "send me a file the agent made", true),
