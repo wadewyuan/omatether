@@ -38,7 +38,6 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
@@ -79,7 +78,7 @@ pub struct CrushSession {
     env: Vec<(String, String)>,
     events: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
     cancelled: Option<Arc<AtomicBool>>,
 }
 
@@ -146,7 +145,7 @@ impl Agent for CrushSession {
         let resume = self.session_id.lock().await.clone();
         let brief_dir = self.brief_dir().await;
 
-        let mut command = Command::new("crush");
+        let mut command = crate::platform::tokio_command("crush");
         command
             .args(run_args(
                 resume.as_deref(),
@@ -173,9 +172,10 @@ impl Agent for CrushSession {
             }
         };
 
+        let job = crate::platform::ProcessJob::attach(&child);
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
-        *self.child.lock().await = Some(child);
+        *self.child.lock().await = Some((child, job));
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled = Some(cancelled.clone());
 
@@ -218,7 +218,7 @@ impl Agent for CrushSession {
         if let Some(flag) = self.cancelled.take() {
             flag.store(true, Ordering::SeqCst);
         }
-        if let Some(mut child) = self.child.lock().await.take() {
+        if let Some((mut child, _job)) = self.child.lock().await.take() {
             child.kill().await.ok();
         }
         self.busy.store(false, Ordering::SeqCst);
@@ -263,7 +263,7 @@ async fn read_stdout(
     tx: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -290,7 +290,7 @@ async fn read_stdout(
         .and_then(Result::ok)
         .unwrap_or_default();
     let status = match child.lock().await.take() {
-        Some(mut child) => tokio::time::timeout(Duration::from_secs(5), child.wait())
+        Some((mut child, _job)) => tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .ok()
             .and_then(Result::ok),
@@ -404,7 +404,10 @@ struct Dirs {
 async fn crush_dirs() -> Result<Dirs> {
     let output = tokio::time::timeout(
         Duration::from_secs(10),
-        Command::new("crush").arg("dirs").kill_on_drop(true).output(),
+        crate::platform::tokio_command("crush")
+            .arg("dirs")
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     .context("`crush dirs` did not answer within 10s")?
@@ -461,8 +464,6 @@ fn config_with_brief(existing: Option<&str>, brief: &Path) -> Option<String> {
 /// The directory is named by the brief *and* the operator's config, so a
 /// session never has its config rewritten underneath it by another thread's.
 fn write_brief(global_config: &Path, brief: &str) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
     let existing = match std::fs::read_to_string(global_config.join("crush.json")) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -479,10 +480,10 @@ fn write_brief(global_config: &Path, brief: &str) -> Result<PathBuf> {
         .collect();
     let root = crate::dirs_state_home().join("omatether/brief");
     let dir = root.join(hex).join("crush");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    crate::platform::create_dir_private(&dir)?;
     // Chmod what is already there — see Storage in CLAUDE.md.
     for step in dir.ancestors().take_while(|d| d.starts_with(&root) && *d != root) {
-        std::fs::set_permissions(step, std::fs::Permissions::from_mode(0o700))?;
+        crate::platform::tighten_dir(step)?;
     }
 
     let brief_file = dir.join("BRIEF.md");
@@ -497,7 +498,7 @@ fn write_brief(global_config: &Path, brief: &str) -> Result<PathBuf> {
         if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
             let tmp = dir.join(format!(".{name}.tmp"));
             std::fs::write(&tmp, text)?;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            crate::platform::tighten_file(&tmp)?;
             std::fs::rename(&tmp, &path)?;
         }
     }
@@ -579,7 +580,7 @@ pub async fn probe_models(
 
     let output = tokio::time::timeout(
         Duration::from_secs(20),
-        Command::new("crush")
+        crate::platform::tokio_command("crush")
             .arg("models")
             .current_dir(cwd)
             .kill_on_drop(true)

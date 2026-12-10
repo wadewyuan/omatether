@@ -284,17 +284,9 @@ fn pem_to_der(pem: &str) -> Result<CertificateDer<'static>> {
 
 fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     let dir = path.parent().context("no directory")?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    crate::platform::create_dir_private(dir)?;
+    crate::platform::open_private_new(path)
         .with_context(|| format!("writing {}", path.display()))?
         .write_all(text.as_bytes())?;
     Ok(())
@@ -315,13 +307,16 @@ mod tests {
         let second = Tls::load_or_create(&dir, Vec::new()).unwrap();
         assert_eq!(first.fingerprint(), second.fingerprint());
 
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(dir.join("ca.key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join("ca.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -12,12 +12,12 @@ permissions:
 
 jobs:
   test:
-    # macOS too: setup's launchd path and everything that differs from Linux
-    # (no /etc/hostname, a different temp dir) only compiles and runs there.
+    # macOS and Windows too: platform-specific paths, Named Pipes, Job Objects,
+    # and launchd/Task Scheduler XML only compile and run natively there.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

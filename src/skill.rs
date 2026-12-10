@@ -6,7 +6,7 @@
 //! does not exist means that agent is not installed (or keeps skills
 //! elsewhere), and creating it would be guessing.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
@@ -19,10 +19,8 @@ const NAME: &str = "omatether";
 const SKILL_DIRS: &[&str] = &[".agents/skills", ".claude/skills"];
 
 pub fn install(data_home: &Path) -> Result<()> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME is not set")?;
-    let source = data_home.join("omatether/skill").join(NAME);
+    let home = crate::platform::home_dir().context("home directory is not set")?;
+    let source = data_home.join("omatether").join("skill").join(NAME);
     std::fs::create_dir_all(&source).with_context(|| format!("creating {}", source.display()))?;
     std::fs::write(source.join("SKILL.md"), SKILL)?;
     println!("skill    {}", source.display());
@@ -32,33 +30,47 @@ pub fn install(data_home: &Path) -> Result<()> {
         if !dir.is_dir() {
             continue;
         }
-        let link = dir.join(NAME);
-        match std::fs::symlink_metadata(&link) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if std::fs::read_link(&link).ok().as_deref() == Some(source.as_path()) {
-                    println!("present  {}", link.display());
-                    linked += 1;
+        let target = dir.join(NAME);
+        #[cfg(unix)]
+        {
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if std::fs::read_link(&target).ok().as_deref() == Some(source.as_path()) {
+                        println!("present  {}", target.display());
+                        linked += 1;
+                        continue;
+                    }
+                    std::fs::remove_file(&target)?;
+                }
+                Ok(_) => {
+                    println!(
+                        "skipped  {} — something that is not our link is already there",
+                        target.display()
+                    );
                     continue;
                 }
-                std::fs::remove_file(&link)?;
+                Err(_) => {}
             }
-            Ok(_) => {
-                println!(
-                    "skipped  {} — something that is not our link is already there",
-                    link.display()
-                );
-                continue;
-            }
-            Err(_) => {}
+            std::os::unix::fs::symlink(&source, &target)
+                .with_context(|| format!("linking {}", target.display()))?;
+            println!("linked   {}", target.display());
+            linked += 1;
         }
-        std::os::unix::fs::symlink(&source, &link)
-            .with_context(|| format!("linking {}", link.display()))?;
-        println!("linked   {}", link.display());
-        linked += 1;
+        #[cfg(not(unix))]
+        {
+            // Symlinks on Windows require Developer Mode or elevation; write
+            // SKILL.md directly into each discovered skills directory.
+            std::fs::create_dir_all(&target)
+                .with_context(|| format!("creating {}", target.display()))?;
+            std::fs::write(target.join("SKILL.md"), SKILL)
+                .with_context(|| format!("writing {}", target.join("SKILL.md").display()))?;
+            println!("copied   {}", target.display());
+            linked += 1;
+        }
     }
     if linked == 0 {
         println!(
-            "No agent skills directory found under {}. Link {} into your agent's \
+            "No agent skills directory found under {}. Copy or link {} into your agent's \
              skills directory by hand.",
             home.display(),
             source.display()
@@ -73,7 +85,9 @@ mod tests {
 
     #[test]
     fn the_skill_names_itself_and_the_commands_it_teaches() {
-        assert!(SKILL.starts_with("---\nname: omatether\n"));
+        let mut lines = SKILL.lines();
+        assert_eq!(lines.next(), Some("---"));
+        assert_eq!(lines.next(), Some("name: omatether"));
         for command in [
             "task list",
             "task new",

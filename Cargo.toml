@@ -20,8 +20,6 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # SHA-256 and a CSPRNG for MCP API keys. Already in the tree under rustls.
 ring = "0.17"
-# accept(2) without its address: see src/channel/listen.rs. Already in the tree.
-libc = "0.2"
 # rustls rather than the default openssl: one less system dependency for a
 # service that has to start reliably at boot.
 reqwest = { version = "0.12", default-features = false, features = [
@@ -60,6 +58,21 @@ md-5 = "0.10"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 if-addrs = "0.15"
 time = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+# accept(2) without its address: see src/channel/listen.rs. Already in the tree.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Minimal Win32 FFI for process-tree Job Objects and detaching the background
+# console window. Never compiled or linked on Linux or macOS.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 # The paused clock, for the tests that check a timing window without waiting

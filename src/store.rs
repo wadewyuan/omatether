@@ -125,13 +125,7 @@ impl Store {
     /// filesystem with no unix modes — is still a database worth opening, and
     /// failing here would take the service down over a hardening step.
     fn restrict(path: &Path) {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-        let fresh = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path);
+        let fresh = crate::platform::open_private_new(path);
 
         if fresh.is_err() {
             // Already there — or unopenable, which `Connection::open` will
@@ -139,10 +133,7 @@ impl Store {
             for suffix in ["", "-wal", "-shm"] {
                 let mut p = path.as_os_str().to_owned();
                 p.push(suffix);
-                let _ = std::fs::set_permissions(
-                    std::path::Path::new(&p),
-                    std::fs::Permissions::from_mode(0o600),
-                );
+                let _ = crate::platform::tighten_file(std::path::Path::new(&p));
             }
         }
     }
@@ -604,6 +595,7 @@ mod tests {
     /// The thread keys in here are phone numbers and Telegram user ids. Both
     /// the fresh-file path and the chmod-what-is-there path are covered: every
     /// database that already exists was created 0644 by the umask.
+    #[cfg(unix)]
     #[test]
     fn the_database_is_not_readable_by_anyone_else() {
         use std::os::unix::fs::PermissionsExt as _;

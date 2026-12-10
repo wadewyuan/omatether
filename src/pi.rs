@@ -42,7 +42,6 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
@@ -102,7 +101,7 @@ pub struct PiSession {
     events: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
     /// The running turn's process, so `cancel` has something to kill.
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
     /// Per-turn cancellation flag shared with that turn's reader task, so a
     /// killed process does not emit a late `TurnEnd` or clobber a newer turn.
     cancelled: Option<Arc<AtomicBool>>,
@@ -153,7 +152,7 @@ impl Agent for PiSession {
 
         let resume = self.session_id.lock().await.clone();
 
-        let mut command = Command::new("pi");
+        let mut command = crate::platform::tokio_command("pi");
         command.arg("-p").arg("--mode").arg("json");
         // `--session <id>` continues the conversation; omitting it starts one.
         if let Some(id) = &resume {
@@ -195,9 +194,10 @@ impl Agent for PiSession {
             }
         };
 
+        let job = crate::platform::ProcessJob::attach(&child);
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
-        *self.child.lock().await = Some(child);
+        *self.child.lock().await = Some((child, job));
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled = Some(cancelled.clone());
 
@@ -247,7 +247,7 @@ impl Agent for PiSession {
         if let Some(flag) = self.cancelled.take() {
             flag.store(true, Ordering::SeqCst);
         }
-        if let Some(mut child) = self.child.lock().await.take() {
+        if let Some((mut child, _job)) = self.child.lock().await.take() {
             child.kill().await.ok();
         }
         self.busy.store(false, Ordering::SeqCst);
@@ -265,7 +265,7 @@ async fn read_events(
     busy: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     session_id: Arc<Mutex<Option<String>>>,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
     announce_ready: bool,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -608,7 +608,7 @@ pub fn configured_effort() -> Option<String> {
     let dir = std::env::var_os("PI_CODING_AGENT_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi/agent")))?;
+        .or_else(|| crate::platform::home_dir().map(|h| h.join(".pi").join("agent")))?;
     let raw = std::fs::read_to_string(dir.join("settings.json")).ok()?;
     let parsed: Value = serde_json::from_str(&raw).ok()?;
     parsed
@@ -626,7 +626,7 @@ async fn run_rpc_probe(
     requests: &str,
     timeout: Duration,
 ) -> Result<ModelCatalog> {
-    let mut command = Command::new("pi");
+    let mut command = crate::platform::tokio_command("pi");
     command
         .args(["--mode", "rpc", "--no-session"])
         .current_dir(cwd)
@@ -752,7 +752,7 @@ pub fn parse_rpc_probe(out: &str) -> ModelCatalog {
 /// first, and a transient mise network warning can be a long line, so the
 /// table is the only place exactly six fields meet the header's shape.
 pub async fn list_models(cwd: &Path) -> Result<Vec<String>> {
-    let mut command = Command::new("pi");
+    let mut command = crate::platform::tokio_command("pi");
     command
         .arg("--list-models")
         .current_dir(cwd)

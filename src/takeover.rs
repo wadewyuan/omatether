@@ -85,7 +85,7 @@ impl Sources {
     /// and the ACP agents installed. Runs a helper process on Omarchy, so
     /// not on the core's task.
     pub fn live() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::platform::home_dir();
         let claude = agent_home("CLAUDE_CONFIG_DIR", "claude")
             .or_else(|| home.as_ref().map(|h| h.join(".claude")))
             .map(|root| root.join("projects"));
@@ -122,17 +122,20 @@ fn agent_home(var: &str, provider: &str) -> Option<PathBuf> {
     if let Some(dir) = env_dir(var) {
         return Some(dir);
     }
-    if !crate::agent::on_path("omarchy-agent-account-home") {
-        return None;
+    #[cfg(unix)]
+    if crate::agent::on_path("omarchy-agent-account-home") {
+        let out = std::process::Command::new("omarchy-agent-account-home")
+            .arg(provider)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let dir = String::from_utf8(out.stdout).ok()?;
+        let dir = dir.trim();
+        return (out.status.success() && !dir.is_empty()).then(|| PathBuf::from(dir));
     }
-    let out = std::process::Command::new("omarchy-agent-account-home")
-        .arg(provider)
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let dir = String::from_utf8(out.stdout).ok()?;
-    let dir = dir.trim();
-    (out.status.success() && !dir.is_empty()).then(|| PathBuf::from(dir))
+    #[cfg(not(unix))]
+    let _ = provider;
+    None
 }
 
 /// `sessionDir` from pi's settings, relative to the agent directory when it
@@ -697,7 +700,7 @@ fn short_id(id: &str) -> &str {
 }
 
 pub fn tilde(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = crate::platform::home_dir() {
         if let Ok(rest) = path.strip_prefix(&home) {
             return if rest.as_os_str().is_empty() {
                 "~".into()

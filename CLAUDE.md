@@ -469,6 +469,34 @@ AR_aarch64_apple_darwin=ar cargo check --target aarch64-apple-darwin`). It
 must be *named* `clang`, or cc-rs falls back to MSVC flags and writes with
 `-Fo`.
 
+## Windows
+
+Native `x86_64-pc-windows-msvc` support is isolated in `src/platform.rs`,
+`src/windows_task.rs`, and `#[cfg(windows)]` blocks in `src/control.rs` and
+`src/channel/listen.rs`:
+
+- **Target-scoped dependencies:** `windows-sys` lives under
+  `[target.'cfg(windows)'.dependencies]` and `libc` under
+  `[target.'cfg(unix)'.dependencies]`, so Linux and macOS never compile or link
+  any Windows crate.
+- **Control IPC:** `src/control.rs` uses a local Named Pipe
+  (`\\.\pipe\omatether-<hash>`) with `first_pipe_instance(true)` and
+  `reject_remote_clients(true)` instead of a Unix domain socket.
+- **Spawning & cancelling agents:** `platform::tokio_command` resolves
+  `PATHEXT`, unwraps npm `.cmd` shims to `node <script>` directly (avoiding
+  `cmd.exe` quoting and its 8 KB limit), sets `CREATE_NO_WINDOW`, and attaches
+  each session's child to a `ProcessJob` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+  so `/stop` terminates the whole process tree.
+- **Background runner:** `omatether setup` registers a least-privilege per-user
+  Task Scheduler job (`Omatether`, `ExecutionTimeLimit = PT0S`, starts at logon)
+  invoking `omatether.exe serve --dir <home> --log-file <log>`. `init_logging`
+  detaches the console (`FreeConsole`) when `--log-file` is set.
+- **Directories & skills:** Falls back to `%APPDATA%` (config) and
+  `%LOCALAPPDATA%` (state/data); `omatether skill install` copies `SKILL.md`
+  directly instead of requiring Developer Mode symlinks.
+- **Verified on CI (`windows-latest`)**; live end-to-end check on a Windows
+  machine with real agent CLIs and Task Scheduler is still pending.
+
 ## WeChat
 
 `src/channel/weixin.rs` speaks Tencent's iLink bot API

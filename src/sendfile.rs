@@ -58,8 +58,10 @@ fn hidden(relative: &Path) -> bool {
 /// `~/x` as a shell would read it, since that is how a person types a path from a
 /// phone. Only the current user's: `~other` is left alone and reported as not there.
 fn expand_home(written: &str) -> Option<PathBuf> {
-    let rest = written.strip_prefix("~/")?;
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(rest))
+    if written == "~" {
+        return None;
+    }
+    crate::platform::expand_tilde(written)
 }
 
 /// Resolve what the agent wrote into a path this service is willing to send.
@@ -200,6 +202,7 @@ mod tests {
         clean(&s);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_to_a_hidden_file_is_as_hidden_as_the_file() {
         let s = scratch("link");

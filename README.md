@@ -64,10 +64,17 @@ a terminal doesn't show up there, but the agent works on the same files.
 
 ### Get started
 
-You need Linux or a Mac, and at least one coding agent already installed.
+You need Linux, macOS, or Windows, and at least one coding agent already installed.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wadewyuan/omatether/main/install.sh | sh
+omatether setup
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/wadewyuan/omatether/main/install.ps1 | iex
 omatether setup
 ```
 
@@ -75,7 +82,7 @@ On a Mac you can use Homebrew instead: `brew install wadewyuan/tap/omatether`.
 
 `omatether setup` walks you through connecting Telegram (or WeChat, iMessage,
 or the chat page) and starts omatether in the background. Then send your bot a
-message. On Windows, see the [WSL note](docs/guide.md#install).
+message.
 
 ### Handy commands
 
@@ -121,14 +128,13 @@ Facts for an agent reading this repository. Details are in
 Tailscale) to agent CLIs on the same machine: `claude`, `codex`, `pi`,
 `crush`, `opencode`, `grok`, `copilot`, `agy`. Each chat thread is a session
 with its own agent, working directory and conversation. It runs as a systemd
-user service on Linux and a LaunchAgent on macOS.
+user service on Linux, a LaunchAgent on macOS, and a per-user Task Scheduler job on Windows.
 
 **Installing it for a user.**
 
 - `curl -fsSL https://raw.githubusercontent.com/wadewyuan/omatether/main/install.sh | sh`
-  is non-interactive. It installs to `~/.local/bin` (`PREFIX` and
-  `OMATETHER_VERSION` override that). Supported: Linux x86_64, macOS arm64 and
-  x86_64. No native Windows build.
+  (Linux/macOS) or `irm https://raw.githubusercontent.com/wadewyuan/omatether/main/install.ps1 | iex`
+  (Windows) is non-interactive. Supported: Linux x86_64, macOS arm64/x86_64, and Windows x86_64.
 - `omatether setup` is **interactive** and needs the human: a Telegram bot
   token from @BotFather, then a message to the bot so setup learns their user
   id. Have the user run it in a terminal. Don't pipe input into it.
@@ -140,11 +146,12 @@ user service on Linux and a LaunchAgent on macOS.
 
 | What | Where |
 |---|---|
-| Config and secrets | `~/.config/omatether/env` (mode 600) |
-| State, journal, inbox | `~/.local/state/omatether/` |
+| Config and secrets | `~/.config/omatether/env` (`%APPDATA%\omatether\env` on Windows) |
+| State, journal, inbox | `~/.local/state/omatether/` (`%LOCALAPPDATA%\omatether\` on Windows) |
 | Status (Linux) | `systemctl --user status omatether`, logs with `journalctl --user -u omatether` |
 | Status (macOS) | `launchctl print gui/$(id -u)/com.github.wadewyuan.omatether`, log at `~/Library/Logs/omatether.log` |
-| Restart after changing env | `systemctl --user restart omatether` (macOS: `launchctl kickstart -k gui/$(id -u)/com.github.wadewyuan.omatether`) |
+| Status (Windows) | `schtasks /Query /TN Omatether /FO LIST`, log at `%LOCALAPPDATA%\omatether\omatether.log` |
+| Restart after changing env | `systemctl --user restart omatether` (macOS: `launchctl kickstart -k gui/$(id -u)/com.github.wadewyuan.omatether`; Windows: `schtasks /End /TN Omatether; schtasks /Run /TN Omatether`) |
 
 **If omatether started you** (`OMATETHER_THREAD` is set), you can manage
 your own chat with these commands. They talk to the running service:

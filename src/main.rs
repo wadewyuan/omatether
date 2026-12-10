@@ -20,12 +20,14 @@ mod launchd;
 mod mcp_keys;
 mod outbox;
 mod pi;
+mod platform;
 mod render;
 mod sendfile;
 mod setup;
 mod skill;
 mod store;
 mod takeover;
+mod windows_task;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -75,6 +77,11 @@ enum Mode {
         /// first supported agent installed.
         #[arg(long)]
         agent: Option<String>,
+
+        /// Append logs to this file instead of stderr (used by background
+        /// runners like Windows Task Scheduler).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
 
     /// One-time Photon setup: register your phone and report the line to text.
@@ -451,7 +458,7 @@ fn lan_addresses() -> Vec<String> {
 }
 
 fn tailnet_addresses() -> Vec<String> {
-    std::process::Command::new("tailscale")
+    crate::channel::mcp::tailscale_std()
         .args(["ip", "-4"])
         .output()
         .ok()
@@ -540,7 +547,7 @@ async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::
 async fn magic_dns_name() -> Option<String> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        tokio::process::Command::new("tailscale")
+        crate::channel::mcp::tailscale()
             .args(["status", "--json", "--self", "--peers=false"])
             .output(),
     )
@@ -634,18 +641,18 @@ fn mcp_key(action: KeyAction) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "omatether=info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let args = Args::parse();
+
+    let log_file = match &args.command {
+        Mode::Serve { log_file, .. } => log_file.clone(),
+        _ => None,
+    };
+    init_logging(log_file.as_deref())?;
 
     // Before the runtime exists, so no other thread can be reading the
     // environment while it is written. Every subcommand gets it: `serve`
-    // under launchd has no other way to see its credentials, and
-    // `photon-setup` no longer needs them exported by hand.
+    // under launchd / Task Scheduler has no other way to see its credentials,
+    // and `photon-setup` no longer needs them exported by hand.
     let env_file = config::env_path();
     match config::load_into_env(&env_file) {
         Ok(taken) if !taken.is_empty() => {
@@ -655,7 +662,6 @@ fn main() -> Result<()> {
         Err(e) => tracing::warn!("{e:#}"),
     }
 
-    let args = Args::parse();
     // Same rule as the env file: before the runtime. Only `serve`, which a
     // service manager starts with its own fixed PATH; the repl and setup run
     // from a shell and already have the right one.
@@ -676,6 +682,31 @@ fn main() -> Result<()> {
         .block_on(run(args))
 }
 
+fn init_logging(log_file: Option<&Path>) -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "omatether=info".into());
+    if let Some(path) = log_file {
+        if let Some(parent) = path.parent() {
+            platform::create_dir_private(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let file = platform::open_private_append(path)
+            .with_context(|| format!("opening log file {}", path.display()))?;
+        platform::detach_console();
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    }
+    Ok(())
+}
+
 /// Make `omatether` on the agents' `PATH` this very binary, so the skill's
 /// `omatether task …` reaches the `serve` that spawned them.
 ///
@@ -691,9 +722,10 @@ fn put_self_on_path() {
         return;
     };
     let Some(dir) = exe.parent() else { return };
+    let exe_name = format!("omatether{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
     let found = std::env::split_paths(&path)
-        .map(|dir| dir.join("omatether"))
+        .map(|dir| dir.join(&exe_name))
         .find(|candidate| candidate.is_file())
         .and_then(|candidate| candidate.canonicalize().ok());
     if found.as_deref() == Some(exe.as_path()) {
@@ -717,6 +749,7 @@ async fn run(args: Args) -> Result<()> {
             state,
             photon_sidecar,
             agent,
+            log_file: _,
         } => serve(dir, state, photon_sidecar, agent).await,
         Mode::PhotonSetup { phone } => {
             let project_id = std::env::var("OMATETHER_PHOTON_PROJECT_ID")
@@ -1163,21 +1196,12 @@ fn sidecar_candidates(exe: Option<&Path>, data_home: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-/// $XDG_STATE_HOME or ~/.local/state, without pulling in a dirs crate for one
-/// path.
 fn dirs_state_home() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("."))
+    platform::state_home()
 }
 
-/// $XDG_DATA_HOME or ~/.local/share, same deal.
 fn dirs_data_home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."))
+    platform::data_home()
 }
 
 fn default_state_path() -> PathBuf {

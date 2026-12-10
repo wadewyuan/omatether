@@ -33,13 +33,7 @@ pub struct Entry {
 }
 
 pub fn default_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        })
-        .join("omatether/mcp-keys")
+    crate::platform::config_home().join("omatether").join("mcp-keys")
 }
 
 /// Every key in the file. A missing file is no keys, not an error.
@@ -294,13 +288,9 @@ fn save(path: &Path, entries: &[Entry]) -> Result<()> {
 /// new, never half.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
     let dir = path.parent().context("key file has no directory")?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    crate::platform::create_dir_private(dir)?;
 
     let name = path
         .file_name()
@@ -308,11 +298,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
         .to_string_lossy();
     let tmp = dir.join(format!(".{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
+    crate::platform::open_private_new(&tmp)
         .with_context(|| format!("writing {}", tmp.display()))?
         .write_all(text.as_bytes())?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
@@ -371,9 +357,12 @@ mod tests {
 
         let file = std::fs::read_to_string(&path).unwrap();
         assert!(!file.contains(&key), "the key itself must not be stored");
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

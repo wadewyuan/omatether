@@ -19,13 +19,12 @@
 //!
 //! One JSON object per line each way, one request per connection.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 /// Set on every spawned agent: the thread it serves, as the core spells it.
@@ -149,9 +148,26 @@ impl Reply {
 /// What the core receives: the request, and where its answer goes.
 pub type Call = (Request, oneshot::Sender<Reply>);
 
-/// Where a `serve` using `state_dir` listens.
+/// Where a `serve` using `state_dir` listens: a Unix domain socket on Unix,
+/// or a deterministic local Named Pipe on Windows.
 pub fn socket_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("ctl.sock")
+    #[cfg(unix)]
+    {
+        state_dir.join("ctl.sock")
+    }
+    #[cfg(windows)]
+    {
+        let norm = state_dir
+            .canonicalize()
+            .unwrap_or_else(|_| state_dir.to_path_buf());
+        let key = norm.to_string_lossy().to_ascii_lowercase();
+        let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        let hex: String = digest.as_ref()[..12]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        PathBuf::from(format!(r"\\.\pipe\omatether-{hex}"))
+    }
 }
 
 /// Bind the socket and hand each request to the core.
@@ -159,7 +175,11 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
 /// A socket file left by a `serve` that died is removed; one that still
 /// answers means another `serve` owns this state directory, which is refused
 /// rather than stolen.
+#[cfg(unix)]
 pub fn listen(path: &Path) -> Result<mpsc::Receiver<Call>> {
+    use anyhow::bail;
+    use std::os::unix::fs::PermissionsExt as _;
+
     if path.exists() {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
             bail!(
@@ -199,8 +219,58 @@ pub fn listen(path: &Path) -> Result<mpsc::Receiver<Call>> {
     Ok(rx)
 }
 
-async fn serve_one(stream: tokio::net::UnixStream, core: mpsc::Sender<Call>) -> Result<()> {
-    let (read, mut write) = stream.into_split();
+#[cfg(windows)]
+pub fn listen(path: &Path) -> Result<mpsc::Receiver<Call>> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(path)
+        .with_context(|| {
+            format!(
+                "{} is in use — another omatether serve is running on this state",
+                path.display()
+            )
+        })?;
+
+    let pipe_name = path.to_path_buf();
+    let (tx, rx) = mpsc::channel::<Call>(16);
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = server.connect().await {
+                tracing::warn!(target: "omatether::control", "accept: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let next = match ServerOptions::new()
+                .first_pipe_instance(false)
+                .reject_remote_clients(true)
+                .create(&pipe_name)
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    tracing::warn!(target: "omatether::control", "next pipe: {e}");
+                    break;
+                }
+            };
+            let connected = std::mem::replace(&mut server, next);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = serve_one(connected, tx).await {
+                    tracing::warn!(target: "omatether::control", "{e:#}");
+                }
+            });
+        }
+    });
+    Ok(rx)
+}
+
+async fn serve_one<S>(stream: S, core: mpsc::Sender<Call>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read, mut write) = tokio::io::split(stream);
     let mut line = String::new();
     BufReader::new(read.take(MAX_REQUEST))
         .read_line(&mut line)
@@ -224,6 +294,7 @@ async fn serve_one(stream: tokio::net::UnixStream, core: mpsc::Sender<Call>) -> 
     let mut out = serde_json::to_string(&reply)?;
     out.push('\n');
     write.write_all(out.as_bytes()).await?;
+    write.flush().await?;
     Ok(())
 }
 
@@ -246,6 +317,7 @@ pub fn target(thread: Option<String>, default_socket: PathBuf) -> Result<(String
 }
 
 /// The CLI side: one request, one answer.
+#[cfg(unix)]
 pub fn call(socket: &Path, thread: String, op: Op) -> Result<Reply> {
     use std::io::{BufRead as _, Write as _};
 
@@ -259,6 +331,45 @@ pub fn call(socket: &Path, thread: String, op: Op) -> Result<Reply> {
     let mut line = serde_json::to_string(&Request { thread, op })?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
+
+    let mut answer = String::new();
+    std::io::BufReader::new(stream).read_line(&mut answer)?;
+    serde_json::from_str(answer.trim()).context("omatether answered with something unreadable")
+}
+
+#[cfg(windows)]
+pub fn call(socket: &Path, thread: String, op: Op) -> Result<Reply> {
+    use std::io::{BufRead as _, Write as _};
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(socket)
+        {
+            Ok(file) => break file,
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "cannot reach omatether at {} — is `omatether serve` running?",
+                        socket.display()
+                    )
+                });
+            }
+        }
+    };
+    let mut line = serde_json::to_string(&Request { thread, op })?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
 
     let mut answer = String::new();
     std::io::BufReader::new(stream).read_line(&mut answer)?;
@@ -332,8 +443,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = socket_path(&dir);
         let mut calls = listen(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         tokio::spawn(async move {
             let (request, answer) = calls.recv().await.unwrap();

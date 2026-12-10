@@ -1029,27 +1029,35 @@ pub(super) fn in_tailnet(ip: IpAddr) -> bool {
 }
 
 /// The Tailscale CLI. On Linux and with Homebrew's `tailscale` it is on
-/// `PATH`. The macOS apps (App Store and standalone) keep it inside the
-/// bundle, where Tailscale's own docs point an alias, and do not install it
-/// on `PATH` unless asked to — and a LaunchAgent's `PATH` would not see an
-/// alias anyway.
-pub(super) fn tailscale() -> tokio::process::Command {
-    tokio::process::Command::new(tailscale_program(
+/// `PATH`. The macOS apps keep it inside the bundle, and the Windows installer
+/// puts it under `Program Files\Tailscale\tailscale.exe`.
+pub(crate) fn tailscale() -> tokio::process::Command {
+    crate::platform::tokio_command(tailscale_program(
         crate::agent::on_path("tailscale"),
-        Path::new(MACOS_APP_CLI).is_file(),
+        Path::new(APP_CLI).is_file(),
     ))
 }
 
-const MACOS_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+pub(crate) fn tailscale_std() -> std::process::Command {
+    crate::platform::std_command(tailscale_program(
+        crate::agent::on_path("tailscale"),
+        Path::new(APP_CLI).is_file(),
+    ))
+}
+
+#[cfg(not(windows))]
+const APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+#[cfg(windows)]
+const APP_CLI: &str = r"C:\Program Files\Tailscale\tailscale.exe";
 
 /// Whether this machine has a Tailscale CLI at all, on `PATH` or in the app.
 pub(crate) fn tailscale_installed() -> bool {
-    crate::agent::on_path("tailscale") || Path::new(MACOS_APP_CLI).is_file()
+    crate::agent::on_path("tailscale") || Path::new(APP_CLI).is_file()
 }
 
 fn tailscale_program(on_path: bool, app_cli: bool) -> &'static str {
     if !on_path && app_cli {
-        MACOS_APP_CLI
+        APP_CLI
     } else {
         "tailscale"
     }
@@ -1336,7 +1344,7 @@ mod tests {
     fn the_macos_app_cli_is_used_only_when_nothing_is_on_path() {
         assert_eq!(tailscale_program(true, true), "tailscale");
         assert_eq!(tailscale_program(true, false), "tailscale");
-        assert_eq!(tailscale_program(false, true), MACOS_APP_CLI);
+        assert_eq!(tailscale_program(false, true), APP_CLI);
         // Neither: the spawn fails naming `tailscale`, which is the thing to install.
         assert_eq!(tailscale_program(false, false), "tailscale");
     }

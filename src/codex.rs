@@ -29,7 +29,6 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
@@ -67,7 +66,7 @@ pub struct CodexSession {
     events: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
     /// The running turn's process, so `cancel` has something to kill.
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
     /// Per-turn cancellation flag shared with that turn's reader task, so a
     /// killed process does not emit a late `TurnEnd` or clobber a newer turn.
     cancelled: Option<Arc<AtomicBool>>,
@@ -118,7 +117,7 @@ impl Agent for CodexSession {
 
         let resume = self.thread_id.lock().await.clone();
 
-        let mut command = Command::new("codex");
+        let mut command = crate::platform::tokio_command("codex");
         command
             .args(exec_args(
                 resume.as_deref(),
@@ -147,9 +146,10 @@ impl Agent for CodexSession {
             }
         };
 
+        let job = crate::platform::ProcessJob::attach(&child);
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
-        *self.child.lock().await = Some(child);
+        *self.child.lock().await = Some((child, job));
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled = Some(cancelled.clone());
 
@@ -199,7 +199,7 @@ impl Agent for CodexSession {
         if let Some(flag) = self.cancelled.take() {
             flag.store(true, Ordering::SeqCst);
         }
-        if let Some(mut child) = self.child.lock().await.take() {
+        if let Some((mut child, _job)) = self.child.lock().await.take() {
             child.kill().await.ok();
         }
         self.busy.store(false, Ordering::SeqCst);
@@ -218,7 +218,7 @@ async fn read_events(
     busy: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     thread_id: Arc<Mutex<Option<String>>>,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
     announce_ready: bool,
     stderr: tokio::task::JoinHandle<Option<String>>,
 ) {
@@ -424,7 +424,7 @@ impl ParsedCodexModels {
 }
 
 async fn debug_models(cwd: &Path, timeout: Duration) -> Result<ParsedCodexModels> {
-    let mut command = Command::new("codex");
+    let mut command = crate::platform::tokio_command("codex");
     command
         .arg("debug")
         .arg("models")
@@ -450,7 +450,7 @@ fn codex_home_dir() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .or_else(|| crate::platform::home_dir().map(|h| h.join(".codex")))
 }
 
 /// Read top-level `model = "..."` from Codex's config.toml files.

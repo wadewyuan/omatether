@@ -1012,18 +1012,13 @@ fn load_state(path: &Path) -> State {
 /// the bot speak to people.
 fn save_state(path: &Path, state: &State) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let dir = path.parent().context("state path has no directory")?;
-    std::fs::create_dir_all(dir)?;
+    crate::platform::create_dir_private(dir)?;
     let tmp = path.with_extension("json.tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut file = crate::platform::open_private_truncate(&tmp)?;
     file.write_all(serde_json::to_string(state)?.as_bytes())?;
     file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -1295,9 +1290,12 @@ mod tests {
         };
         save_state(&path, &state).unwrap();
         assert_eq!(load_state(&path), state);
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let wx = channel(&dir);
         assert_eq!(wx.context_token("me@im.wechat").as_deref(), Some("ctx"));
         std::fs::remove_dir_all(&dir).ok();

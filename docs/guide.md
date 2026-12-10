@@ -30,24 +30,23 @@ omatether setup
 On Arch, `contrib/PKGBUILD` (from source) and `contrib/PKGBUILD.bin`
 (prebuilt) build with `makepkg -si`; they are not on the AUR yet.
 
-Windows has no native build. Under WSL2 the Linux install script should
-work, but this is untested: setup needs systemd, so turn it on first by
-putting
+On Windows (x86_64), run the PowerShell install script:
 
-```ini
-[boot]
-systemd=true
+```powershell
+irm https://raw.githubusercontent.com/wadewyuan/omatether/main/install.ps1 | iex
+omatether setup
 ```
 
-in `/etc/wsl.conf` and running `wsl --shutdown` from Windows. The agents
-have to be installed inside WSL too. The bot is only reachable while WSL is
-running, so it goes quiet when Windows sleeps or WSL shuts down.
+`omatether setup` registers a per-user Task Scheduler job (`Omatether`) that
+starts at logon with no admin prompt, logs to
+`%LOCALAPPDATA%\omatether\omatether.log`, and reads credentials from
+`%APPDATA%\omatether\env`. If you prefer running inside WSL2, the Linux
+install script also works once systemd is enabled in `/etc/wsl.conf`.
 
 Anywhere else, build it with `cargo install --locked --path .` from a checkout and run
-`omatether setup`. It runs as a systemd user service on Linux and a
-LaunchAgent on macOS. A Mac that is asleep can't answer, so if it's a laptop
-you want reachable, turn on *Prevent automatic sleeping when the display is
-off* (on power adapter) in System Settings → Battery → Options.
+`omatether setup`. It runs as a systemd user service on Linux, a LaunchAgent on
+macOS, and a Task Scheduler job on Windows. A laptop that is asleep can't
+answer, so turn off sleep on power if you want it reachable.
 
 You need at least one agent CLI on the machine (`claude`, `codex`, `pi`,
 `crush`, `opencode`, `grok`, `copilot` or `agy`), plus `node` if you want iMessage and
