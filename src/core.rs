@@ -161,6 +161,35 @@ struct PendingBusy {
 }
 
 /// A prompt queued to run on a task as soon as its current turn finishes.
+/// What to do with a prompt that arrived while its task was busy.
+#[derive(Clone, Copy)]
+enum BusyChoice {
+    Queue,
+    SendNow,
+    Subtask,
+}
+
+impl BusyChoice {
+    /// The numbered reply that picks it, as the busy message lists them.
+    fn from_index(n: usize) -> Option<Self> {
+        match n {
+            1 => Some(Self::Queue),
+            2 => Some(Self::SendNow),
+            3 => Some(Self::Subtask),
+            _ => None,
+        }
+    }
+
+    /// What a button tap is acknowledged with.
+    fn ack(self) -> &'static str {
+        match self {
+            Self::Queue => "Queued",
+            Self::SendNow => "Sending now",
+            Self::Subtask => "Started subtask",
+        }
+    }
+}
+
 struct QueuedPrompt {
     prompt: String,
     record: String,
@@ -200,6 +229,35 @@ enum ModelProbe {
                 + Sync,
         >,
     ),
+}
+
+impl ModelProbe {
+    fn is_live(&self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// `agent`'s model catalog in `cwd`, from its CLI or config — or, in
+    /// tests, from the stub.
+    async fn catalog(
+        &self,
+        agent: &str,
+        cwd: &std::path::Path,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+    ) -> Result<agent::ModelCatalog> {
+        match self {
+            Self::Live => agent::probe_models(agent, cwd, requested_model, requested_effort).await,
+            #[cfg(test)]
+            Self::Disabled if agent::needs_session_for_models(agent) => Err(anyhow::anyhow!(
+                "{agent}'s model list comes with a live session — send it a message \
+                 first, and /model will show it"
+            )),
+            #[cfg(test)]
+            Self::Disabled => Err(anyhow::anyhow!("model probing disabled in test")),
+            #[cfg(test)]
+            Self::Stub(probe) => probe(agent, cwd, requested_model),
+        }
+    }
 }
 
 pub struct Core {
@@ -622,20 +680,9 @@ impl Core {
         if let Command::Prompt(body) = command {
             if let Some(pending) = self.busy_pending.get(&chat).cloned() {
                 if files.is_empty() {
-                    match bare_index(&body) {
-                        Some(1) => {
-                            self.busy_pending.remove(&chat);
-                            return self.queue_busy_prompt(pending).await;
-                        }
-                        Some(2) => {
-                            self.busy_pending.remove(&chat);
-                            return self.send_now_busy_prompt(pending).await;
-                        }
-                        Some(3) => {
-                            self.busy_pending.remove(&chat);
-                            return self.subtask_busy_prompt(pending).await;
-                        }
-                        _ => {}
+                    if let Some(choice) = bare_index(&body).and_then(BusyChoice::from_index) {
+                        self.busy_pending.remove(&chat);
+                        return self.run_busy_choice(pending, choice).await;
                     }
                 }
                 self.busy_pending.remove(&chat);
@@ -1172,9 +1219,10 @@ impl Core {
                 defaults
             }
             #[cfg(test)]
-            ModelProbe::Disabled => agent::ActiveDefaults::default(),
-            #[cfg(test)]
-            ModelProbe::Stub(probe) => probe(&state.agent, &cwd, state.requested_model.as_deref())
+            ModelProbe::Disabled | ModelProbe::Stub(_) => self
+                .model_probe
+                .catalog(&state.agent, &cwd, state.requested_model.as_deref(), None)
+                .await
                 .map(|c| agent::ActiveDefaults {
                     model: c.current,
                     effort: c.current_effort,
@@ -2160,7 +2208,7 @@ impl Core {
         // agent validates and applies the effort level immediately rather than
         // accepting an unverified string.
         if !self.threads.contains_key(key)
-            && matches!(self.model_probe, ModelProbe::Live)
+            && self.model_probe.is_live()
             && agent::supports_session_prewarm(&state.agent)
             && PathBuf::from(&state.cwd).is_dir()
         {
@@ -2189,7 +2237,7 @@ impl Core {
                             return Ok(Err(format!("{} would not take that: {e}", state.agent)));
                         }
                     },
-                    Some(agent::Backend::Codex) if matches!(self.model_probe, ModelProbe::Live) => {
+                    Some(agent::Backend::Codex) if self.model_probe.is_live() => {
                         let cwd = PathBuf::from(&state.cwd);
                         let active_model =
                             state.model.as_deref().or(state.requested_model.as_deref());
@@ -2207,7 +2255,7 @@ impl Core {
                 },
                 None => {
                     let cwd = PathBuf::from(&state.cwd);
-                    if matches!(self.model_probe, ModelProbe::Live) && cwd.is_dir() {
+                    if self.model_probe.is_live() && cwd.is_dir() {
                         agent::probe_defaults(
                             &state.agent,
                             &cwd,
@@ -2260,7 +2308,7 @@ impl Core {
         mut state: crate::store::ThreadState,
     ) -> Result<()> {
         if !self.threads.contains_key(key)
-            && matches!(self.model_probe, ModelProbe::Live)
+            && self.model_probe.is_live()
             && agent::supports_session_prewarm(&state.agent)
             && PathBuf::from(&state.cwd).is_dir()
         {
@@ -2334,21 +2382,14 @@ impl Core {
         let probe_tx = self.model_probe_tx.clone();
 
         tokio::spawn(async move {
-            let probed = match probe_mode {
-                ModelProbe::Live => {
-                    agent::probe_models(
-                        &name,
-                        &cwd,
-                        requested_model.as_deref(),
-                        requested_effort.as_deref(),
-                    )
-                    .await
-                }
-                #[cfg(test)]
-                ModelProbe::Disabled => Err(anyhow::anyhow!("effort probing disabled in test")),
-                #[cfg(test)]
-                ModelProbe::Stub(probe) => probe(&name, &cwd, requested_model.as_deref()),
-            };
+            let probed = probe_mode
+                .catalog(
+                    &name,
+                    &cwd,
+                    requested_model.as_deref(),
+                    requested_effort.as_deref(),
+                )
+                .await;
 
             let (discovered_model, discovered_effort, tail) = match probed {
                 Ok(catalog) => {
@@ -2406,7 +2447,7 @@ impl Core {
         // session handshake (no prompt / no token spend). Prewarm the live
         // session on first `/model` so the first check answers completely.
         if !self.threads.contains_key(key)
-            && matches!(self.model_probe, ModelProbe::Live)
+            && self.model_probe.is_live()
             && agent::needs_session_for_models(&state.agent)
         {
             match self.ensure_thread(key).await {
@@ -2504,30 +2545,14 @@ impl Core {
         let probe_tx = self.model_probe_tx.clone();
 
         tokio::spawn(async move {
-            let probed = match probe_mode {
-                ModelProbe::Live => {
-                    agent::probe_models(
-                        &name,
-                        &cwd,
-                        requested_model.as_deref(),
-                        requested_effort.as_deref(),
-                    )
-                    .await
-                }
-                #[cfg(test)]
-                ModelProbe::Disabled => {
-                    if agent::needs_session_for_models(&name) {
-                        Err(anyhow::anyhow!(
-                            "{name}'s model list comes with a live session — send it a message \
-                             first, and /model will show it"
-                        ))
-                    } else {
-                        Err(anyhow::anyhow!("model probing disabled in test"))
-                    }
-                }
-                #[cfg(test)]
-                ModelProbe::Stub(probe) => probe(&name, &cwd, requested_model.as_deref()),
-            };
+            let probed = probe_mode
+                .catalog(
+                    &name,
+                    &cwd,
+                    requested_model.as_deref(),
+                    requested_effort.as_deref(),
+                )
+                .await;
 
             let (discovered_model, discovered_effort, tail) = match probed {
                 Ok(catalog) => {
@@ -2660,47 +2685,53 @@ impl Core {
                 self.focus_task(platform, id)
             }
             TaskPick::BusyQueue(token) => {
-                let matches = self
-                    .busy_pending
-                    .get(&chat)
-                    .is_some_and(|pending| pending.token == token);
-                if !matches {
-                    ack_tap(self, "Already handled");
-                    self.say(&current, "That prompt has moved on.")?;
-                    return Ok(current);
-                }
-                let pending = self.busy_pending.remove(&chat).expect("just matched");
-                ack_tap(self, "Queued");
-                self.queue_busy_prompt(pending).await
+                self.on_busy_choice(&chat, &current, &token, BusyChoice::Queue, ack_tap)
+                    .await
             }
             TaskPick::BusySendNow(token) => {
-                let matches = self
-                    .busy_pending
-                    .get(&chat)
-                    .is_some_and(|pending| pending.token == token);
-                if !matches {
-                    ack_tap(self, "Already handled");
-                    self.say(&current, "That prompt has moved on.")?;
-                    return Ok(current);
-                }
-                let pending = self.busy_pending.remove(&chat).expect("just matched");
-                ack_tap(self, "Sending now");
-                self.send_now_busy_prompt(pending).await
+                self.on_busy_choice(&chat, &current, &token, BusyChoice::SendNow, ack_tap)
+                    .await
             }
             TaskPick::BusyNew(token) => {
-                let matches = self
-                    .busy_pending
-                    .get(&chat)
-                    .is_some_and(|pending| pending.token == token);
-                if !matches {
-                    ack_tap(self, "Already handled");
-                    self.say(&current, "That prompt has moved on.")?;
-                    return Ok(current);
-                }
-                let pending = self.busy_pending.remove(&chat).expect("just matched");
-                ack_tap(self, "Started subtask");
-                self.subtask_busy_prompt(pending).await
+                self.on_busy_choice(&chat, &current, &token, BusyChoice::Subtask, ack_tap)
+                    .await
             }
+        }
+    }
+
+    /// One of the three answers to "that task is busy", by button or by
+    /// number. A token that no longer matches the pending prompt is a stale
+    /// button, answered as such.
+    async fn on_busy_choice(
+        &mut self,
+        chat: &str,
+        current: &ThreadKey,
+        token: &str,
+        choice: BusyChoice,
+        ack_tap: impl Fn(&mut Self, &str),
+    ) -> Result<ThreadKey> {
+        let pending = match self.busy_pending.get(chat) {
+            Some(pending) if pending.token == token => self.busy_pending.remove(chat),
+            _ => None,
+        };
+        let Some(pending) = pending else {
+            ack_tap(self, "Already handled");
+            self.say(current, "That prompt has moved on.")?;
+            return Ok(current.clone());
+        };
+        ack_tap(self, choice.ack());
+        self.run_busy_choice(pending, choice).await
+    }
+
+    async fn run_busy_choice(
+        &mut self,
+        pending: PendingBusy,
+        choice: BusyChoice,
+    ) -> Result<ThreadKey> {
+        match choice {
+            BusyChoice::Queue => self.queue_busy_prompt(pending).await,
+            BusyChoice::SendNow => self.send_now_busy_prompt(pending).await,
+            BusyChoice::Subtask => self.subtask_busy_prompt(pending).await,
         }
     }
 
@@ -4856,22 +4887,16 @@ impl Core {
                 };
                 if offered.is_empty() {
                     let cwd = PathBuf::from(&state.cwd);
-                    let probed = match &self.model_probe {
-                        ModelProbe::Live => agent::probe_models(
+                    let probed = self
+                        .model_probe
+                        .catalog(
                             &state.agent,
                             &cwd,
                             state.requested_model.as_deref(),
                             state.requested_effort.as_deref(),
                         )
                         .await
-                        .ok(),
-                        #[cfg(test)]
-                        ModelProbe::Disabled => None,
-                        #[cfg(test)]
-                        ModelProbe::Stub(probe) => {
-                            probe(&state.agent, &cwd, state.requested_model.as_deref()).ok()
-                        }
-                    };
+                        .ok();
                     if let Some(catalog) = probed {
                         if active_model.is_none() {
                             active_model = catalog.current;
@@ -4953,22 +4978,16 @@ impl Core {
                 };
                 if offered.is_empty() && !self.threads.contains_key(key) {
                     let cwd = PathBuf::from(&state.cwd);
-                    let probed = match &self.model_probe {
-                        ModelProbe::Live => agent::probe_models(
+                    let probed = self
+                        .model_probe
+                        .catalog(
                             &state.agent,
                             &cwd,
                             state.requested_model.as_deref(),
                             state.requested_effort.as_deref(),
                         )
                         .await
-                        .ok(),
-                        #[cfg(test)]
-                        ModelProbe::Disabled => None,
-                        #[cfg(test)]
-                        ModelProbe::Stub(probe) => {
-                            probe(&state.agent, &cwd, state.requested_model.as_deref()).ok()
-                        }
-                    };
+                        .ok();
                     if let Some(catalog) = probed {
                         if active_model.is_none() {
                             active_model = catalog.current;

@@ -398,6 +398,20 @@ pub enum Audience {
     Agent,
 }
 
+/// `text`, or its first `max` characters and a note that it was cut.
+///
+/// Insurance, not the way a long turn is handled: the core pages a turn into
+/// messages well under any platform's limit before it gets here, so what this
+/// still catches is a standalone note — and it says it cut, rather than
+/// letting the platform refuse the message outright.
+pub(crate) fn clip(max: usize, text: &str) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max).collect();
+    format!("{kept}\n\n… truncated")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

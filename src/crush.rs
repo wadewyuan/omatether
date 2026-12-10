@@ -328,9 +328,15 @@ async fn read_stderr(
         match classify(&line) {
             Line::Session(id) => {
                 tracing::debug!(target: "omatether::crush", "{line}");
-                let changed = session_id.lock().await.as_deref() != Some(id.as_str());
+                let changed = {
+                    let mut current = session_id.lock().await;
+                    let changed = current.as_deref() != Some(id.as_str());
+                    if changed {
+                        *current = Some(id.clone());
+                    }
+                    changed
+                };
                 if changed {
-                    *session_id.lock().await = Some(id.clone());
                     let _ = tx
                         .send(AgentEvent::Ready {
                             session_id: id,

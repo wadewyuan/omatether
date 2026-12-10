@@ -434,7 +434,7 @@ impl Photon {
             .post(format!("{}/send", self.base))
             .header("x-omatether-token", &self.token)
             .timeout(Duration::from_secs(30))
-            .json(&json!({ "spaceId": thread.chat_id, "text": clip(text), "format": format }))
+            .json(&json!({ "spaceId": thread.chat_id, "text": super::clip(MAX_TEXT, text), "format": format }))
             .send()
             .await
             .context("photon /send")?
@@ -495,7 +495,7 @@ impl Channel for Photon {
             .json(&json!({
                 "spaceId": thread.chat_id,
                 "path": path,
-                "caption": clip(caption),
+                "caption": super::clip(MAX_TEXT, caption),
             }))
             .send()
             .await
@@ -851,14 +851,6 @@ fn digits(value: &str) -> String {
     value.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
-fn clip(text: &str) -> String {
-    if text.chars().count() <= MAX_TEXT {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(MAX_TEXT).collect();
-    format!("{kept}\n\n… truncated")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,7 +1083,7 @@ mod tests {
 
     #[test]
     fn long_text_is_clipped() {
-        let clipped = clip(&"x".repeat(MAX_TEXT + 100));
+        let clipped = crate::channel::clip(MAX_TEXT, &"x".repeat(MAX_TEXT + 100));
         assert!(clipped.ends_with("… truncated"));
     }
 
