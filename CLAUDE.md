@@ -1434,6 +1434,16 @@ tarball puts `photon-sidecar/` beside the binary, and the formula installs it
 to `share/omatether/`; `default_sidecar_dir` looks in both. The Linux
 tarball's name is what AUR's `PKGBUILD.bin` downloads — do not rename it.
 
+**The checksums are filled in by CI, not committed.** `contrib/PKGBUILD`
+and `PKGBUILD.bin` say `sha256sums=('SKIP')`: a commit cannot carry the
+hash of GitHub's archive of itself, and the Linux tarball does not exist
+until the release builds it. So every release was a version-bump commit and
+then a hand-made "update the checksums" commit, by a download from this
+machine that once stalled for minutes on codeload. `pkgbuild.yml`, called by
+`release.yml` after publish, renders both with the pinned hash and attaches
+them to the release; run it by hand (`gh workflow run pkgbuild.yml -f
+tag=v…`) for a release made before it existed.
+
 makepkg **caches downloaded sources by filename** — a same-named tarball
 from an earlier test build is reused silently. When a local test seems to
 ignore your changes, delete the cached tarball first.

@@ -22,8 +22,9 @@ optdepends=(
   'crush-bin: crush agent backend'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/omatether-$pkgver-x86_64-unknown-linux-gnu.tar.gz")
-# Regenerate with updpkgsums after each tag; it matches the release's .sha256.
-sha256sums=('263426bab2dce8b7e268c85a29925ce3ad324cb8ef2b344de21108b28587b604')
+# SKIP here because a commit cannot hold this hash: the release carries a
+# copy with it filled in (.github/workflows/pkgbuild.yml). Use that one.
+sha256sums=('SKIP')
 
 package() {
   cd "omatether-$pkgver-x86_64-unknown-linux-gnu"

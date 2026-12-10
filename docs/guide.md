@@ -27,8 +27,10 @@ brew install wadewyuan/tap/omatether
 omatether setup
 ```
 
-On Arch, `contrib/PKGBUILD` (from source) and `contrib/PKGBUILD.bin`
-(prebuilt) build with `makepkg -si`; they are not on the AUR yet.
+On Arch, each release carries `PKGBUILD` (from source) and `PKGBUILD.bin`
+(prebuilt) with their checksums filled in; download one (rename
+`PKGBUILD.bin` to `PKGBUILD`) next to `contrib/omatether.install` and run
+`makepkg -si`. They are not on the AUR yet.
 
 On Windows (x86_64), run the PowerShell install script:
 
