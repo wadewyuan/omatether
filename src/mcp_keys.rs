@@ -104,10 +104,7 @@ pub fn add(path: &Path, name: &str) -> Result<String> {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     );
 
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let created = now();
     entries.push(Entry {
         name: name.to_string(),
         hash: digest(&key),
@@ -147,10 +144,7 @@ pub fn digest_hex(text: &str) -> String {
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_second().try_into().unwrap_or(0)
 }
 
 /// Every offer still open. Expired ones are dropped as they are read.

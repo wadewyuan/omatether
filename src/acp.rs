@@ -2770,17 +2770,4 @@ with open(marker, "a") as f:
         assert_eq!(listed[1].cwd, PathBuf::from("/w"));
         assert!(parse_session_list(&json!({})).is_empty());
     }
-
-    /// `cargo test -- --ignored live_list_sessions --nocapture`
-    #[tokio::test]
-    #[ignore]
-    async fn live_list_sessions() {
-        for agent in ["opencode", "copilot", "grok", "agy"] {
-            let listed = list_sessions(agent, Duration::from_secs(20)).await;
-            match listed {
-                Ok(l) => println!("{agent}: {} sessions, first {:?}", l.len(), l.first()),
-                Err(e) => println!("{agent}: {e:#}"),
-            }
-        }
-    }
 }

@@ -8,8 +8,6 @@
 //! safely from any thread, which `time`'s local offset does not on Unix (it
 //! refuses once a second thread exists, and `serve` has one by then).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
@@ -119,10 +117,7 @@ impl Zone {
 
 /// Current wall-clock UTC timestamp in whole seconds.
 pub fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    Timestamp::now().as_second()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

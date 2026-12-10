@@ -373,6 +373,31 @@ mod tests {
         );
     }
 
+    /// RFC 8291 Appendix A: the worked example's keys give its CEK and
+    /// nonce. The round trip above decrypts with this same `derive`, so only
+    /// a known answer catches a mistake in it.
+    #[test]
+    fn key_derivation_matches_rfc_8291() {
+        use base64::Engine as _;
+        let b64 = |s: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(s)
+                .unwrap()
+        };
+        let ecdh = b64("kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs");
+        let auth = b64("BTBZMqHH6r4Tts7J_aSIgg");
+        let ua_public = b64(
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        );
+        let as_public = b64(
+            "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+        );
+        let salt = b64("DGv6ra1nlYgDCS1FRnbzlw");
+        let (cek, nonce) = derive(&ecdh, &auth, &ua_public, &as_public, &salt).unwrap();
+        assert_eq!(cek.as_slice(), b64("oIhVW04MRdy2XN9CiKLxTg").as_slice());
+        assert_eq!(nonce.as_slice(), b64("4h_95klXJ5E_qnoN").as_slice());
+    }
+
     #[test]
     fn the_vapid_token_verifies_against_the_public_key() {
         let dir = std::env::temp_dir().join(format!("omt-push-{}", uuid::Uuid::new_v4()));
@@ -425,22 +450,5 @@ mod tests {
             plain_text("<b>Done</b> — see <code>a &lt; b</code>\n• next"),
             "Done — see a < b • next"
         );
-    }
-}
-
-#[cfg(test)]
-mod interop {
-    /// Prints a payload encrypted to `OMT_UA_PUB` / `OMT_AUTH`, so an
-    /// independent implementation (Node's crypto) can decrypt it:
-    /// `OMT_UA_PUB=… OMT_AUTH=… cargo test -- --ignored push_interop --nocapture`
-    #[test]
-    #[ignore]
-    fn push_interop() {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let ua = b64.decode(std::env::var("OMT_UA_PUB").unwrap()).unwrap();
-        let auth = b64.decode(std::env::var("OMT_AUTH").unwrap()).unwrap();
-        let body = super::encrypt(&ua, &auth, b"hello from omatether").unwrap();
-        println!("BODY={}", b64.encode(body));
     }
 }
