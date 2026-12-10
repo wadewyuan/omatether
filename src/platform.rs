@@ -141,6 +141,7 @@ pub fn tighten_file(path: &Path) -> io::Result<()> {
 }
 
 fn private_open_options() -> OpenOptions {
+    #[allow(unused_mut)]
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
