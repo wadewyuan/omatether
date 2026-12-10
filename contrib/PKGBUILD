@@ -24,8 +24,9 @@ optdepends=(
   'crush-bin: crush agent backend'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Regenerate with updpkgsums after each tag.
-sha256sums=('cc1a95e9fb27e09b34eead983e3ae36f19d767f80c95e7579f77501f3b3208be')
+# SKIP here because a commit cannot hold this hash: the release carries a
+# copy with it filled in (.github/workflows/pkgbuild.yml). Use that one.
+sha256sums=('SKIP')
 
 # Everything that needs the network happens here, so build() and check()
 # run offline, per the Arch Rust package guidelines.

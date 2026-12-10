@@ -1,7 +1,8 @@
 name: release
 
 # Tags shaped v1.2.3 build one tarball per platform and attach them, with a
-# Homebrew formula carrying their checksums, to a GitHub release:
+# Homebrew formula and the two Arch PKGBUILDs carrying their checksums (the
+# PKGBUILDs through pkgbuild.yml), to a GitHub release:
 #
 # - x86_64 Linux (Omarchy's arch): the binary, the bundled Photon sidecar and
 #   the packaged systemd user unit. AUR's omatether-bin consumes this one, by
@@ -142,3 +143,9 @@ jobs:
             omatether-*.zip
             omatether-*.zip.sha256
             omatether.rb
+
+  pkgbuild:
+    needs: publish
+    uses: ./.github/workflows/pkgbuild.yml
+    with:
+      tag: ${{ github.ref_name }}

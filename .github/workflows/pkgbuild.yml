@@ -1,0 +1,68 @@
+name: pkgbuild
+
+# Fills in the two Arch PKGBUILDs for a release and attaches them to it, as
+# release.yml does for the Homebrew formula. The checksums cannot live in the
+# tagged commit: the source archive's hash is a hash of that commit, and the
+# binary tarball does not exist until the release is built. So the files in
+# contrib/ carry SKIP, and the release carries the pinned copies:
+#
+# - PKGBUILD      <- contrib/PKGBUILD, sha256 of GitHub's archive of the tag
+# - PKGBUILD.bin  <- contrib/PKGBUILD.bin, sha256 of the Linux tarball
+#
+# Called by release.yml once the release exists. Run it by hand with a tag to
+# (re)attach them to a release made before this workflow did.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.2.2"
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Fetch what the checksums are of
+        run: |
+          V="${TAG#v}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "omatether-$V-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --max-time 300 \
+            -o source.tar.gz \
+            "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz"
+
+      - name: Render the PKGBUILDs
+        run: |
+          V="${TAG#v}"
+          render() { # template, output, sha256
+            sed -e "s/^pkgver=.*/pkgver=$V/" \
+                -e "s/^sha256sums=(.*)/sha256sums=('$3')/" "$1" > "$2"
+            grep -qx "pkgver=$V" "$2"
+            grep -qx "sha256sums=('$3')" "$2"
+          }
+          render contrib/PKGBUILD PKGBUILD \
+            "$(sha256sum source.tar.gz | cut -d' ' -f1)"
+          render contrib/PKGBUILD.bin PKGBUILD.bin \
+            "$(sha256sum "omatether-$V-x86_64-unknown-linux-gnu.tar.gz" | cut -d' ' -f1)"
+          grep -H -e '^pkgver=' -e '^sha256sums=' PKGBUILD PKGBUILD.bin
+
+      - name: Attach them to the release
+        run: |
+          gh release upload "$TAG" PKGBUILD PKGBUILD.bin \
+            --repo "$GITHUB_REPOSITORY" --clobber
