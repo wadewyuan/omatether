@@ -86,6 +86,10 @@ const MAX_WAIT: u64 = 600;
 /// newest end of it, which is what says where the agent is now.
 const PROGRESS_SHOWN: usize = 3000;
 
+/// How long an idle session's last result waits for `get_result` before the
+/// session is forgotten.
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How long a `tailscale whois` answer is trusted.
 const WHOIS_TTL: Duration = Duration::from_secs(600);
 
@@ -562,6 +566,10 @@ impl Mcp {
     ) -> Result<()> {
         {
             let mut sessions = self.sessions.lock().unwrap();
+            // Callers name sessions freely, so one left alone for long enough
+            // is let go here rather than kept, results and all, for good.
+            sessions
+                .retain(|_, session| session.busy || session.since.elapsed() < SESSION_IDLE_TTL);
             let session = sessions.entry(key.to_string()).or_default();
             if exclusive && session.busy {
                 bail!(

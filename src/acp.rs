@@ -304,6 +304,21 @@ struct Shared {
     thinking: AtomicBool,
 }
 
+/// Removes a request's reply slot from [`Shared::waiting`] when dropped.
+struct WaitingSlot<'a> {
+    waiting: &'a Mutex<HashMap<u64, Waiting>>,
+    id: u64,
+}
+
+impl Drop for WaitingSlot<'_> {
+    fn drop(&mut self) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 #[derive(Default)]
 struct ToolState {
     frame: Map<String, Value>,
@@ -345,6 +360,12 @@ impl Shared {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.waiting.lock().unwrap().insert(id, Waiting::Reply(tx));
+        // However this ends — an answer, a failed send, a timeout, or the
+        // caller dropping this future — the slot does not outlive it.
+        let _slot = WaitingSlot {
+            waiting: &self.waiting,
+            id,
+        };
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
 
         match tokio::time::timeout(timeout, rx).await {
@@ -352,7 +373,6 @@ impl Shared {
             Ok(Ok(Err(message))) => Err(anyhow!(message)),
             Ok(Err(_)) => Err(anyhow!("{} exited{}", self.agent, self.stderr_tail())),
             Err(_) => {
-                self.waiting.lock().unwrap().remove(&id);
                 bail!(
                     "{} did not answer {method} within {}s",
                     self.agent,
@@ -2022,6 +2042,44 @@ fn parse_session_list(result: &Value) -> Vec<Listed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_shared(out: Option<mpsc::UnboundedSender<String>>) -> Shared {
+        Shared {
+            agent: "test",
+            out: Mutex::new(out),
+            next_id: AtomicU64::new(1),
+            waiting: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
+            busy: AtomicBool::new(false),
+            tools: Mutex::new(HashMap::new()),
+            stderr: Mutex::new(VecDeque::new()),
+            replaying: AtomicBool::new(false),
+            denied: AtomicBool::new(false),
+            thinking: AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_went_out_leaves_no_reply_slot() {
+        let shared = idle_shared(None);
+        let sent = shared
+            .request("initialize", json!({}), Duration::from_secs(1))
+            .await;
+        assert!(sent.is_err());
+        assert!(shared.waiting.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_request_leaves_no_reply_slot() {
+        let (out, _rx) = mpsc::unbounded_channel();
+        let shared = idle_shared(Some(out));
+        let asked = shared.request("initialize", json!({}), Duration::from_secs(60));
+        // The caller gives up before any answer: the future is dropped.
+        assert!(tokio::time::timeout(Duration::from_millis(10), asked)
+            .await
+            .is_err());
+        assert!(shared.waiting.lock().unwrap().is_empty());
+    }
 
     fn shared() -> (Arc<Shared>, mpsc::UnboundedReceiver<String>) {
         let (out, rx) = mpsc::unbounded_channel();
