@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -171,6 +171,7 @@ impl Default for Config {
 
 pub struct ClaudeSession {
     child: Child,
+    _job: crate::platform::ProcessJob,
     stdin: ChildStdin,
     session_id: String,
     /// Shared with the reader task, which clears it when a turn ends.
@@ -203,7 +204,7 @@ impl ClaudeSession {
         // conversation's first turn or a later one.
         let session_id = config.session_id.unwrap_or_else(Uuid::new_v4);
 
-        let mut command = Command::new("claude");
+        let mut command = crate::platform::tokio_command("claude");
         command
             .arg("--print")
             .arg("--verbose")
@@ -245,6 +246,7 @@ impl ClaudeSession {
         let mut child = command
             .spawn()
             .context("failed to spawn `claude` — is it on PATH?")?;
+        let job = crate::platform::ProcessJob::attach(&child);
 
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
@@ -282,6 +284,7 @@ impl ClaudeSession {
             .or_else(|| configured_effort(&config.cwd));
         let mut session = Self {
             child,
+            _job: job,
             stdin,
             session_id: session_id.to_string(),
             busy,
@@ -881,7 +884,7 @@ pub fn configured_model(cwd: &std::path::Path) -> Option<String> {
             return Some(model.to_string());
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::platform::home_dir();
     configured_setting_from_paths(cwd, home.as_deref(), "model")
 }
 
@@ -896,7 +899,7 @@ pub fn configured_effort(cwd: &std::path::Path) -> Option<String> {
             return Some(effort.to_string());
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::platform::home_dir();
     configured_setting_from_paths(cwd, home.as_deref(), "effortLevel")
 }
 

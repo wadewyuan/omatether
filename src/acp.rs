@@ -377,6 +377,7 @@ pub struct AcpSession {
     shared: Arc<Shared>,
     session_id: String,
     child: tokio::process::Child,
+    _job: crate::platform::ProcessJob,
     /// Whether `initialize` advertised `sessionCapabilities.close`.
     can_close: bool,
     /// Model ids the agent offered, and how to switch between them.
@@ -421,7 +422,7 @@ impl AcpSession {
             _ => None,
         };
 
-        let mut command = Command::new(program);
+        let mut command = crate::platform::tokio_command(program);
         command
             .args(args)
             .current_dir(&config.cwd)
@@ -438,6 +439,7 @@ impl AcpSession {
         let mut child = command
             .spawn()
             .with_context(|| format!("spawning `{program}` — is it on PATH?"))?;
+        let job = crate::platform::ProcessJob::attach(&child);
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
@@ -538,6 +540,7 @@ impl AcpSession {
             shared,
             session_id: session_id.clone(),
             child,
+            _job: job,
             can_close,
             models,
             model_switch,
@@ -901,8 +904,6 @@ fn allow_all_on(reply: &Value) -> bool {
 /// directory under the state dir, named by its content so threads that share
 /// a brief share a file and nothing is rewritten under a running agent.
 fn write_brief(profile: Profile, brief: &str) -> Result<Brief> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
     let digest = ring::digest::digest(&ring::digest::SHA256, brief.as_bytes());
     let hex: String = digest.as_ref()[..8]
         .iter()
@@ -920,20 +921,17 @@ fn write_brief(profile: Profile, brief: &str) -> Result<Brief> {
     })?;
     let path = root.join(relative);
     let dir = path.parent().expect("a layout names a file");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    crate::platform::create_dir_private(dir)?;
     // Chmod what is already there, not just what is created — see Storage
     // in CLAUDE.md.
     for step in dir.ancestors().take_while(|d| d.starts_with(&root)) {
-        std::fs::set_permissions(step, std::fs::Permissions::from_mode(0o700))?;
+        crate::platform::tighten_dir(step)?;
     }
 
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         let tmp = dir.join(".brief.tmp");
         std::fs::write(&tmp, &text)?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        crate::platform::tighten_file(&tmp)?;
         std::fs::rename(&tmp, &path)?;
     }
     Ok(Brief { root, file: path })
@@ -1547,7 +1545,7 @@ pub async fn probe_models(
     let current_effort = requested_effort.map(String::from);
     match profile {
         Profile::Opencode => {
-            let mut list_cmd = Command::new("opencode");
+            let mut list_cmd = crate::platform::tokio_command("opencode");
             list_cmd.arg("models").current_dir(cwd).kill_on_drop(true);
             let list_fut = tokio::time::timeout(Duration::from_secs(20), list_cmd.output());
 
@@ -1578,7 +1576,7 @@ pub async fn probe_models(
             })
         }
         Profile::Grok => {
-            let mut command = Command::new("grok");
+            let mut command = crate::platform::tokio_command("grok");
             command.arg("models").current_dir(cwd).kill_on_drop(true);
             let output = match tokio::time::timeout(Duration::from_secs(20), command.output()).await
             {
@@ -1600,7 +1598,7 @@ pub async fn probe_models(
             Ok(catalog)
         }
         Profile::Agy => {
-            let mut command = Command::new("agy");
+            let mut command = crate::platform::tokio_command("agy");
             command.arg("models").current_dir(cwd).kill_on_drop(true);
             let output = match tokio::time::timeout(Duration::from_secs(20), command.output()).await
             {
@@ -1618,7 +1616,7 @@ pub async fn probe_models(
             let current = requested_model
                 .map(|req| resolve_agy_model(&entries, req))
                 .or_else(|| {
-                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let home = crate::platform::home_dir();
                     agy_configured_model(home.as_deref())
                         .map(|raw| resolve_agy_model(&entries, &raw))
                 });
@@ -1649,7 +1647,7 @@ pub async fn probe_defaults(
         match profile {
             Profile::Opencode => opencode_config_model(cwd, Duration::from_secs(5)).await,
             Profile::Grok => {
-                let mut command = Command::new("grok");
+                let mut command = crate::platform::tokio_command("grok");
                 command.arg("models").current_dir(cwd).kill_on_drop(true);
                 match tokio::time::timeout(Duration::from_secs(5), command.output()).await {
                     Ok(Ok(output)) if output.status.success() => {
@@ -1659,12 +1657,12 @@ pub async fn probe_defaults(
                 }
             }
             Profile::Agy => {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let home = crate::platform::home_dir();
                 if let Some(raw) = agy_configured_model(home.as_deref()) {
                     if !raw.contains(char::is_whitespace) {
                         Some(raw)
                     } else {
-                        let mut command = Command::new("agy");
+                        let mut command = crate::platform::tokio_command("agy");
                         command.arg("models").current_dir(cwd).kill_on_drop(true);
                         if let Ok(Ok(output)) =
                             tokio::time::timeout(Duration::from_secs(5), command.output()).await
@@ -1685,7 +1683,7 @@ pub async fn probe_defaults(
                 }
             }
             Profile::Copilot => {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let home = crate::platform::home_dir();
                 copilot_configured_model(home.as_deref())
             }
         }
@@ -1697,7 +1695,7 @@ pub async fn probe_defaults(
 }
 
 async fn opencode_config_model(cwd: &Path, timeout: Duration) -> Option<String> {
-    let mut command = Command::new("opencode");
+    let mut command = crate::platform::tokio_command("opencode");
     command
         .args(["debug", "config"])
         .current_dir(cwd)
@@ -1894,13 +1892,11 @@ const LIST_PAGES: usize = 3;
 pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>> {
     let profile = Profile::for_agent(agent).with_context(|| format!("{agent} is not ACP"))?;
     let (program, args) = profile.command();
-    let mut command = Command::new(program);
+    let mut command = crate::platform::tokio_command(program);
     command
         .args(args)
         .current_dir(
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir),
+            crate::platform::home_dir().unwrap_or_else(std::env::temp_dir),
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2577,7 +2573,12 @@ Available models:
         let marker = dir.join("closed.txt");
 
         // Minimal mock ACP child: records `session/close` and exits 0 on EOF.
-        let mut child = Command::new("python3")
+        let python = if crate::platform::on_path("python3") {
+            "python3"
+        } else {
+            "python"
+        };
+        let mut child = crate::platform::tokio_command(python)
             .arg("-u")
             .arg("-c")
             .arg(
@@ -2632,11 +2633,13 @@ with open(marker, "a") as f:
         });
         tokio::spawn(read_frames(stdout, shared.clone(), tx));
 
+        let job = crate::platform::ProcessJob::attach(&child);
         let mut session = AcpSession {
             profile: Profile::Agy,
             shared,
             session_id: "ses_graceful".into(),
             child,
+            _job: job,
             can_close: true,
             models: Vec::new(),
             model_switch: ModelSwitch::None,

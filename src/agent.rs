@@ -148,9 +148,7 @@ pub const AGENTS: &[(&str, Backend)] = &[
 
 /// Whether `name` is an executable file in a `$PATH` directory.
 pub fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
-        .unwrap_or(false)
+    crate::platform::on_path(name)
 }
 
 /// Whether omatether knows how to drive `name`.
@@ -197,7 +195,8 @@ pub fn default_agent() -> String {
     {
         return name;
     }
-    if let Some(name) = std::process::Command::new("omarchy-default-agent")
+    #[cfg(unix)]
+    if let Some(name) = crate::platform::std_command("omarchy-default-agent")
         .output()
         .ok()
         .filter(|out| out.status.success())

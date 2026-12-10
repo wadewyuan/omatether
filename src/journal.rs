@@ -17,7 +17,6 @@
 //! phone, and the file names are thread keys, which on Photon are phone numbers.
 
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::channel::ThreadKey;
@@ -124,19 +123,12 @@ impl Journal {
     }
 
     fn try_append(&self, key: &ThreadKey, text: &str) -> io::Result<()> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)?;
+        crate::platform::create_dir_private(&self.dir)?;
         // Tightened even when it already existed, for the reason the spill
         // directory is: chmod what is there, not only what you create.
-        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        let _ = crate::platform::tighten_dir(&self.dir);
         let path = self.path(key);
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut file = crate::platform::open_private_append(&path)?;
         file.write_all(text.as_bytes())
     }
 }
@@ -308,8 +300,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_journal_is_not_readable_by_anyone_else() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = scratch("mode");
         let journal = Journal::new(dir.clone());
         journal.note(&key(), "hello");

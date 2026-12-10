@@ -7,7 +7,6 @@
 //! only in [`Inbound`] and [`AgentEvent`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3718,23 +3717,14 @@ impl Core {
         // it uses 0700 "for the same reason the spill directory is". The
         // existing-directory case is not hypothetical — `create_dir_all` made
         // every live one 0755.
-        if let Err(e) = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.spill_dir)
-            .and_then(|()| {
-                std::fs::set_permissions(&self.spill_dir, std::fs::Permissions::from_mode(0o700))
-            })
+        if let Err(e) = crate::platform::create_dir_private(&self.spill_dir)
+            .and_then(|()| crate::platform::tighten_dir(&self.spill_dir))
         {
             tracing::warn!("could not create {}: {e}", self.spill_dir.display());
             return None;
         }
 
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
+        let written = crate::platform::open_private_new(&path)
             .and_then(|mut file| file.write_all(text.as_bytes()));
 
         match written {
@@ -5068,7 +5058,7 @@ pub fn hostname() -> String {
 fn work_dir() -> Option<PathBuf> {
     match std::env::var("OMATETHER_WORK_DIR") {
         Ok(dir) if !dir.trim().is_empty() => Some(expand_home(dir.trim())),
-        _ => std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Work")),
+        _ => crate::platform::home_dir().map(|home| home.join("Work")),
     }
 }
 
@@ -5152,18 +5142,7 @@ fn model_label(state: &crate::store::ThreadState) -> String {
 }
 
 fn expand_home(path: &str) -> PathBuf {
-    if path == "~" {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(path));
-    }
-    match path.strip_prefix("~/") {
-        Some(rest) => match std::env::var_os("HOME") {
-            Some(home) => PathBuf::from(home).join(rest),
-            None => PathBuf::from(path),
-        },
-        None => PathBuf::from(path),
-    }
+    crate::platform::expand_tilde(path).unwrap_or_else(|| PathBuf::from(path))
 }
 
 #[cfg(test)]
@@ -5672,6 +5651,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn spilled_files_are_not_readable_by_anyone_else() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5701,6 +5681,7 @@ mod tests {
     /// The live spill directories were all made 0755 by the previous
     /// `create_dir_all`, so tightening only on creation would fix nothing on
     /// any machine that has already run.
+    #[cfg(unix)]
     #[test]
     fn an_already_loose_spill_directory_is_tightened() {
         use std::os::unix::fs::PermissionsExt as _;

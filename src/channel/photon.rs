@@ -21,7 +21,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use crate::store::Store;
@@ -44,6 +44,7 @@ pub struct Photon {
     /// Held so the sidecar dies with us: its stdin is a pipe, and it is started
     /// with PHOTON_SIDECAR_WATCH_STDIN=1.
     _child: Child,
+    _job: crate::platform::ProcessJob,
     allowed_users: Vec<String>,
     /// Where the sidecar writes received files. Held so a path it reports can
     /// be checked against it — see [`Self::fetch_files`].
@@ -164,7 +165,7 @@ impl Photon {
             port => port,
         };
 
-        let mut child = Command::new("node")
+        let mut child = crate::platform::tokio_command("node")
             .arg(&entry)
             .current_dir(&config.sidecar_dir)
             .env("PHOTON_PROJECT_ID", &config.project_id)
@@ -181,6 +182,7 @@ impl Photon {
             .kill_on_drop(true)
             .spawn()
             .context("spawning the photon sidecar — is node on PATH?")?;
+        let job = crate::platform::ProcessJob::attach(&child);
 
         // Keep the sidecar's last words, so a startup failure can quote the
         // reason instead of pointing at a log the operator may not have.
@@ -213,6 +215,7 @@ impl Photon {
             base,
             token,
             _child: child,
+            _job: job,
             allowed_users: config.allowed_users,
             inbox_dir: config.inbox_dir,
             sent: std::sync::Mutex::new(sent),

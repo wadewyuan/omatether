@@ -64,6 +64,8 @@ pub async fn run() -> Result<()> {
 
     if cfg!(target_os = "macos") {
         crate::launchd::install(&mut prompter).await?;
+    } else if cfg!(target_os = "windows") {
+        crate::windows_task::install(&mut prompter).await?;
     } else {
         install_service(&mut prompter).await?;
     }
@@ -586,19 +588,16 @@ impl EnvFile {
     /// this machine. An existing file with looser permissions is tightened
     /// rather than left as found, even when there is nothing new to write.
     fn save(&mut self) -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        use std::os::unix::fs::PermissionsExt as _;
-
         if !self.changed {
             if self.path.exists() {
-                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
+                crate::platform::tighten_file(&self.path)
                     .with_context(|| format!("tightening {}", self.path.display()))?;
             }
             return Ok(());
         }
 
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
+            crate::platform::create_dir_private(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let mut text = String::new();
@@ -606,20 +605,19 @@ impl EnvFile {
             text.push_str(&format!("{key}={value}\n"));
         }
 
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&self.path)
+        let mut file = crate::platform::open_private_truncate(&self.path)
             .with_context(|| format!("writing {}", self.path.display()))?;
         use std::io::Write as _;
         file.write_all(text.as_bytes())?;
         drop(file);
-        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))?;
+        crate::platform::tighten_file(&self.path)?;
         self.changed = false;
 
-        println!("  ✓ wrote {} (mode 600)", self.path.display());
+        if cfg!(unix) {
+            println!("  ✓ wrote {} (mode 600)", self.path.display());
+        } else {
+            println!("  ✓ wrote {}", self.path.display());
+        }
         Ok(())
     }
 }
@@ -629,10 +627,11 @@ impl EnvFile {
 /// How to follow the service's log on this platform.
 pub(crate) fn log_command() -> String {
     if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let home = crate::platform::home_dir().unwrap_or_default();
         format!("tail -f {}", crate::launchd::log_path(&home).display())
+    } else if cfg!(target_os = "windows") {
+        let log = crate::windows_task::log_path(&crate::platform::state_home());
+        format!("Get-Content -Wait \"{}\"", log.display())
     } else {
         "journalctl --user -fu omatether".to_string()
     }
@@ -644,6 +643,11 @@ fn restart_command() -> String {
         format!(
             "launchctl kickstart -k gui/$(id -u)/{}",
             crate::launchd::LABEL
+        )
+    } else if cfg!(target_os = "windows") {
+        format!(
+            "schtasks /End /TN {0}; schtasks /Run /TN {0}",
+            crate::windows_task::TASK_NAME
         )
     } else {
         "systemctl --user restart omatether".to_string()
@@ -819,7 +823,9 @@ fn unit_exe(unit: &str) -> Option<PathBuf> {
     // Prefixes like `-` or `@` change how systemd runs the command, not which.
     let cmd = line.trim_start_matches(['-', '@', ':', '+', '!']);
     let first = cmd.split_whitespace().next()?;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::platform::home_dir()
+        .map(|h| h.display().to_string())
+        .unwrap_or_default();
     Some(PathBuf::from(first.replace("%h", &home)))
 }
 
@@ -1003,8 +1009,12 @@ mod tests {
         );
         assert_eq!(reloaded.get("OTHER"), Some("1"));
 
-        let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&path).unwrap()) & 0o777;
-        assert_eq!(mode, 0o600, "the env file is a shell on this machine");
+        #[cfg(unix)]
+        {
+            let mode =
+                std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&path).unwrap()) & 0o777;
+            assert_eq!(mode, 0o600, "the env file is a shell on this machine");
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1081,7 +1091,7 @@ mod tests {
     fn a_units_binary_is_read_with_home_expanded() {
         // The unit on the machine this was written on said `%h/…`, and a
         // plain string match called it stale.
-        let home = std::env::var("HOME").unwrap();
+        let home = crate::platform::home_dir().unwrap().display().to_string();
         let unit =
             "[Service]\nExecStart=%h/src/omatether/target/release/omatether serve --dir %h/src\n";
         assert_eq!(

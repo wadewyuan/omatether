@@ -24,10 +24,7 @@ pub fn env_path() -> PathBuf {
 }
 
 pub fn config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::platform::config_home()
 }
 
 /// `KEY=VALUE` lines. Blank lines and `#` comments are skipped, and so is
@@ -107,21 +104,29 @@ pub fn load_into_env(path: &Path) -> Result<Vec<String>> {
 /// Same soundness rule as [`load_into_env`]: before the runtime starts.
 /// Returns the shell that answered, for the log.
 pub fn adopt_login_path() -> Option<String> {
-    if std::env::var("OMATETHER_LOGIN_PATH").is_ok_and(|v| v == "0") {
-        return None;
+    #[cfg(not(unix))]
+    {
+        None
     }
-    let shell = login_shell()?;
-    let login = ask_shell_path(&shell)?;
-    let current = std::env::var("PATH").unwrap_or_default();
-    let merged = merge_paths(&login, &current);
-    if merged != current {
-        std::env::set_var("PATH", &merged);
+    #[cfg(unix)]
+    {
+        if std::env::var("OMATETHER_LOGIN_PATH").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let shell = login_shell()?;
+        let login = ask_shell_path(&shell)?;
+        let current = std::env::var("PATH").unwrap_or_default();
+        let merged = merge_paths(&login, &current);
+        if merged != current {
+            std::env::set_var("PATH", &merged);
+        }
+        Some(shell)
     }
-    Some(shell)
 }
 
 /// `$SHELL`, else the passwd entry, else whatever the platform starts with.
 /// A user manager usually sets `SHELL`; launchd does not.
+#[cfg(unix)]
 fn login_shell() -> Option<String> {
     if let Some(shell) = std::env::var("SHELL").ok().filter(|s| !s.is_empty()) {
         return Some(shell);
@@ -144,6 +149,7 @@ fn login_shell() -> Option<String> {
 /// The marker line `ask_shell_path` looks for. rc files print what they like
 /// to stdout (mise's activation line does), so the answer is whatever follows
 /// the last copy of this, not line one.
+#[cfg(unix)]
 const PATH_MARKER: &str = "__OMATETHER_LOGIN_PATH__";
 
 /// Run the shell as a login, interactive one — `.bashrc` is where most people
@@ -151,6 +157,7 @@ const PATH_MARKER: &str = "__OMATETHER_LOGIN_PATH__";
 /// rather than `$PATH`, so fish answers in the same shape as sh. Ten seconds,
 /// then it is killed: an rc file waiting on something must not hold the
 /// service's start.
+#[cfg(unix)]
 fn ask_shell_path(shell: &str) -> Option<String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
@@ -188,6 +195,7 @@ fn ask_shell_path(shell: &str) -> Option<String> {
     parse_shell_path(&out)
 }
 
+#[cfg(unix)]
 fn parse_shell_path(out: &str) -> Option<String> {
     let mut lines = out.lines();
     let mut found = None;
@@ -202,6 +210,7 @@ fn parse_shell_path(out: &str) -> Option<String> {
 /// `first`'s entries, then `second`'s that it did not already have. Empty and
 /// relative entries are dropped: a relative one resolves against whatever the
 /// working directory is, which for an agent is somebody's repository.
+#[cfg(unix)]
 pub fn merge_paths(first: &str, second: &str) -> String {
     let mut seen = std::collections::HashSet::new();
     first
@@ -217,23 +226,29 @@ pub fn merge_paths(first: &str, second: &str) -> String {
 /// tightens it on every run, and a service that stops starting over a mode
 /// bit is a worse failure than the warning.
 fn warn_if_readable_by_others(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            tracing::warn!(
-                "{} is mode {mode:o} — it holds credentials; chmod 600 it \
-                 (`omatether setup` does)",
-                path.display()
-            );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    "{} is mode {mode:o} — it holds credentials; chmod 600 it \
+                     (`omatether setup` does)",
+                    path.display()
+                );
+            }
         }
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn the_login_path_goes_first_and_the_unit_fills_in_behind_it() {
         // The shape of the bug: the unit's ~/.local/bin (a stale claude) ahead
@@ -248,6 +263,7 @@ mod tests {
         assert_eq!(merge_paths("relative::/a/", "/a:/b"), "/a/:/b");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shell_answer_is_read_past_whatever_the_rc_files_print() {
         let out = format!("mise activated\n\n{PATH_MARKER}\n/a:/b\n");

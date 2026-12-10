@@ -26,14 +26,21 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             unit: true
+            archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
             unit: false
+            archive: tar.gz
           # Cross-built on the Apple Silicon runner: Xcode's clang targets
           # both architectures, so the C in sqlite and ring builds either way.
           - target: x86_64-apple-darwin
             os: macos-latest
             unit: false
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            unit: false
+            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +74,7 @@ jobs:
           npm run bundle
 
       - name: Assemble the tarball
+        if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           V="${GITHUB_REF_NAME#v}"
@@ -82,12 +90,28 @@ jobs:
           # shasum ships with macOS; sha256sum does not. Same output format.
           shasum -a 256 "$STAGE.tar.gz" > "$STAGE.tar.gz.sha256"
 
+      - name: Assemble the zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $V = $env:GITHUB_REF_NAME.TrimStart('v')
+          $Stage = "omatether-$V-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$Stage\photon-sidecar" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\omatether.exe" "$Stage\"
+          Copy-Item LICENSE, README.md "$Stage\"
+          Copy-Item -Recurse "vendor\photon-sidecar\dist\*" "$Stage\photon-sidecar\"
+          Compress-Archive -Path $Stage -DestinationPath "$Stage.zip" -Force
+          $Hash = (Get-FileHash -Algorithm SHA256 "$Stage.zip").Hash.ToLowerInvariant()
+          "$Hash  $Stage.zip" | Set-Content -Encoding ascii "$Stage.zip.sha256"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
           path: |
             omatether-*.tar.gz
             omatether-*.tar.gz.sha256
+            omatether-*.zip
+            omatether-*.zip.sha256
 
   publish:
     needs: build
@@ -115,4 +139,6 @@ jobs:
           files: |
             omatether-*.tar.gz
             omatether-*.tar.gz.sha256
+            omatether-*.zip
+            omatether-*.zip.sha256
             omatether.rb

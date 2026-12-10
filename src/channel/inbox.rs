@@ -13,7 +13,6 @@
 //! service and can be pruned without asking.
 
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -78,10 +77,7 @@ pub fn save(dir: &Path, thread: &ThreadKey, name: &str, bytes: &[u8]) -> io::Res
     use io::Write as _;
 
     let thread_dir = dir.join(thread.to_string().replace([':', '/'], "-"));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&thread_dir)?;
+    crate::platform::create_dir_private(&thread_dir)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -93,12 +89,7 @@ pub fn save(dir: &Path, thread: &ThreadKey, name: &str, bytes: &[u8]) -> io::Res
         sanitize(name)
     ));
 
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?
-        .write_all(bytes)?;
+    crate::platform::open_private_new(&path)?.write_all(bytes)?;
 
     Ok(path)
 }
@@ -177,14 +168,16 @@ mod tests {
 
     #[test]
     fn a_saved_file_is_readable_by_nobody_else() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = std::env::temp_dir().join(format!("omatether-inbox-{}", uuid::Uuid::new_v4()));
         let path = save(&dir, &key(), "shot.png", b"bytes").unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0, "mode was {mode:o}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "mode was {mode:o}");
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
