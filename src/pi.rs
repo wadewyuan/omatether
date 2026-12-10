@@ -186,15 +186,14 @@ impl Agent for PiSession {
 
         // Leave the busy flag honest if the spawn fails — same lesson as the
         // Codex adapter: nothing else clears it when there is no reader task.
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let (mut child, job) = match crate::platform::spawn_tree(&mut command) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 self.busy.store(false, Ordering::SeqCst);
                 return Err(e).context("spawning `pi` — is it on PATH?");
             }
         };
 
-        let job = crate::platform::ProcessJob::attach(&child);
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         *self.child.lock().await = Some((child, job));
@@ -359,7 +358,13 @@ async fn read_events(
             .await;
     }
 
-    *child.lock().await = None;
+    if let Some((_child, job)) = child.lock().await.take() {
+        // A turn that finished leaves what it started in the background
+        // alone; one that died takes its tree with it when `job` drops.
+        if ended {
+            job.release();
+        }
+    }
     busy.store(false, Ordering::SeqCst);
 }
 

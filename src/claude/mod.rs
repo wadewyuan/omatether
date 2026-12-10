@@ -243,10 +243,8 @@ impl ClaudeSession {
         }
         command.envs(config.env.iter().map(|(k, v)| (k, v)));
 
-        let mut child = command
-            .spawn()
+        let (mut child, job) = crate::platform::spawn_tree(&mut command)
             .context("failed to spawn `claude` — is it on PATH?")?;
-        let job = crate::platform::ProcessJob::attach(&child);
 
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");

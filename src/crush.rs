@@ -164,15 +164,14 @@ impl Agent for CrushSession {
         }
 
         // Same lesson as Codex: a failed spawn has no reader to clear busy.
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let (mut child, job) = match crate::platform::spawn_tree(&mut command) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 self.busy.store(false, Ordering::SeqCst);
                 return Err(e).context("spawning `crush` — is it on PATH?");
             }
         };
 
-        let job = crate::platform::ProcessJob::attach(&child);
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         *self.child.lock().await = Some((child, job));
@@ -290,10 +289,18 @@ async fn read_stdout(
         .and_then(Result::ok)
         .unwrap_or_default();
     let status = match child.lock().await.take() {
-        Some((mut child, _job)) => tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok),
+        Some((mut child, job)) => {
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            // Exited on its own: what it left in the background stays. Still
+            // running after the cap: `job` drops and ends the whole tree.
+            if status.is_some() {
+                job.release();
+            }
+            status
+        }
         None => None,
     };
     if cancelled.load(Ordering::SeqCst) {

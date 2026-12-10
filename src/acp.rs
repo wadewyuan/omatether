@@ -436,10 +436,8 @@ impl AcpSession {
         command.envs(config.env.iter().map(|(k, v)| (k, v)));
         profile.configure(&mut command, brief_path.as_ref());
 
-        let mut child = command
-            .spawn()
+        let (mut child, job) = crate::platform::spawn_tree(&mut command)
             .with_context(|| format!("spawning `{program}` — is it on PATH?"))?;
-        let job = crate::platform::ProcessJob::attach(&child);
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
@@ -2578,7 +2576,8 @@ Available models:
         } else {
             "python"
         };
-        let mut child = crate::platform::tokio_command(python)
+        let mut command = crate::platform::tokio_command(python);
+        command
             .arg("-u")
             .arg("-c")
             .arg(
@@ -2599,9 +2598,8 @@ with open(marker, "a") as f:
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        let (mut child, job) = crate::platform::spawn_tree(&mut command).unwrap();
 
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -2633,7 +2631,6 @@ with open(marker, "a") as f:
         });
         tokio::spawn(read_frames(stdout, shared.clone(), tx));
 
-        let job = crate::platform::ProcessJob::attach(&child);
         let mut session = AcpSession {
             profile: Profile::Agy,
             shared,

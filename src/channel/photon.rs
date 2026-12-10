@@ -165,7 +165,8 @@ impl Photon {
             port => port,
         };
 
-        let mut child = crate::platform::tokio_command("node")
+        let mut command = crate::platform::tokio_command("node");
+        command
             .arg(&entry)
             .current_dir(&config.sidecar_dir)
             .env("PHOTON_PROJECT_ID", &config.project_id)
@@ -179,10 +180,9 @@ impl Photon {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let (mut child, job) = crate::platform::spawn_tree(&mut command)
             .context("spawning the photon sidecar — is node on PATH?")?;
-        let job = crate::platform::ProcessJob::attach(&child);
 
         // Keep the sidecar's last words, so a startup failure can quote the
         // reason instead of pointing at a log the operator may not have.

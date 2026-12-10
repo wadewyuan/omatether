@@ -787,6 +787,9 @@ fn put_self_on_path() {
 }
 
 async fn run(args: Args) -> Result<()> {
+    // Agents lead their own process groups, so a stop signal aimed at ours
+    // no longer reaches them: end their trees on the way out.
+    platform::end_trees_on_signal();
     match args.command {
         Mode::Serve {
             dir,
