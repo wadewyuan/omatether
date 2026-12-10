@@ -364,6 +364,23 @@ impl Store {
         Ok(())
     }
 
+    /// Every session id a thread holds or has parked, on any agent. A terminal
+    /// session taken over keeps reading as a terminal session in its own
+    /// transcript, so this is how it is left out of the next list.
+    pub fn held_session_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut ids = std::collections::HashSet::new();
+        for sql in [
+            "SELECT session_id FROM threads WHERE session_id IS NOT NULL",
+            "SELECT session_id FROM agent_sessions WHERE session_id IS NOT NULL",
+        ] {
+            let mut statement = self.conn.prepare(sql)?;
+            for id in statement.query_map([], |row| row.get::<_, String>(0))? {
+                ids.insert(id?);
+            }
+        }
+        Ok(ids)
+    }
+
     /// Remove a subtask and its parked agent conversations. The caller is
     /// responsible for ensuring this is not a chat's main thread and for
     /// updating `focus` if the closed task was in focus.
@@ -848,7 +865,10 @@ mod tests {
             .record_message_thread("photon", "spc-msg-1", "photon:any;-;+1555#t1")
             .unwrap();
         assert_eq!(
-            store.message_thread("photon", "spc-msg-1").unwrap().as_deref(),
+            store
+                .message_thread("photon", "spc-msg-1")
+                .unwrap()
+                .as_deref(),
             Some("photon:any;-;+1555#t1")
         );
         assert_eq!(store.message_thread("telegram", "spc-msg-1").unwrap(), None);
@@ -858,7 +878,10 @@ mod tests {
             .record_message_thread("photon", "spc-msg-1", "photon:any;-;+1555#t2")
             .unwrap();
         assert_eq!(
-            store.message_thread("photon", "spc-msg-1").unwrap().as_deref(),
+            store
+                .message_thread("photon", "spc-msg-1")
+                .unwrap()
+                .as_deref(),
             Some("photon:any;-;+1555#t2")
         );
 

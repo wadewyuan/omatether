@@ -1,6 +1,6 @@
 ---
 name: omatether
-description: Manage the omatether chat you are being driven from — start a task that runs alongside this one, list or switch the chat's tasks, close finished subtasks, change this task's working directory, list the agents on this machine, show or change the model or reasoning effort, hand this task to another coding agent (claude, codex, pi, crush, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "switch to the other task", "close task 2", "cd to ~/src/foo", "which agents do you have", "what models are available", "switch to sonnet", "set effort to high", "think harder", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
+description: Manage the omatether chat you are being driven from — start a task that runs alongside this one, list or switch the chat's tasks, close finished subtasks, change this task's working directory, take over a session started in a terminal, list the agents on this machine, show or change the model or reasoning effort, hand this task to another coding agent (claude, codex, pi, crush, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "switch to the other task", "close task 2", "cd to ~/src/foo", "take over my last Claude session", "resume my codex session", "which agents do you have", "switch to sonnet", "set effort to high", "think harder", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
 ---
 
 # omatether — acting on the chat you are in
@@ -57,6 +57,28 @@ Because the new session will not have this conversation, only do this when the
 person asks to change directories. It waits until your current turn ends, so
 when it answers "Queued", finish with a short reply confirming the move — this
 session ends after that reply. The person can call it off with /stop.
+
+```bash
+omatether resume [agent]
+omatether resume [agent] last
+omatether resume [agent] <n | id>
+```
+Takes over a session the person started **outside the chat** on this machine
+— in a terminal or an editor, with claude, codex, pi, opencode, copilot, grok
+or agy — so they can carry it on from the chat. With no argument it lists the
+recent ones of every agent, newest first: title, agent, directory, how long
+ago, short id. `last` takes the newest; a number from that list or the start
+of an id takes that one. Put the agent's name first when they name one ("my
+last codex session" is `resume codex last`); a number then counts in that
+agent's list. The task switches to that session's agent, moves to its own
+directory, and resumes its conversation — so do not `cd` or switch agents
+first. When the person says "the last session" or similar, `resume last` is
+enough; list first only when they describe one ("the one about the parser")
+and pick it by number. Like `cd`, it
+waits until your turn ends: when it answers "Queued", finish with a short reply
+naming the session taken over — this session ends after it, and their next
+message goes to the resumed one. If the reply says it was active minutes ago,
+pass that on: they should quit it in the terminal first.
 
 ```bash
 omatether send "<message>"

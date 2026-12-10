@@ -105,6 +105,7 @@ message rather than being cut.
 | `/close [n ...\|all]` | Close the current subtask, numbered subtasks, or all subtasks |
 | `/cd <path>` | Change the working directory (starts a fresh session) |
 | `/agent <name>` | Switch agent: claude, codex, pi, crush, opencode, copilot, grok, agy. Switching back resumes that agent's conversation |
+| `/resume [agent] [last\|n\|id]` | Take over a session started in a terminal or an editor, in its own directory. No argument lists the recent ones; `/resume codex` lists only codex's |
 | `/handoff <name> [what to do]` | Pass the task to another agent with what has happened so far, and start it working |
 | `/model [name]` | List models, or switch without losing the conversation |
 | `/effort [level]` | Show or change reasoning/thinking effort (`/effort default` to reset) |
@@ -114,6 +115,30 @@ message rather than being cut.
 | `/auto [on\|off]` | Whether tool calls run without asking. **On by default** |
 | `/allow`, `/deny <why>` | Answer a permission question |
 | `/help` | This list |
+
+**Taking over a terminal session.** `/resume` lists the sessions you
+started outside the chat on this machine, newest first, from every agent
+omatether drives except crush, and `/resume last` (or a number, or the start
+of an id) moves the thread onto one: the agent becomes that session's, so
+does the directory, and the next message continues its conversation.
+`/resume codex` keeps the list to one agent, and `/resume codex last` takes
+its newest. Asking in words works too ("take over my last Codex session").
+Quit it in the terminal first, because two programs writing one session
+split the conversation. The reply warns when the session was active in the
+last few minutes. Sessions this service already holds are left out, and so
+are the ones it ran itself, as far as each agent lets that be told:
+
+- **claude, codex**: only interactive sessions. `claude -p` and `codex exec`
+  runs are left out.
+- **pi**: sessions carrying this service's brief are left out. Other `pi -p`
+  runs look like terminal ones.
+- **opencode, copilot, grok, agy**: everything the agent lists over ACP,
+  sessions from an editor included, and ones this service made for a task
+  that has since been closed. Listing asks each agent, and agy takes a
+  couple of seconds.
+
+To go back the other way, `/status` shows the session id, for example for
+`claude --resume <id>`.
 
 **Handing a task to another agent.** When an agent stops mid-task, often
 because it hit its usage limit, `/handoff codex` (or any other agent) moves
@@ -367,7 +392,7 @@ Any MCP client that can send a header works the same way.
 | `run_task` | Send a prompt, and any files, to a session's agent and wait for its answer |
 | `get_result` | Keep waiting on a task that came back `running` |
 | `stop_task` | Interrupt the running task; the conversation is kept |
-| `session_command` | Any chat command: `/status`, `/new`, `/cd`, `/agent`, `/handoff`, `/model`, `/effort`, `/auto`, `/allow`, `/deny`, `/log`, `/send`, `/help` |
+| `session_command` | Any chat command: `/status`, `/new`, `/cd`, `/agent`, `/resume`, `/handoff`, `/model`, `/effort`, `/auto`, `/allow`, `/deny`, `/log`, `/send`, `/help` |
 | `list_sessions` | This key's sessions, and which are running |
 
 - **Sessions.** Named by the caller (`default` if not), one conversation each,

@@ -58,6 +58,28 @@ pub enum Op {
     /// Change this task's working directory (starts a fresh session), once
     /// the running turn ends.
     Cd { path: String },
+    /// Sessions started outside this service that this task could take
+    /// over: of every agent, or of the one `agent` names.
+    ResumeList {
+        #[serde(default)]
+        agent: String,
+    },
+    /// Take one over — `[agent] last`, a number from the list, or the start
+    /// of an id — in its own directory, once the running turn ends.
+    Resume {
+        #[serde(default)]
+        session: String,
+    },
+    /// A takeover already looked up, waiting for the running turn to end.
+    /// The service's own, never on the wire: by the time the turn ends,
+    /// "last" may name another session.
+    #[serde(skip)]
+    TakeOver {
+        agent: String,
+        id: String,
+        cwd: String,
+        title: String,
+    },
     /// The agents this machine can run, and which of them can ask first.
     AgentList,
     /// Switch this task's agent, once the running turn ends.

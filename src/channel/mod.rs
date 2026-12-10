@@ -28,13 +28,18 @@ use async_trait::async_trait;
 /// takes an argument (a menu tap on one that does fills it in rather than
 /// sending it). One list, so Telegram's menu and the web page's cannot drift.
 pub const COMMANDS: &[(&str, &str, bool)] = &[
-    ("new", "stop all subtasks and start a fresh main session", false),
+    (
+        "new",
+        "stop all subtasks and start a fresh main session",
+        false,
+    ),
     ("stop", "interrupt the running turn", false),
     ("task", "start another task alongside this one", true),
     ("tasks", "list tasks and switch", false),
     ("close", "close a subtask by number, all, or this one", true),
     ("cd", "set the working directory", true),
     ("agent", "switch agent (claude, codex, pi, ...)", true),
+    ("resume", "take over a session started outside the chat", true),
     ("model", "which model the agent runs", true),
     ("effort", "reasoning effort level", true),
     ("send", "send me a file the agent made", true),

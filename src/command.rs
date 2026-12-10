@@ -23,6 +23,9 @@ pub enum Command {
     Cd(String),
     /// Switch which agent this thread talks to.
     Agent(String),
+    /// Take over a session started in a terminal: list them when empty,
+    /// else `last`, a number from the list, or the start of an id.
+    Resume(String),
     /// Pass the thread to another agent with what has happened so far, and
     /// start it on the work straight away. The words, if any, are what it is
     /// asked to do; otherwise it carries on where the last one stopped.
@@ -101,6 +104,7 @@ pub fn parse(text: &str) -> Command {
         "/help" | "/start" => Command::Help,
         "/cd" => Command::Cd(rest.to_string()),
         "/agent" => Command::Agent(rest.to_string()),
+        "/resume" | "/takeover" => Command::Resume(rest.to_string()),
         "/handoff" => {
             let (agent, words) = match rest.split_once(char::is_whitespace) {
                 Some((agent, words)) => (agent, words.trim()),
@@ -152,6 +156,10 @@ omatether — your coding agent, over chat
 /cd <path>     set the working directory (starts a fresh session)
 /agent <name>  switch agent (claude, codex, pi, ...); each agent's
                conversation is kept, so switching back resumes it
+/resume [agent] [last|n|id]
+               take over a session started in a terminal or an editor, in
+               its directory (no argument lists the recent ones; an agent's
+               name keeps the list to it)
 /handoff <name> [what to do]
                pass this task to another agent with what has happened so
                far and start it working — for when one hits its usage limit
@@ -218,6 +226,12 @@ mod tests {
     fn agent_and_log_are_omatether_commands() {
         assert_eq!(parse("/agent codex"), Command::Agent("codex".into()));
         assert_eq!(parse("/log"), Command::Log);
+        assert_eq!(parse("/resume"), Command::Resume(String::new()));
+        assert_eq!(parse("/resume last"), Command::Resume("last".into()));
+        assert_eq!(
+            parse("/resume codex 2"),
+            Command::Resume("codex 2".into())
+        );
         assert_eq!(parse("/agent"), Command::Agent(String::new()));
         assert_eq!(
             parse("/handoff codex"),

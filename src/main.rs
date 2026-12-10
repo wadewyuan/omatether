@@ -25,6 +25,7 @@ mod sendfile;
 mod setup;
 mod skill;
 mod store;
+mod takeover;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -147,6 +148,20 @@ enum Mode {
     Cd {
         /// The directory to work in.
         path: String,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+
+    /// Take over a session the person started outside this service (claude,
+    /// codex, pi, opencode, copilot, grok, agy), in its own directory, when
+    /// the running turn ends. No argument (or `list`) lists the recent ones,
+    /// an agent's name alone lists only its; `last`, a number from the list,
+    /// or the start of an id picks one, after the agent's name if the list
+    /// was kept to one.
+    Resume {
+        #[arg(num_args = 0..=2)]
+        session: Vec<String>,
         /// The thread to act on, instead of $OMATETHER_THREAD.
         #[arg(long)]
         thread: Option<String>,
@@ -744,6 +759,25 @@ async fn run(args: Args) -> Result<()> {
             };
             tokio::task::spawn_blocking(move || control_call(thread, op)).await?
         }
+        Mode::Resume { session, thread } => {
+            let words: Vec<&str> = session
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("list"))
+                .collect();
+            let listing = session.iter().any(|s| s.trim().eq_ignore_ascii_case("list"));
+            let (agent, which) = takeover::parse_request(&words.join(" "));
+            let op = if listing || which.is_empty() {
+                control::Op::ResumeList {
+                    agent: agent.unwrap_or_default().to_string(),
+                }
+            } else {
+                control::Op::Resume {
+                    session: words.join(" "),
+                }
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
         Mode::Agent { name, thread } => {
             let op = match name {
                 Some(name) if name != "list" => control::Op::Agent { name },
@@ -755,9 +789,7 @@ async fn run(args: Args) -> Result<()> {
             let op = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 None => control::Op::ModelReport,
                 Some(s) if s.eq_ignore_ascii_case("list") => control::Op::ModelReport,
-                Some(s)
-                    if s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("reset") =>
-                {
+                Some(s) if s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("reset") => {
                     control::Op::Model { name: None }
                 }
                 Some(s) => control::Op::Model {
@@ -844,7 +876,8 @@ async fn serve(
         channels.push(telegram);
     }
 
-    if let Some(photon) = start_photon(photon_sidecar, inbox_dir.clone(), state_path.clone()).await?
+    if let Some(photon) =
+        start_photon(photon_sidecar, inbox_dir.clone(), state_path.clone()).await?
     {
         merge(photon.clone().start_streaming(), inbound_tx.clone());
         channels.push(photon);
@@ -1485,6 +1518,7 @@ async fn handle_input(
         command::Command::New
         | command::Command::Cd(_)
         | command::Command::Agent(_)
+        | command::Command::Resume(_)
         | command::Command::Handoff { .. }
         | command::Command::Task(_)
         | command::Command::Tasks

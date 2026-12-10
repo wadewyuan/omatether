@@ -8,12 +8,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{self, Agent};
 use crate::channel::{
@@ -27,6 +27,7 @@ use crate::outbox::{OutJob, Outbox};
 use crate::render::{self, TurnRenderer};
 use crate::sendfile;
 use crate::store::Store;
+use crate::takeover;
 
 /// How often a streaming turn is pushed to the chat. Comfortably inside
 /// Telegram's roughly-one-per-second-per-chat budget, and slow enough that a
@@ -289,6 +290,14 @@ pub struct Core {
     model_probe_tx: mpsc::UnboundedSender<(ThreadKey, String, Option<String>, Option<String>)>,
     model_probe_rx: mpsc::UnboundedReceiver<(ThreadKey, String, Option<String>, Option<String>)>,
     model_probe: ModelProbe,
+    /// Where `/resume` looks for sessions: `None` for the real places, which
+    /// are resolved off this task. A field so tests can point it at scratch
+    /// directories, and ask no ACP agent.
+    resume_sources: Option<takeover::Sources>,
+    /// `/resume` lookups, done off this task because an ACP agent takes
+    /// seconds to list its sessions, come back here.
+    resume_tx: mpsc::UnboundedSender<(ThreadKey, ResumeLookup, Vec<takeover::Found>)>,
+    resume_rx: mpsc::UnboundedReceiver<(ThreadKey, ResumeLookup, Vec<takeover::Found>)>,
 }
 
 impl Core {
@@ -302,6 +311,7 @@ impl Core {
     ) -> Self {
         let (agent_tx, agent_rx) = mpsc::channel(256);
         let (model_probe_tx, model_probe_rx) = mpsc::unbounded_channel();
+        let (resume_tx, resume_rx) = mpsc::unbounded_channel();
         // Pay for the lookup now, not inside the first message that needs it.
         hostname();
         let journal = Journal::new(state_dir.join("journal"));
@@ -337,6 +347,9 @@ impl Core {
             model_probe_tx,
             model_probe_rx,
             model_probe: ModelProbe::Live,
+            resume_sources: None,
+            resume_tx,
+            resume_rx,
         }
     }
 
@@ -371,8 +384,16 @@ impl Core {
                         None => std::future::pending().await,
                     }
                 } => {
-                    let reply = self.on_control(request).await;
-                    answer.send(reply).ok();
+                    if let Some((request, answer)) = self.start_control_resume(request, answer) {
+                        let reply = self.on_control(request).await;
+                        answer.send(reply).ok();
+                    }
+                }
+
+                Some((key, lookup, found)) = self.resume_rx.recv() => {
+                    if let Err(e) = self.on_resume_found(&key, lookup, found).await {
+                        tracing::error!("finishing /resume: {e:#}");
+                    }
                 }
 
                 Some((key, event)) = self.agent_rx.recv() => {
@@ -824,6 +845,7 @@ impl Core {
             Command::Status => self.on_status(key).await?,
             Command::Cd(path) => self.on_cd(key, &path).await?,
             Command::Agent(name) => self.on_agent(key, &name).await?,
+            Command::Resume(which) => self.on_resume(key, &which).await?,
             Command::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await?,
             Command::Model(want) => self.on_model(key, want).await?,
             Command::Effort(want) => self.on_effort(key, want).await?,
@@ -1353,7 +1375,9 @@ impl Core {
                 .find(|task| task_number(task) == number)
                 .cloned()
             else {
-                return Err(format!("There is no task {number}. Send /tasks to list them."));
+                return Err(format!(
+                    "There is no task {number}. Send /tasks to list them."
+                ));
             };
             if !targets.contains(&task) {
                 targets.push(task);
@@ -1527,6 +1551,225 @@ impl Core {
         }
         note.push_str(&format!("\nmodel {}", model_label(&state)));
         note.push_str(&switch_warning(name));
+        self.say(key, &note)
+    }
+
+    /// `/resume [agent] [last|n|id]`: list the sessions started outside this
+    /// service, or take one over. Looked up off this task; the rest happens
+    /// in [`Core::on_resume_found`].
+    async fn on_resume(&mut self, key: &ThreadKey, words: &str) -> Result<()> {
+        let (only, which) = takeover::parse_request(words);
+        let held = self.store.held_session_ids()?;
+        self.start_resume_lookup(
+            key,
+            held,
+            ResumeLookup {
+                only,
+                list: which.is_empty(),
+                which,
+                answer: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn start_resume_lookup(&self, key: &ThreadKey, held: HashSet<String>, lookup: ResumeLookup) {
+        let sources = self.resume_sources.clone();
+        let tx = self.resume_tx.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let found = takeover::gather(sources, lookup.only, held, takeover::LIST).await;
+            tx.send((key, lookup, found)).ok();
+        });
+    }
+
+    /// `omatether resume …` from an agent: looked up off this task like
+    /// `/resume`, and answered when the lookup is back. Anything else is
+    /// handed back for [`Core::on_control`].
+    fn start_control_resume(
+        &mut self,
+        request: control::Request,
+        answer: oneshot::Sender<control::Reply>,
+    ) -> Option<(control::Request, oneshot::Sender<control::Reply>)> {
+        let (only, which, list) = match &request.op {
+            control::Op::ResumeList { agent } => {
+                let agent = agent.trim();
+                let (only, _) = takeover::parse_request(agent);
+                if !agent.is_empty() && only.is_none() {
+                    answer
+                        .send(control::Reply::err(format!(
+                            "unknown agent '{agent}' — try one of: {}",
+                            agent::available_agents().join(", ")
+                        )))
+                        .ok();
+                    return None;
+                }
+                (only, String::new(), true)
+            }
+            control::Op::Resume { session } => {
+                let (only, which) = takeover::parse_request(session);
+                (only, which, false)
+            }
+            _ => return Some((request, answer)),
+        };
+        // An unknown thread is on_control's to report.
+        let Some(key) = self.spawned.get(&request.thread).cloned() else {
+            return Some((request, answer));
+        };
+        match self.store.held_session_ids() {
+            Ok(held) => self.start_resume_lookup(
+                &key,
+                held,
+                ResumeLookup {
+                    only,
+                    which,
+                    list,
+                    answer: Some(answer),
+                },
+            ),
+            Err(e) => {
+                answer.send(control::Reply::err(format!("{e:#}"))).ok();
+            }
+        }
+        None
+    }
+
+    /// A `/resume` lookup is back: list, take over, or, for an agent asking
+    /// mid-turn, queue the takeover for when its turn ends.
+    async fn on_resume_found(
+        &mut self,
+        key: &ThreadKey,
+        lookup: ResumeLookup,
+        found: Vec<takeover::Found>,
+    ) -> Result<()> {
+        use control::Reply;
+        let ResumeLookup {
+            only,
+            which,
+            list,
+            answer,
+        } = lookup;
+        let now = std::time::SystemTime::now();
+
+        let Some(answer) = answer else {
+            if list {
+                let mut note = takeover::format_list(&found, only, now);
+                if !found.is_empty() {
+                    let command = takeover::command_for(only);
+                    note.push_str(&format!(
+                        "\n\n{command} last, or {command} <n>, to carry one on here."
+                    ));
+                }
+                return self.say(key, &note);
+            }
+            return match takeover::pick(&found, &which, only) {
+                Ok(target) => {
+                    let target = target.clone();
+                    self.take_over(key, &target).await
+                }
+                Err(why) => self.say(key, &why),
+            };
+        };
+
+        if list {
+            answer
+                .send(Reply::ok(takeover::format_list(&found, only, now)))
+                .ok();
+            return Ok(());
+        }
+        let target = match takeover::pick(&found, &which, only) {
+            Ok(target) => target.clone(),
+            Err(why) => {
+                answer.send(Reply::err(why)).ok();
+                return Ok(());
+            }
+        };
+        if let Some(reason) = agent::unavailable_reason(target.agent) {
+            answer.send(Reply::err(reason)).ok();
+            return Ok(());
+        }
+        let what = format!(
+            "taking over “{}” ({} in {})",
+            target.title,
+            target.agent,
+            takeover::tilde(&target.cwd)
+        );
+        let warning = still_open_warning(&target);
+        if self.threads.get(key).is_some_and(|t| t.turn_running) || self.wakeups.contains_key(key)
+        {
+            // Queued as found: by the time this turn ends, "last" may name
+            // something else.
+            self.deferred
+                .entry(key.clone())
+                .or_default()
+                .push(control::Op::TakeOver {
+                    agent: target.agent.to_string(),
+                    id: target.id.clone(),
+                    cwd: target.cwd.to_string_lossy().to_string(),
+                    title: target.title.clone(),
+                });
+            answer
+                .send(Reply::ok(format!(
+                    "Queued: {what} when this turn ends. Finish your reply now; \
+                     this session ends after it, and the person's next message \
+                     goes to the one taken over. /stop calls it off.{warning}"
+                )))
+                .ok();
+            return Ok(());
+        }
+        let reply = match self.take_over(key, &target).await {
+            Ok(()) => Reply::ok(format!("Done: {what}.{warning}")),
+            Err(e) => Reply::err(format!("{e:#}")),
+        };
+        answer.send(reply).ok();
+        Ok(())
+    }
+
+    /// Point this thread at a session someone started in a terminal: its
+    /// agent, its directory, its id. The next message resumes it.
+    ///
+    /// Shaped like `/cd` rather than `/agent`: the directory changes, so what
+    /// is parked here belongs to the old one and is let go. The model is let
+    /// go too, so the session runs on its agent's default — the terminal's
+    /// choice of model is not recorded anywhere this can read.
+    async fn take_over(&mut self, key: &ThreadKey, target: &takeover::Found) -> Result<()> {
+        if let Some(reason) = agent::unavailable_reason(target.agent) {
+            return self.say(key, &reason);
+        }
+        self.drop_session(key, "cut off by taking over another session")
+            .await;
+
+        let mut state = self.state(key)?;
+        let before = state.session_id.take();
+        state.agent = target.agent.to_string();
+        state.cwd = target.cwd.to_string_lossy().to_string();
+        state.session_id = Some(target.id.clone());
+        state.model = None;
+        state.requested_model = None;
+        state.effort = None;
+        state.requested_effort = None;
+        self.store.put(&state)?;
+        self.store.forget_parked(&key.to_string())?;
+        self.journal.note(
+            key,
+            &format!(
+                "took over {} session {}, started outside this service, in {}{}",
+                target.agent,
+                target.id,
+                state.cwd,
+                before
+                    .map(|id| format!(" (this thread's session {id} was let go)"))
+                    .unwrap_or_default()
+            ),
+        );
+
+        let note = format!(
+            "Took over “{}” — {} in {}. Your next message carries it on.{}",
+            target.title,
+            target.agent,
+            takeover::tilde(&target.cwd),
+            still_open_warning(target)
+        );
         self.say(key, &note)
     }
 
@@ -1891,10 +2134,8 @@ impl Core {
                     },
                     Some(agent::Backend::Codex) if matches!(self.model_probe, ModelProbe::Live) => {
                         let cwd = PathBuf::from(&state.cwd);
-                        let active_model = state
-                            .model
-                            .as_deref()
-                            .or(state.requested_model.as_deref());
+                        let active_model =
+                            state.model.as_deref().or(state.requested_model.as_deref());
                         match crate::codex::validate_effort(&cwd, active_model, level).await {
                             Ok(canonical) => Some(canonical),
                             Err(e) => {
@@ -1933,10 +2174,7 @@ impl Core {
         state.effort = resolved.clone();
         self.store.put(&state)?;
 
-        let model_name = state
-            .model
-            .as_deref()
-            .or(state.requested_model.as_deref());
+        let model_name = state.model.as_deref().or(state.requested_model.as_deref());
         let note = match (&wanted, &state.effort) {
             (Some(_), Some(effort)) => match model_name {
                 Some(m) => format!(
@@ -2137,7 +2375,10 @@ impl Core {
                         &state.agent,
                         state.model.as_deref(),
                         state.requested_model.as_deref(),
-                        state.effort.as_deref().or(state.requested_effort.as_deref()),
+                        state
+                            .effort
+                            .as_deref()
+                            .or(state.requested_effort.as_deref()),
                     );
                     note.push_str(
                         "\n\n/model <name> switches; /model default hands the choice back.",
@@ -2175,11 +2416,12 @@ impl Core {
                     &state.agent,
                     state.model.as_deref(),
                     state.requested_model.as_deref(),
-                    state.effort.as_deref().or(state.requested_effort.as_deref()),
+                    state
+                        .effort
+                        .as_deref()
+                        .or(state.requested_effort.as_deref()),
                 );
-                note.push_str(
-                    "\n\n/model <name> switches; /model default hands the choice back.",
-                );
+                note.push_str("\n\n/model <name> switches; /model default hands the choice back.");
                 note.push_str(&format!("\nIt offers: {}", offered.join(", ")));
                 return self.say(key, &note);
             }
@@ -2275,7 +2517,6 @@ impl Core {
         });
         Ok(())
     }
-
 
     /// A button tap. Unlike `/allow` typed as text, this names the question it
     /// was asked under, because the buttons under an old question stay tappable
@@ -2411,9 +2652,7 @@ impl Core {
     /// ended by the time the user answered.
     async fn queue_busy_prompt(&mut self, pending: PendingBusy) -> Result<ThreadKey> {
         let platform = pending.task.platform();
-        if pending.task.task_id.is_some()
-            && self.store.get(&pending.task.to_string())?.is_none()
-        {
+        if pending.task.task_id.is_some() && self.store.get(&pending.task.to_string())?.is_none() {
             self.say(&platform, "That task is gone.")?;
             return Ok(platform);
         }
@@ -2458,9 +2697,7 @@ impl Core {
     /// and everything done so far) and send the urgent prompt right away.
     async fn send_now_busy_prompt(&mut self, pending: PendingBusy) -> Result<ThreadKey> {
         let platform = pending.task.platform();
-        if pending.task.task_id.is_some()
-            && self.store.get(&pending.task.to_string())?.is_none()
-        {
+        if pending.task.task_id.is_some() && self.store.get(&pending.task.to_string())?.is_none() {
             self.say(&platform, "That task is gone.")?;
             return Ok(platform);
         }
@@ -2510,9 +2747,9 @@ impl Core {
             .set_focus(&platform.to_string(), key.task_id.as_deref())?;
         self.armed.remove(&platform.to_string());
         for id in &pending.message_ids {
-            if let Err(e) =
-                self.store
-                    .record_message_thread(platform.channel, id, &key.to_string())
+            if let Err(e) = self
+                .store
+                .record_message_thread(platform.channel, id, &key.to_string())
             {
                 tracing::warn!("updating inbound message id {id}: {e:#}");
             }
@@ -3026,8 +3263,8 @@ impl Core {
         let Some(thread) = self.threads.get(key) else {
             return false;
         };
-        let active = (thread.turn_running && thread.session.is_busy())
-            || self.wakeups.contains_key(key);
+        let active =
+            (thread.turn_running && thread.session.is_busy()) || self.wakeups.contains_key(key);
         if !active || thread.pending.is_some() {
             return false;
         }
@@ -3932,6 +4169,12 @@ impl Core {
                 Ok(Reply::ok(format!("Done: {what}.")))
             }
 
+            // Looked up off this task: see `start_control_resume`. Here only
+            // if something calls `on_control` around it.
+            Op::ResumeList { .. } | Op::Resume { .. } | Op::TakeOver { .. } => Ok(Reply::err(
+                "resume is answered when its lookup is back, not here",
+            )),
+
             Op::AgentList => {
                 let current = self.state(key)?.agent;
                 let lines: Vec<String> = agent::available_agents()
@@ -4032,16 +4275,14 @@ impl Core {
                 if offered.is_empty() {
                     let cwd = PathBuf::from(&state.cwd);
                     let probed = match &self.model_probe {
-                        ModelProbe::Live => {
-                            agent::probe_models(
-                                &state.agent,
-                                &cwd,
-                                state.requested_model.as_deref(),
-                                state.requested_effort.as_deref(),
-                            )
-                            .await
-                            .ok()
-                        }
+                        ModelProbe::Live => agent::probe_models(
+                            &state.agent,
+                            &cwd,
+                            state.requested_model.as_deref(),
+                            state.requested_effort.as_deref(),
+                        )
+                        .await
+                        .ok(),
                         #[cfg(test)]
                         ModelProbe::Disabled => None,
                         #[cfg(test)]
@@ -4078,8 +4319,7 @@ impl Core {
                 let want = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     None => ModelRequest::Reset,
                     Some(s)
-                        if s.eq_ignore_ascii_case("default")
-                            || s.eq_ignore_ascii_case("reset") =>
+                        if s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("reset") =>
                     {
                         ModelRequest::Reset
                     }
@@ -4132,16 +4372,14 @@ impl Core {
                 if offered.is_empty() && !self.threads.contains_key(key) {
                     let cwd = PathBuf::from(&state.cwd);
                     let probed = match &self.model_probe {
-                        ModelProbe::Live => {
-                            agent::probe_models(
-                                &state.agent,
-                                &cwd,
-                                state.requested_model.as_deref(),
-                                state.requested_effort.as_deref(),
-                            )
-                            .await
-                            .ok()
-                        }
+                        ModelProbe::Live => agent::probe_models(
+                            &state.agent,
+                            &cwd,
+                            state.requested_model.as_deref(),
+                            state.requested_effort.as_deref(),
+                        )
+                        .await
+                        .ok(),
                         #[cfg(test)]
                         ModelProbe::Disabled => None,
                         #[cfg(test)]
@@ -4161,9 +4399,7 @@ impl Core {
                 }
                 let mut note = format_effort_header(
                     &state.agent,
-                    active_model
-                        .as_deref()
-                        .or(state.requested_model.as_deref()),
+                    active_model.as_deref().or(state.requested_model.as_deref()),
                     active_effort.as_deref(),
                     state.requested_effort.as_deref(),
                 );
@@ -4210,8 +4446,10 @@ impl Core {
                             } else {
                                 Some(s.clone())
                             }
-                        } else if matches!(agent::backend_for(&state.agent), Some(agent::Backend::Pi))
-                        {
+                        } else if matches!(
+                            agent::backend_for(&state.agent),
+                            Some(agent::Backend::Pi)
+                        ) {
                             match crate::pi::validate_thinking_level(s) {
                                 Ok(canonical) => Some(canonical),
                                 Err(e) => return Ok(Reply::err(e.to_string())),
@@ -4266,6 +4504,32 @@ impl Core {
             control::Op::Agent { name } => self.on_agent(key, &name).await,
             control::Op::Handoff { agent, words } => self.on_handoff(key, &agent, &words).await,
             control::Op::Cd { path } => self.on_cd(key, &path).await,
+            control::Op::TakeOver {
+                agent,
+                id,
+                cwd,
+                title,
+            } => {
+                let target = agent::canonical_name(&agent)
+                    .filter(|_| Path::new(&cwd).is_dir())
+                    .map(|agent| takeover::Found {
+                        agent,
+                        id,
+                        cwd: PathBuf::from(&cwd),
+                        title,
+                        // Warned when it was queued; not again.
+                        modified: std::time::UNIX_EPOCH,
+                    });
+                match target {
+                    Some(target) => self.take_over(key, &target).await,
+                    None => self.say(
+                        key,
+                        "The session that was to be taken over has gone (its folder \
+                         is not there any more); staying where we are.",
+                    ),
+                }
+            }
+            control::Op::ResumeList { .. } | control::Op::Resume { .. } => Ok(()),
             control::Op::Model { name } => {
                 let want = match name {
                     Some(n) => ModelRequest::Set(n),
@@ -4282,7 +4546,8 @@ impl Core {
             }
             control::Op::TaskClose { numbers } => {
                 let platform = key.platform();
-                if let Ok((closed, returned_to_main)) = self.close_tasks(&platform, &numbers).await {
+                if let Ok((closed, returned_to_main)) = self.close_tasks(&platform, &numbers).await
+                {
                     let mut msg = format!("Closed {}.", closed.join(", "));
                     if returned_to_main {
                         msg.push_str(" Back on [1] main.");
@@ -4614,6 +4879,37 @@ struct Switch {
     seen: Option<u64>,
 }
 
+/// A `/resume` lookup on its way: what it is for, and who to answer.
+struct ResumeLookup {
+    /// The agent the list is kept to, if one was named.
+    only: Option<&'static str>,
+    /// `last`, a number, or the start of an id.
+    which: String,
+    /// List, rather than take one over.
+    list: bool,
+    /// An agent's `omatether resume`, waiting on its reply; `None` when the
+    /// chat asked, and the answer goes to the chat.
+    answer: Option<oneshot::Sender<control::Reply>>,
+}
+
+/// Two processes on one session fork it, and nothing here can tell whether
+/// a terminal (or an editor) still has it open. A recent write is the only
+/// hint there is.
+fn still_open_warning(target: &takeover::Found) -> String {
+    let age = std::time::SystemTime::now()
+        .duration_since(target.modified)
+        .unwrap_or_default();
+    if age >= takeover::STILL_OPEN {
+        return String::new();
+    }
+    format!(
+        "\n\nIt was active {} ago. If it is still open in a terminal or an editor, \
+         quit it there first — two programs writing one session split the \
+         conversation.",
+        takeover::ago(target.modified, std::time::SystemTime::now())
+    )
+}
+
 /// What changes about the experience on a switch, past the name. Waiting for
 /// an approval prompt that will never arrive is a bad way to find out.
 fn switch_warning(name: &str) -> String {
@@ -4794,7 +5090,10 @@ fn format_model_header(
     effort: Option<&str>,
 ) -> String {
     let mut note = match model.or(requested) {
-        Some(model) => format!("{agent} is running {}.", format_model_and_effort(model, effort)),
+        Some(model) => format!(
+            "{agent} is running {}.",
+            format_model_and_effort(model, effort)
+        ),
         None => format!(
             "{agent} has not said which model it runs; it reports one on the \
              first turn."
@@ -4818,7 +5117,10 @@ fn format_effort_header(
 ) -> String {
     let effective = effort.or(requested_effort);
     let mut note = match (model, effective) {
-        (Some(m), Some(e)) => format!("{agent} is running {}.", format_model_and_effort(m, Some(e))),
+        (Some(m), Some(e)) => format!(
+            "{agent} is running {}.",
+            format_model_and_effort(m, Some(e))
+        ),
         (None, Some(e)) => format!("{agent} effort is {e}."),
         (Some(m), None) => format!("{agent} is running {m} (default effort)."),
         (None, None) => format!("{agent} is using its default effort level."),
@@ -4835,10 +5137,7 @@ fn format_effort_header(
 /// What to call this thread's model (and effort, when known) in a message sent
 /// when no agent process exists to ask — `/new`, `/agent`, and `/status`.
 fn model_label(state: &crate::store::ThreadState) -> String {
-    let model = state
-        .model
-        .as_deref()
-        .or(state.requested_model.as_deref());
+    let model = state.model.as_deref().or(state.requested_model.as_deref());
     let effort = state
         .effort
         .as_deref()
@@ -6569,7 +6868,6 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn asking_for_nothing_reports_what_is_running_and_what_is_on_offer() {
         let dir = std::env::temp_dir().join(format!("sb-model6-{}", std::process::id()));
@@ -6700,7 +6998,11 @@ mod tests {
         let sent = channel.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("opencode"), "agent: {}", sent[0]);
-        assert!(sent[0].contains(&*work.to_string_lossy()), "dir: {}", sent[0]);
+        assert!(
+            sent[0].contains(&*work.to_string_lossy()),
+            "dir: {}",
+            sent[0]
+        );
         assert!(
             sent[0].contains("llama-swap/strata-qwen4-35b-a3b"),
             "model: {}",
@@ -7314,9 +7616,10 @@ mod tests {
         );
         let messages = channel.messages();
         assert!(
-            messages
-                .iter()
-                .any(|m| m.contains("Busy") && m.contains("1.") && m.contains("2.") && m.contains("3.")),
+            messages.iter().any(|m| m.contains("Busy")
+                && m.contains("1.")
+                && m.contains("2.")
+                && m.contains("3.")),
             "{messages:?}"
         );
         assert!(channel.choices().is_empty(), "iMessage has no buttons");
@@ -7339,9 +7642,18 @@ mod tests {
 
         let flat: Vec<(String, String)> = channel.choices().into_iter().flatten().collect();
         assert_eq!(flat.len(), 3, "{flat:?}");
-        assert!(flat[0].0.contains("Queue") && flat[0].1.starts_with("queue:"), "{flat:?}");
-        assert!(flat[1].0.contains("send now") && flat[1].1.starts_with("sendnow:"), "{flat:?}");
-        assert!(flat[2].0.contains("subtask") && flat[2].1.starts_with("subtask:"), "{flat:?}");
+        assert!(
+            flat[0].0.contains("Queue") && flat[0].1.starts_with("queue:"),
+            "{flat:?}"
+        );
+        assert!(
+            flat[1].0.contains("send now") && flat[1].1.starts_with("sendnow:"),
+            "{flat:?}"
+        );
+        assert!(
+            flat[2].0.contains("subtask") && flat[2].1.starts_with("subtask:"),
+            "{flat:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -7843,12 +8155,27 @@ mod tests {
         (core, key)
     }
 
+    /// A control call, as the run loop makes it: `omatether resume` is
+    /// answered once its lookup is back, so that is waited for here.
     async fn ctl(core: &mut Core, key: &ThreadKey, op: control::Op) -> control::Reply {
-        core.on_control(control::Request {
+        let (answer, answered) = oneshot::channel();
+        let request = control::Request {
             thread: key.to_string(),
             op,
-        })
-        .await
+        };
+        match core.start_control_resume(request, answer) {
+            Some((request, _)) => core.on_control(request).await,
+            None => {
+                settle_resume(core).await;
+                answered.await.expect("resume was answered")
+            }
+        }
+    }
+
+    /// Finish the `/resume` lookup in flight, as the run loop would.
+    async fn settle_resume(core: &mut Core) {
+        let (key, lookup, found) = core.resume_rx.recv().await.expect("a lookup");
+        core.on_resume_found(&key, lookup, found).await.unwrap();
     }
 
     #[tokio::test]
@@ -7909,7 +8236,9 @@ mod tests {
         let nope_missing = ctl(
             &mut core,
             &key,
-            control::Op::TaskClose { numbers: vec![2, 9] },
+            control::Op::TaskClose {
+                numbers: vec![2, 9],
+            },
         )
         .await;
         assert!(!nope_missing.ok, "bad number aborts batch atomically");
@@ -7946,7 +8275,11 @@ mod tests {
         core.flush_all();
         settle().await;
         assert!(
-            channel.messages().last().unwrap().contains("Cannot close task 1"),
+            channel
+                .messages()
+                .last()
+                .unwrap()
+                .contains("Cannot close task 1"),
             "{:?}",
             channel.messages()
         );
@@ -8145,6 +8478,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_takes_over_a_terminal_session_when_its_turn_ends() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("om-ctl-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let projects = dir.join("projects");
+        let filed = projects.join("-work");
+        std::fs::create_dir_all(&filed).unwrap();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let record = serde_json::json!({"type":"user","entrypoint":"cli",
+            "cwd": work.to_string_lossy(),
+            "message":{"role":"user","content":"tidy the parser"}});
+        let title = serde_json::json!({"type":"ai-title","aiTitle":"Tidying the parser"});
+        std::fs::write(
+            filed.join(format!("{id}.jsonl")),
+            format!("{record}\n{title}\n"),
+        )
+        .unwrap();
+
+        let channel = CountingChannel::write_only();
+        let (mut core, key) = control_core(channel.clone(), &dir);
+        core.resume_sources = Some(takeover::Sources {
+            claude: Some(projects),
+            ..Default::default()
+        });
+        let mut state = core.state(&key).unwrap();
+        state.agent = "codex".into();
+        state.session_id = Some("codex-thread".into());
+        state.requested_model = Some("gpt-x".into());
+        core.store.put(&state).unwrap();
+        core.store
+            .park(
+                &key.to_string(),
+                "pi",
+                &crate::store::Parked {
+                    session_id: Some("pi-1".into()),
+                    model: None,
+                    requested_model: None,
+                    effort: None,
+                    requested_effort: None,
+                    seen: 0,
+                },
+            )
+            .unwrap();
+
+        let listed = ctl(
+            &mut core,
+            &key,
+            control::Op::ResumeList {
+                agent: String::new(),
+            },
+        )
+        .await;
+        assert!(
+            listed.ok && listed.text.contains("Tidying the parser"),
+            "{}",
+            listed.text
+        );
+        let wrong = ctl(
+            &mut core,
+            &key,
+            control::Op::Resume {
+                session: "4".into(),
+            },
+        )
+        .await;
+        assert!(!wrong.ok, "{}", wrong.text);
+
+        // Asked mid-turn, by the agent: queued, by full id.
+        stub_session(&mut core, &key);
+        core.on_prompt(&key, "take over my last terminal session")
+            .await
+            .unwrap();
+        let queued = ctl(
+            &mut core,
+            &key,
+            control::Op::Resume {
+                session: "last".into(),
+            },
+        )
+        .await;
+        assert!(
+            queued.ok && queued.text.starts_with("Queued"),
+            "{}",
+            queued.text
+        );
+        assert_eq!(
+            core.state(&key).unwrap().agent,
+            "codex",
+            "not while it runs"
+        );
+
+        core.on_agent_event(
+            &key,
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        let after = core.state(&key).unwrap();
+        assert_eq!(after.agent, "claude");
+        assert_eq!(after.cwd, work.to_string_lossy());
+        assert_eq!(after.session_id.as_deref(), Some(id));
+        assert_eq!(
+            after.requested_model, None,
+            "codex's model means nothing to claude"
+        );
+        assert!(core.store.parked(&key.to_string(), "pi").unwrap().is_none());
+        assert!(core.deferred.is_empty());
+
+        // Now held here, so it is not offered again.
+        let again = ctl(
+            &mut core,
+            &key,
+            control::Op::ResumeList {
+                agent: String::new(),
+            },
+        )
+        .await;
+        assert!(!again.text.contains("Tidying"), "{}", again.text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_chat_takes_over_a_codex_session_from_the_terminal() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("om-resume-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let day = dir.join("codex/sessions/2026/12/10");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&day).unwrap();
+        let id = "01a24bb9-8756-7fb1-a586-79d1a506d666";
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,
+            "cwd": work.to_string_lossy(),"source":"cli","originator":"codex-tui"}});
+        let user = serde_json::json!({"type":"response_item","payload":{"type":"message",
+            "role":"user","content":[{"type":"input_text","text":"speed up the build"}]}});
+        std::fs::write(
+            day.join(format!("rollout-2026-12-10T09-00-00-{id}.jsonl")),
+            format!("{meta}\n{user}\n"),
+        )
+        .unwrap();
+
+        let channel = CountingChannel::write_only();
+        let mut core = core_with(channel.clone(), &dir);
+        core.resume_sources = Some(takeover::Sources {
+            codex: Some(dir.join("codex")),
+            ..Default::default()
+        });
+        let key = fake_key();
+
+        // Kept to claude, which has none: codex's is not offered.
+        core.on_resume(&key, "claude").await.unwrap();
+        settle_resume(&mut core).await;
+        core.on_resume(&key, "codex").await.unwrap();
+        settle_resume(&mut core).await;
+        core.on_resume(&key, "codex last").await.unwrap();
+        settle_resume(&mut core).await;
+        settle().await;
+
+        let said = channel.messages();
+        assert!(said[0].starts_with("No claude session"), "{said:?}");
+        assert!(
+            said[1].contains("speed up the build") && said[1].contains("/resume codex last"),
+            "{said:?}"
+        );
+        assert!(
+            said[2].starts_with("Took over “speed up the build” — codex"),
+            "{said:?}"
+        );
+        let state = core.state(&key).unwrap();
+        assert_eq!(state.agent, "codex");
+        assert_eq!(state.session_id.as_deref(), Some(id));
+        assert_eq!(state.cwd, work.to_string_lossy());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pi sessions of this service's are told from the terminal's by how the
+    /// brief opens.
+    #[test]
+    fn every_brief_opens_the_way_takeover_looks_for() {
+        use crate::channel::Audience;
+        for brief in [
+            brief(Audience::Person, true, true),
+            brief(Audience::Agent, false, false),
+            brief_for_agent(true),
+        ] {
+            assert!(brief.starts_with(takeover::BRIEF_MARK), "{brief}");
+        }
+    }
+
+    #[tokio::test]
     async fn cd_mid_turn_waits_for_turn_end_and_stop_calls_it_off() {
         let dir = std::env::temp_dir().join(format!("om-ctl-cd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8323,8 +8855,10 @@ mod tests {
         assert_eq!(channel.messages(), vec!["Timer set.", "Timer fired!"]);
 
         // Once quiet window passes, settle_due_wakeups finalizes and records /log.
-        core.wakeups
-            .insert(key.clone(), tokio::time::Instant::now() - Duration::from_secs(1));
+        core.wakeups.insert(
+            key.clone(),
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        );
         core.settle_due_wakeups().await.unwrap();
         settle().await;
         assert!(!core.wakeups.contains_key(&key));
@@ -8371,8 +8905,10 @@ mod tests {
         .unwrap();
 
         // Due time reached, but active tool still running -> must NOT settle yet.
-        core.wakeups
-            .insert(key.clone(), tokio::time::Instant::now() - Duration::from_secs(1));
+        core.wakeups.insert(
+            key.clone(),
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        );
         core.settle_due_wakeups().await.unwrap();
         settle().await;
         assert!(core.wakeups.contains_key(&key));
@@ -8380,8 +8916,10 @@ mod tests {
 
         // Tool finishes; next due settle delivers the whole answer on iMessage.
         active_tools.store(false, std::sync::atomic::Ordering::SeqCst);
-        core.wakeups
-            .insert(key.clone(), tokio::time::Instant::now() - Duration::from_secs(1));
+        core.wakeups.insert(
+            key.clone(),
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        );
         core.settle_due_wakeups().await.unwrap();
         settle().await;
         assert!(!core.wakeups.contains_key(&key));
@@ -8434,10 +8972,13 @@ mod tests {
         core.store
             .set_focus(&key.to_string(), t2.task_id.as_deref())
             .unwrap();
-        core.queued.entry(key.clone()).or_default().push_back(QueuedPrompt {
-            prompt: "queued".into(),
-            record: "queued".into(),
-        });
+        core.queued
+            .entry(key.clone())
+            .or_default()
+            .push_back(QueuedPrompt {
+                prompt: "queued".into(),
+                record: "queued".into(),
+            });
 
         // Running `/new` while focused on a subtask resets the whole chat.
         core.handle_inbound(said(&key, "/new", vec![])).await;
@@ -8450,7 +8991,10 @@ mod tests {
         assert!(!core.journal.path(&t2).exists());
         assert!(core.threads.is_empty());
         assert!(core.queued.is_empty());
-        assert!(!core.outboxes.contains_key(&t2), "no leaked outbox for deleted subtask");
+        assert!(
+            !core.outboxes.contains_key(&t2),
+            "no leaked outbox for deleted subtask"
+        );
         assert!(!core.chat_is_labeled(&key));
         let last = channel.messages().last().cloned().unwrap();
         assert!(last.contains("Closed 2 subtasks."), "{last}");
@@ -8568,15 +9112,22 @@ mod tests {
         assert!(core.threads[&key].turn_running);
 
         // Queue another message, then /stop clears it.
-        core.queued.entry(key.clone()).or_default().push_back(QueuedPrompt {
-            prompt: "second".into(),
-            record: "second".into(),
-        });
+        core.queued
+            .entry(key.clone())
+            .or_default()
+            .push_back(QueuedPrompt {
+                prompt: "second".into(),
+                record: "second".into(),
+            });
         core.on_stop(&key).await.unwrap();
         settle().await;
         assert!(core.queued.is_empty());
         assert!(
-            channel.messages().last().unwrap().contains("cleared 1 queued"),
+            channel
+                .messages()
+                .last()
+                .unwrap()
+                .contains("cleared 1 queued"),
             "{:?}",
             channel.messages()
         );
@@ -8786,7 +9337,9 @@ mod tests {
             sent.last().unwrap()
         );
         assert!(
-            sent.last().unwrap().contains("It offers: low, medium, high, max"),
+            sent.last()
+                .unwrap()
+                .contains("It offers: low, medium, high, max"),
             "{}",
             sent.last().unwrap()
         );
@@ -8796,10 +9349,7 @@ mod tests {
             .await
             .unwrap();
         settle().await;
-        assert_eq!(
-            *told_effort.lock().unwrap(),
-            Some(Some("high".to_string()))
-        );
+        assert_eq!(*told_effort.lock().unwrap(), Some(Some("high".to_string())));
         let after = core.state(&key).unwrap();
         assert_eq!(after.effort.as_deref(), Some("high"));
         assert_eq!(after.requested_effort.as_deref(), Some("high"));
@@ -8808,7 +9358,9 @@ mod tests {
         settle().await;
         let sent = channel.sent.lock().unwrap().clone();
         assert!(
-            sent.last().unwrap().contains("model    claude-opus-5-5 (high)"),
+            sent.last()
+                .unwrap()
+                .contains("model    claude-opus-5-5 (high)"),
             "compact status: {}",
             sent.last().unwrap()
         );
@@ -8864,9 +9416,21 @@ mod tests {
 
         // Reports work immediately.
         let mr = ctl(&mut core, &key, control::Op::ModelReport).await;
-        assert!(mr.ok && mr.text.contains("claude-opus-5-5 (medium)") && mr.text.contains("opus, sonnet"), "{}", mr.text);
+        assert!(
+            mr.ok
+                && mr.text.contains("claude-opus-5-5 (medium)")
+                && mr.text.contains("opus, sonnet"),
+            "{}",
+            mr.text
+        );
         let er = ctl(&mut core, &key, control::Op::EffortReport).await;
-        assert!(er.ok && er.text.contains("claude-opus-5-5 (medium)") && er.text.contains("low, medium, high"), "{}", er.text);
+        assert!(
+            er.ok
+                && er.text.contains("claude-opus-5-5 (medium)")
+                && er.text.contains("low, medium, high"),
+            "{}",
+            er.text
+        );
 
         // Start a turn, then verify bad effort is rejected immediately even mid-turn.
         core.on_prompt(&key, "hello").await.unwrap();
@@ -8878,7 +9442,11 @@ mod tests {
             },
         )
         .await;
-        assert!(!bad.ok && bad.text.contains("low, medium, high"), "{}", bad.text);
+        assert!(
+            !bad.ok && bad.text.contains("low, medium, high"),
+            "{}",
+            bad.text
+        );
 
         // Valid effort + model mid-turn are queued and applied at TurnEnd without dropping the session.
         let q_model = ctl(
@@ -8889,7 +9457,11 @@ mod tests {
             },
         )
         .await;
-        assert!(q_model.ok && q_model.text.starts_with("Queued"), "{}", q_model.text);
+        assert!(
+            q_model.ok && q_model.text.starts_with("Queued"),
+            "{}",
+            q_model.text
+        );
         let q_effort = ctl(
             &mut core,
             &key,
@@ -8898,7 +9470,11 @@ mod tests {
             },
         )
         .await;
-        assert!(q_effort.ok && q_effort.text.starts_with("Queued"), "{}", q_effort.text);
+        assert!(
+            q_effort.ok && q_effort.text.starts_with("Queued"),
+            "{}",
+            q_effort.text
+        );
 
         // Nothing applied yet while turn runs.
         assert_eq!(*told_model.lock().unwrap(), None);

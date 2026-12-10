@@ -869,10 +869,7 @@ fn effort_catalog(reply: &Value) -> (Vec<String>, Option<String>, Option<String>
         .get("currentValue")
         .and_then(Value::as_str)
         .map(String::from);
-    let id = option
-        .get("id")
-        .and_then(Value::as_str)
-        .map(String::from);
+    let id = option.get("id").and_then(Value::as_str).map(String::from);
     (efforts, current, id)
 }
 
@@ -1347,7 +1344,6 @@ impl Agent for AcpSession {
         true
     }
 
-
     fn is_busy(&self) -> bool {
         self.shared.busy.load(Ordering::SeqCst)
     }
@@ -1749,7 +1745,11 @@ pub fn parse_opencode_config_model(out: &str) -> Option<String> {
     if let Some(list) = parsed.as_array() {
         let mut found = None;
         for entry in list {
-            if let Some(model) = entry.get("info").and_then(extract).or_else(|| extract(entry)) {
+            if let Some(model) = entry
+                .get("info")
+                .and_then(extract)
+                .or_else(|| extract(entry))
+            {
                 found = Some(model);
             }
         }
@@ -1867,6 +1867,164 @@ pub fn parse_grok_catalog(out: &str) -> ModelCatalog {
 #[cfg(test)]
 pub fn parse_grok_models(out: &str) -> Vec<String> {
     parse_grok_catalog(out).models
+}
+
+/// A session as `session/list` reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    /// `updatedAt`, as the agent wrote it (RFC 3339).
+    pub updated: Option<String>,
+}
+
+/// How many `session/list` pages are read. The order within a page is the
+/// agent's own (agy's is not newest first), so the caller sorts.
+const LIST_PAGES: usize = 3;
+
+/// Every session the agent keeps, from `session/list`, for `/resume`.
+///
+/// A process of its own, started and killed here: nothing is created, and
+/// no `session/*` call that opens one is made. The four agents this drives
+/// advertise `sessionCapabilities.list` (opencode 2.3, copilot 1.0, grok
+/// 1.0, agy 1.5, checked 2026-12-10) and list across directories, not just
+/// the one the process runs in. One that does not advertise it lists
+/// nothing rather than failing.
+pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>> {
+    let profile = Profile::for_agent(agent).with_context(|| format!("{agent} is not ACP"))?;
+    let (program, args) = profile.command();
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for var in crate::claude::INHERITED_SESSION_VARS {
+        command.env_remove(var);
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("spawning `{program}` — is it on PATH?"))?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout was piped")).lines();
+
+    let exchange = async {
+        let mut next = 0u64;
+        let mut call = |method: &str, params: Value| {
+            next += 1;
+            (
+                next,
+                json!({"jsonrpc": "2.0", "id": next, "method": method, "params": params}),
+            )
+        };
+        let (id, frame) = call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false,
+                },
+                "clientInfo": {"name": "omatether", "version": env!("CARGO_PKG_VERSION")},
+            }),
+        );
+        let init = exchange_one(&mut stdin, &mut lines, id, &frame).await?;
+        if init
+            .pointer("/agentCapabilities/sessionCapabilities/list")
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let (id, frame) = call("session/list", params);
+            let page = exchange_one(&mut stdin, &mut lines, id, &frame).await?;
+            found.extend(parse_session_list(&page));
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(found)
+    };
+    let result = tokio::time::timeout(timeout, exchange)
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("{agent} did not list its sessions in time")));
+    child.start_kill().ok();
+    result
+}
+
+/// Send one request and wait for its answer, passing over whatever else
+/// the agent writes first.
+async fn exchange_one(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: u64,
+    frame: &Value,
+) -> Result<Value> {
+    stdin.write_all(format!("{frame}\n").as_bytes()).await?;
+    stdin.flush().await?;
+    while let Some(line) = lines.next_line().await? {
+        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if reply.get("id").and_then(Value::as_u64) != Some(id) || reply.get("method").is_some() {
+            continue;
+        }
+        if let Some(error) = reply.get("error") {
+            bail!(
+                "{}",
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("refused")
+            );
+        }
+        return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+    }
+    bail!("the agent exited before answering")
+}
+
+/// The sessions in one `session/list` result. One without an id or a
+/// directory is passed over.
+fn parse_session_list(result: &Value) -> Vec<Listed> {
+    let Some(sessions) = result.get("sessions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    sessions
+        .iter()
+        .filter_map(|s| {
+            let text = |field: &str| {
+                s.get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+            };
+            Some(Listed {
+                id: text("sessionId")?,
+                cwd: PathBuf::from(text("cwd")?),
+                title: text("title"),
+                updated: text("updatedAt"),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2536,5 +2694,37 @@ with open(marker, "a") as f:
             resolve_agy_model(&entries, "gemini-4-neon-low"),
             "gemini-4-neon-low"
         );
+    }
+
+    #[test]
+    fn a_session_list_keeps_what_has_an_id_and_a_directory() {
+        // Shapes from the four agents' own replies; grok's has no title.
+        let page = json!({"sessions": [
+            {"sessionId": "ses_1", "cwd": "/w", "title": "Fix it",
+             "updatedAt": "2026-12-07T09:01:56.775Z"},
+            {"sessionId": "01a2", "cwd": "/w",
+             "updatedAt": "2026-12-07T09:01:22.393474961+00:00", "_meta": {}},
+            {"sessionId": "no-dir", "title": "x"},
+            {"cwd": "/no-id"},
+        ]});
+        let listed = parse_session_list(&page);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].title.as_deref(), Some("Fix it"));
+        assert_eq!(listed[1].title, None);
+        assert_eq!(listed[1].cwd, PathBuf::from("/w"));
+        assert!(parse_session_list(&json!({})).is_empty());
+    }
+
+    /// `cargo test -- --ignored live_list_sessions --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_list_sessions() {
+        for agent in ["opencode", "copilot", "grok", "agy"] {
+            let listed = list_sessions(agent, Duration::from_secs(20)).await;
+            match listed {
+                Ok(l) => println!("{agent}: {} sessions, first {:?}", l.len(), l.first()),
+                Err(e) => println!("{agent}: {e:#}"),
+            }
+        }
     }
 }
