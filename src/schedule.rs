@@ -10,10 +10,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
+use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
-use jiff::Timestamp;
 
 /// Default misfire grace window: 30 minutes. A job missed by less than this
 /// (a restart, a laptop asleep) runs as soon as `omatether` notices; older
@@ -81,10 +81,10 @@ impl Zone {
         if name.eq_ignore_ascii_case("utc") || name.is_empty() {
             return Self::utc();
         }
-        if name.starts_with(['+', '-']) {
-            if let Ok(offset) = parse_offset(name) {
-                return Self::fixed(offset);
-            }
+        if name.starts_with(['+', '-'])
+            && let Ok(offset) = parse_offset(name)
+        {
+            return Self::fixed(offset);
         }
         match TimeZone::get(name) {
             Ok(tz) => Self {
@@ -417,10 +417,10 @@ impl CronExpr {
             }
 
             let time = Time::new(hour, minute, 0, 0).ok()?;
-            if let Some(ts) = zone.timestamp_of(date.to_datetime(time)) {
-                if ts > after_utc {
-                    return Some(ts);
-                }
+            if let Some(ts) = zone.timestamp_of(date.to_datetime(time))
+                && ts > after_utc
+            {
+                return Some(ts);
             }
             if minute >= 59 {
                 hour += 1;

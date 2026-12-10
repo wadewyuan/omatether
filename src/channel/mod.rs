@@ -26,7 +26,7 @@ pub mod weixin_setup;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 
 /// The commands a chat offers as a menu: name, what it does, and whether it

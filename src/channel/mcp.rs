@@ -41,18 +41,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
-use serde_json::{json, Value};
-use tokio::sync::{mpsc, Notify};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
 
 use super::{
-    http, inbox, tailnet, Attachment, Audience, Channel, Inbound, InboundKind, MessageId, ThreadKey,
+    Attachment, Audience, Channel, Inbound, InboundKind, MessageId, ThreadKey, http, inbox, tailnet,
 };
 
 /// The name this channel puts in a [`ThreadKey`].
@@ -127,7 +127,7 @@ impl Modes {
                 return Ok(Self {
                     tailnet: true,
                     local: false,
-                })
+                });
             }
             _ => {}
         }
@@ -353,7 +353,7 @@ impl Mcp {
                 return http::json(
                     StatusCode::BAD_REQUEST,
                     &rpc_error(Value::Null, -32700, &format!("parse error: {e}")),
-                )
+                );
             }
         };
 
@@ -426,7 +426,7 @@ impl Mcp {
                     id,
                     -32601,
                     &format!("method not found: {method}"),
-                ))
+                ));
             }
         };
         Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
@@ -793,7 +793,9 @@ impl Mcp {
         };
         let keys = crate::mcp_keys::load(&self.keys_file)?;
         if keys.is_empty() {
-            bail!("no API keys are set up on this machine; its owner can make one with `omatether mcp-key add <name>`");
+            bail!(
+                "no API keys are set up on this machine; its owner can make one with `omatether mcp-key add <name>`"
+            );
         }
         crate::mcp_keys::verify(&keys, presented).context("that API key is not valid")
     }
@@ -885,10 +887,10 @@ impl Channel for Mcp {
 
     async fn edit(&self, thread: &ThreadKey, id: &MessageId, text: &str) -> Result<()> {
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(session) = sessions.get_mut(&thread.to_string()) {
-            if let Some((_, item)) = session.items.iter_mut().find(|(i, _)| i == id) {
-                *item = Item::Text(text.to_string());
-            }
+        if let Some(session) = sessions.get_mut(&thread.to_string())
+            && let Some((_, item)) = session.items.iter_mut().find(|(i, _)| i == id)
+        {
+            *item = Item::Text(text.to_string());
         }
         Ok(())
     }
@@ -1222,8 +1224,8 @@ mod tests {
         );
         assert!(files[2].saved.as_ref().unwrap_err().contains("base64"));
 
-        assert!(mcp
-            .call(
+        assert!(
+            mcp.call(
                 &caller(),
                 "run_task",
                 &json!({ "session": "x", "files": [{ "name": "a" }] })
@@ -1231,11 +1233,13 @@ mod tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("exactly one"));
-        assert!(mcp
-            .call(&caller(), "run_task", &json!({ "session": "y" }))
-            .await
-            .is_err());
+            .contains("exactly one")
+        );
+        assert!(
+            mcp.call(&caller(), "run_task", &json!({ "session": "y" }))
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(test_config().inbox_dir).ok();
     }
 
@@ -1251,16 +1255,18 @@ mod tests {
             map
         };
         let _ = std::fs::remove_file(&config.keys_file);
-        assert!(mcp
-            .authenticate(&headers(&[]))
-            .unwrap_err()
-            .to_string()
-            .contains("required"));
-        assert!(mcp
-            .authenticate(&headers(&[("authorization", "Bearer omt_x")]))
-            .unwrap_err()
-            .to_string()
-            .contains("mcp-key add"));
+        assert!(
+            mcp.authenticate(&headers(&[]))
+                .unwrap_err()
+                .to_string()
+                .contains("required")
+        );
+        assert!(
+            mcp.authenticate(&headers(&[("authorization", "Bearer omt_x")]))
+                .unwrap_err()
+                .to_string()
+                .contains("mcp-key add")
+        );
 
         let key = crate::mcp_keys::add(&config.keys_file, "grokbot").unwrap();
         let bearer = format!("Bearer {key}");
@@ -1273,14 +1279,16 @@ mod tests {
             mcp.authenticate(&headers(&[("x-api-key", &key)])).unwrap(),
             "grokbot"
         );
-        assert!(mcp
-            .authenticate(&headers(&[("authorization", "Bearer omt_wrong")]))
-            .is_err());
+        assert!(
+            mcp.authenticate(&headers(&[("authorization", "Bearer omt_wrong")]))
+                .is_err()
+        );
         // Revoked takes effect on the next request, no restart.
         crate::mcp_keys::revoke(&config.keys_file, "grokbot").unwrap();
-        assert!(mcp
-            .authenticate(&headers(&[("authorization", &bearer)]))
-            .is_err());
+        assert!(
+            mcp.authenticate(&headers(&[("authorization", &bearer)]))
+                .is_err()
+        );
         std::fs::remove_file(&config.keys_file).ok();
     }
 
@@ -1295,10 +1303,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(first["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("nothing to show yet"));
+        assert!(
+            first["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("nothing to show yet")
+        );
         let inbound = rx.recv().await.unwrap();
 
         mcp.progress(
@@ -1465,13 +1475,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert!(mcp
-            .dispatch(
+        assert!(
+            mcp.dispatch(
                 &caller(),
                 json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
             )
             .await
-            .is_none());
+            .is_none()
+        );
         let list = mcp
             .dispatch(
                 &caller(),

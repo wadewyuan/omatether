@@ -5,7 +5,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// Whether an address is one Tailscale hands out: 100.64.0.0/10, or its
 /// IPv6 range fd7a:115c:a1e0::/48.

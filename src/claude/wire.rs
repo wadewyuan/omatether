@@ -245,9 +245,11 @@ mod tests {
             "tools": ["Bash", "Read"]
         });
         match normalize(&frame).as_slice() {
-            [AgentEvent::Ready {
-                session_id, tools, ..
-            }] => {
+            [
+                AgentEvent::Ready {
+                    session_id, tools, ..
+                },
+            ] => {
                 assert_eq!(session_id, "abc");
                 assert_eq!(tools.len(), 2);
             }
@@ -267,9 +269,11 @@ mod tests {
             }
         });
         match normalize(&frame).as_slice() {
-            [AgentEvent::PermissionRequest {
-                request_id, tool, ..
-            }] => {
+            [
+                AgentEvent::PermissionRequest {
+                    request_id, tool, ..
+                },
+            ] => {
                 assert_eq!(request_id, "req-1");
                 assert_eq!(tool, "Bash");
             }
@@ -320,12 +324,14 @@ mod tests {
             }
         });
         match normalize(&frame).as_slice() {
-            [AgentEvent::PermissionRequest {
-                request_id,
-                tool,
-                input,
-                ..
-            }] => {
+            [
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    ..
+                },
+            ] => {
                 assert_eq!(request_id, "req-9");
                 assert_eq!(tool, "Bash");
                 assert_eq!(input["command"], "echo hi");

@@ -35,7 +35,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -1380,12 +1380,11 @@ async fn repl(
                         }
                         // Answer it here rather than inside `render`, which is
                         // sync and has no session to answer with.
-                        if auto {
-                            if let Some(p) = pending.take() {
+                        if auto
+                            && let Some(p) = pending.take() {
                                 session.decide(&p.request_id, Decision::allow()).await?;
                                 println!("[auto-allowed {}]", p.tool);
                             }
-                        }
                         if !input_open && !turn_running {
                             break;
                         }
@@ -1578,12 +1577,11 @@ async fn handle_input(
                     }
                 );
                 // Whatever is already waiting was asked under the old rule.
-                if want {
-                    if let Some(p) = pending.take() {
+                if want
+                    && let Some(p) = pending.take() {
                         session.decide(&p.request_id, Decision::allow()).await?;
                         println!("[auto-allowed {}]", p.tool);
                     }
-                }
             }
             None => println!("[auto {}]", if *auto { "on" } else { "off" }),
         },
@@ -1646,8 +1644,8 @@ async fn handle_input(
                 command::EffortRequest::Report => {
                     let mut current = session.current_effort();
                     let mut offered = session.efforts();
-                    if offered.is_empty() && !crate::agent::supports_session_prewarm(agent) {
-                        if let Ok(catalog) =
+                    if offered.is_empty() && !crate::agent::supports_session_prewarm(agent)
+                        && let Ok(catalog) =
                             crate::agent::probe_models(agent, dir, None, None).await
                         {
                             if current.is_none() {
@@ -1655,7 +1653,6 @@ async fn handle_input(
                             }
                             offered = catalog.efforts;
                         }
-                    }
                     println!(
                         "[effort] running {}",
                         current.as_deref().unwrap_or("default")

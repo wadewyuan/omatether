@@ -34,15 +34,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::weixin_media::{self as media, Kind};
-use super::{inbox, Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey};
+use super::{Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey, inbox};
 
 pub const CHANNEL: &str = "weixin";
 
@@ -288,10 +288,10 @@ impl Weixin {
                         continue;
                     }
                 };
-                if let Some(ms) = resp.get("longpolling_timeout_ms").and_then(Value::as_u64) {
-                    if ms > 0 {
-                        timeout = Duration::from_millis(ms);
-                    }
+                if let Some(ms) = resp.get("longpolling_timeout_ms").and_then(Value::as_u64)
+                    && ms > 0
+                {
+                    timeout = Duration::from_millis(ms);
                 }
                 if let Some((kind, why)) = refusal(&resp) {
                     let expired = resp.get("ret").and_then(Value::as_i64) == Some(SESSION_EXPIRED)
@@ -323,10 +323,10 @@ impl Weixin {
                     .unwrap_or_default();
                 let mut tokens_changed = false;
                 for message in &messages {
-                    if let Some(id) = message_id(message) {
-                        if !seen.first_time(&id) {
-                            continue;
-                        }
+                    if let Some(id) = message_id(message)
+                        && !seen.first_time(&id)
+                    {
+                        continue;
                     }
                     let Some(mut parsed) = self.parse_message(message) else {
                         continue;
@@ -712,10 +712,9 @@ impl Weixin {
             .unwrap()
             .get(peer)
             .and_then(|t| t.ticket.clone())
+            && at.elapsed() < TICKET_TTL
         {
-            if at.elapsed() < TICKET_TTL {
-                return Some(ticket);
-            }
+            return Some(ticket);
         }
         let mut body = json!({ "ilink_user_id": peer });
         if let Some(token) = self.context_token(peer) {
@@ -916,10 +915,10 @@ impl Seen {
             return false;
         }
         self.order.push_back(id.to_string());
-        if self.order.len() > SEEN {
-            if let Some(old) = self.order.pop_front() {
-                self.ids.remove(&old);
-            }
+        if self.order.len() > SEEN
+            && let Some(old) = self.order.pop_front()
+        {
+            self.ids.remove(&old);
         }
         true
     }

@@ -1,7 +1,9 @@
 [package]
 name = "omatether"
 version = "0.2.2"
-edition = "2021"
+edition = "2024"
+# Let chains (`if let … && …`) are stable from 1.88.
+rust-version = "1.88"
 description = "Bridge between chat channels and the coding agents installed on your machine"
 license = "MIT"
 repository = "https://github.com/wadewyuan/omatether"

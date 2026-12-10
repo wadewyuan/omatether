@@ -2404,9 +2404,11 @@ fn a_message_that_was_only_a_file_that_failed_is_answered_not_asked() {
 
 #[test]
 fn home_is_expanded_only_at_the_start() {
-    std::env::set_var("HOME", "/home/test");
-    assert_eq!(expand_home("~"), PathBuf::from("/home/test"));
-    assert_eq!(expand_home("~/src/x"), PathBuf::from("/home/test/src/x"));
+    // Against whatever home this machine has: setting HOME here would race
+    // every other test reading the environment.
+    let home = crate::platform::home_dir().expect("a home directory");
+    assert_eq!(expand_home("~"), home);
+    assert_eq!(expand_home("~/src/x"), home.join("src/x"));
     assert_eq!(expand_home("/abs/path"), PathBuf::from("/abs/path"));
     assert_eq!(expand_home("a/~/b"), PathBuf::from("a/~/b"));
 }
@@ -2628,10 +2630,12 @@ async fn tasks_lists_and_a_number_switches_without_becoming_a_prompt() {
         "the number was not sent to the agent: {:?}",
         second_prompts.lock().unwrap()
     );
-    assert!(channel
-        .messages()
-        .iter()
-        .any(|m| m.contains("Now on [2] login timeout")));
+    assert!(
+        channel
+            .messages()
+            .iter()
+            .any(|m| m.contains("Now on [2] login timeout"))
+    );
 
     // The list is closed. The next words go to the task just chosen.
     core.on_inbound(said(&key, "look at the timeout", vec![]))
@@ -2894,11 +2898,12 @@ async fn a_reply_calls_off_a_pending_new_task() {
     core.handle_inbound(reply).await;
     assert!(!core.armed.contains(&key.to_string()));
     assert_eq!(core.focused_key(&key).unwrap(), key, "back on main");
-    assert!(core
-        .store
-        .get(&task.with_task(Some("t2".into())).to_string())
-        .unwrap()
-        .is_none());
+    assert!(
+        core.store
+            .get(&task.with_task(Some("t2".into())).to_string())
+            .unwrap()
+            .is_none()
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3329,9 +3334,11 @@ async fn an_agent_lists_agents_and_talks_to_the_chat_mid_turn() {
     .await;
     assert!(sent.ok, "{}", sent.text);
     settle().await;
-    assert!(channel
-        .messages()
-        .contains(&"tests are running, about ten minutes".to_string()));
+    assert!(
+        channel
+            .messages()
+            .contains(&"tests are running, about ten minutes".to_string())
+    );
 
     let empty = ctl(
         &mut core,

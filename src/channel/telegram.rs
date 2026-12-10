@@ -13,13 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{
-    inbox, markup, Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey,
+    Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey, inbox, markup,
 };
 
 pub const CHANNEL: &str = "telegram";
@@ -482,19 +482,19 @@ impl Telegram {
                 _ => return None,
             };
 
-            if clear_keyboard {
-                if let (Some(chat_id), Some(message_id)) = (
+            if clear_keyboard
+                && let (Some(chat_id), Some(message_id)) = (
                     msg.get("chat")
                         .and_then(|c| c.get("id"))
                         .and_then(Value::as_i64),
                     msg.get("message_id").and_then(Value::as_i64),
-                ) {
-                    let mut pending = self.clear_on_ack.lock().expect("clear_on_ack");
-                    if pending.len() >= 64 {
-                        pending.clear();
-                    }
-                    pending.insert(ack, (chat_id, message_id));
+                )
+            {
+                let mut pending = self.clear_on_ack.lock().expect("clear_on_ack");
+                if pending.len() >= 64 {
+                    pending.clear();
                 }
+                pending.insert(ack, (chat_id, message_id));
             }
 
             return Some((
@@ -843,8 +843,8 @@ impl Channel for Telegram {
             .lock()
             .expect("clear_on_ack")
             .remove(token);
-        if let Some((chat_id, message_id)) = to_clear {
-            if let Err(e) = self
+        if let Some((chat_id, message_id)) = to_clear
+            && let Err(e) = self
                 .call(
                     "deleteMessage",
                     json!({
@@ -853,13 +853,12 @@ impl Channel for Telegram {
                     }),
                 )
                 .await
+        {
+            let msg = e.to_string();
+            if !msg.contains("message to delete not found")
+                && !msg.contains("message can't be deleted")
             {
-                let msg = e.to_string();
-                if !msg.contains("message to delete not found")
-                    && !msg.contains("message can't be deleted")
-                {
-                    tracing::warn!("telegram deleting busy message: {e:#}");
-                }
+                tracing::warn!("telegram deleting busy message: {e:#}");
             }
         }
         Ok(())

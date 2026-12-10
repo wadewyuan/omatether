@@ -19,9 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
-use crate::setup::{same_file, Prompter, SETTLE};
+use crate::setup::{Prompter, SETTLE, same_file};
 
 /// The job's name in launchd, and the plist's file name.
 pub const LABEL: &str = "com.github.wadewyuan.omatether";

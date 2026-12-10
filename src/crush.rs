@@ -30,15 +30,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 
 use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::AgentEvent;
@@ -387,13 +387,12 @@ fn classify(line: &str) -> Line {
     if !level {
         return Line::Error(trimmed.to_string());
     }
-    if line.contains("session for non-interactive run") {
-        if let Some(id) = line
+    if line.contains("session for non-interactive run")
+        && let Some(id) = line
             .split_whitespace()
             .find_map(|word| word.strip_prefix("session_id="))
-        {
-            return Line::Session(id.to_string());
-        }
+    {
+        return Line::Session(id.to_string());
     }
     Line::Log
 }
@@ -620,10 +619,10 @@ pub async fn probe_models(
     let mut models = filter_models(&String::from_utf8_lossy(&output.stdout), &providers);
     // A provider crush picked up from an API key in the environment is in
     // no config file; the model it runs should still be on the list.
-    if let Some(current) = &current {
-        if !models.contains(current) {
-            models.insert(0, current.clone());
-        }
+    if let Some(current) = &current
+        && !models.contains(current)
+    {
+        models.insert(0, current.clone());
     }
     Ok(ModelCatalog {
         current,
@@ -677,7 +676,9 @@ mod tests {
     #[test]
     fn stderr_yields_the_session_and_the_reason() {
         assert_eq!(
-            classify("INFO  Created session for non-interactive run session_id=c1e89c1c-ce34-47b6-912f-86c41f28911f"),
+            classify(
+                "INFO  Created session for non-interactive run session_id=c1e89c1c-ce34-47b6-912f-86c41f28911f"
+            ),
             Line::Session("c1e89c1c-ce34-47b6-912f-86c41f28911f".into())
         );
         assert_eq!(

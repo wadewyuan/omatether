@@ -326,9 +326,11 @@ mod tests {
                 "from-file".to_string()
             )]
         );
-        assert!(vars_to_take(&dir.join("absent"), |_| false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            vars_to_take(&dir.join("absent"), |_| false)
+                .unwrap()
+                .is_empty()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

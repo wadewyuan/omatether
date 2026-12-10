@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 
 /// What every key starts with, so one pasted somewhere it should not be is
@@ -438,8 +438,10 @@ mod tests {
 
     #[test]
     fn no_file_is_no_keys() {
-        assert!(load(Path::new("/nonexistent/omt/mcp-keys"))
-            .unwrap()
-            .is_empty());
+        assert!(
+            load(Path::new("/nonexistent/omt/mcp-keys"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

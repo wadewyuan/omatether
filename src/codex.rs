@@ -21,15 +21,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 
 use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::AgentEvent;
@@ -243,10 +243,10 @@ async fn read_events(
 
         // Capture the thread id before normalizing, so the core can persist it
         // and resume this conversation after a restart.
-        if frame.get("type").and_then(Value::as_str) == Some("thread.started") {
-            if let Some(id) = frame.get("thread_id").and_then(Value::as_str) {
-                *thread_id.lock().await = Some(id.to_string());
-            }
+        if frame.get("type").and_then(Value::as_str) == Some("thread.started")
+            && let Some(id) = frame.get("thread_id").and_then(Value::as_str)
+        {
+            *thread_id.lock().await = Some(id.to_string());
         }
 
         for event in normalize(&frame, announce_ready) {
@@ -364,18 +364,17 @@ pub async fn validate_effort(cwd: &Path, model: Option<&str>, level: &str) -> Re
             .as_deref()
             .and_then(|m| parsed.find(m))
             .or_else(|| parsed.default_model.as_deref().and_then(|m| parsed.find(m)));
-        if let Some(entry) = entry {
-            if !entry.efforts.is_empty() {
-                if let Some(matched) = entry.efforts.iter().find(|e| e.eq_ignore_ascii_case(level))
-                {
-                    return Ok(matched.clone());
-                }
-                bail!(
-                    "codex model {} does not accept effort '{level}' — try one of: {}",
-                    entry.slug,
-                    entry.efforts.join(", ")
-                );
+        if let Some(entry) = entry
+            && !entry.efforts.is_empty()
+        {
+            if let Some(matched) = entry.efforts.iter().find(|e| e.eq_ignore_ascii_case(level)) {
+                return Ok(matched.clone());
             }
+            bail!(
+                "codex model {} does not accept effort '{level}' — try one of: {}",
+                entry.slug,
+                entry.efforts.join(", ")
+            );
         }
     }
     Ok(level.to_string())
@@ -463,10 +462,10 @@ fn configured_key_from_paths(cwd: &Path, codex_home: Option<&Path>, key: &str) -
         candidates.push(dir.join("config.toml"));
     }
     for path in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Some(val) = parse_toml_top_level_key(&raw, key) {
-                return Some(val);
-            }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Some(val) = parse_toml_top_level_key(&raw, key)
+        {
+            return Some(val);
         }
     }
     None
@@ -828,9 +827,10 @@ mod tests {
         assert_eq!(args[at("resume") + 1], "thread-1");
         assert!(at("resume") < at("-c"));
         assert!(at("-c") < at("--json"));
-        assert!(args
-            .iter()
-            .any(|arg| arg == r#"model_reasoning_effort="high""#));
+        assert!(
+            args.iter()
+                .any(|arg| arg == r#"model_reasoning_effort="high""#)
+        );
         assert_eq!(args.last().map(String::as_str), Some("hi"));
     }
 
@@ -854,7 +854,9 @@ mod tests {
     #[test]
     fn an_early_exit_quotes_codex() {
         assert_eq!(
-            exit_detail(Some("Not inside a trusted directory and --skip-git-repo-check was not specified.")),
+            exit_detail(Some(
+                "Not inside a trusted directory and --skip-git-repo-check was not specified."
+            )),
             "codex exited without completing the turn: Not inside a trusted directory and --skip-git-repo-check was not specified."
         );
         assert_eq!(

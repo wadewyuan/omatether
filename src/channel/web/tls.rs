@@ -94,10 +94,10 @@ impl Tls {
     pub fn config_for(&self, local: IpAddr) -> Result<Arc<rustls::ServerConfig>> {
         let local = canonical(local);
         let mut leaves = self.leaves.lock().unwrap();
-        if let Some((made, config)) = leaves.get(&local) {
-            if made.elapsed() < LEAF_REFRESH {
-                return Ok(config.clone());
-            }
+        if let Some((made, config)) = leaves.get(&local)
+            && made.elapsed() < LEAF_REFRESH
+        {
+            return Ok(config.clone());
         }
         let config = Arc::new(self.server_config(local)?);
         leaves.insert(local, (Instant::now(), config.clone()));

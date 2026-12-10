@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -53,13 +53,13 @@ use hyper::body::Incoming;
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
-use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use super::{
-    http, inbox, tailnet, Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey,
+    Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey, http, inbox, tailnet,
 };
 
 const NAME: &str = "web";
@@ -451,16 +451,16 @@ impl Web {
 
         // A cross-site page has no business here. Browsers send Origin on
         // every POST and WebSocket; it must be this very host.
-        if method != Method::GET || path == "/ws" {
-            if let Some(origin) = request.headers().get(hyper::header::ORIGIN) {
-                let host = request
-                    .headers()
-                    .get(hyper::header::HOST)
-                    .and_then(|h| h.to_str().ok())
-                    .unwrap_or_default();
-                if origin.to_str().ok() != Some(&format!("https://{host}")) {
-                    return http::plain(StatusCode::FORBIDDEN, "cross-origin requests are refused");
-                }
+        if (method != Method::GET || path == "/ws")
+            && let Some(origin) = request.headers().get(hyper::header::ORIGIN)
+        {
+            let host = request
+                .headers()
+                .get(hyper::header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default();
+            if origin.to_str().ok() != Some(&format!("https://{host}")) {
+                return http::plain(StatusCode::FORBIDDEN, "cross-origin requests are refused");
             }
         }
 
@@ -633,7 +633,7 @@ impl Web {
                 return http::plain(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &format!("over the {} limit", inbox::human(inbox::MAX_BYTES)),
-                )
+                );
             }
         };
         let saved = inbox::save(&self.inbox_dir, &thread(), &name, &body)
@@ -913,13 +913,12 @@ impl Web {
                     Some(Ok(Message::Text(text))) => {
                         // Re-checked per message, so a revoked device stops at
                         // once. A pairing-free local page has no key to check.
-                        if !pair_free {
-                            if let Err(e) = self.device_for(&key) {
+                        if !pair_free
+                            && let Err(e) = self.device_for(&key) {
                                 let frame = json!({ "t": "denied", "text": format!("{e:#}") }).to_string();
                                 let _ = tx.send(Message::Text(frame.into())).await;
                                 break;
                             }
-                        }
                         // Whether this page is in front of someone, so a
                         // notification is not sent to a phone already showing it.
                         if let Some(on) = serde_json::from_str::<Value>(text.as_str())
@@ -1088,10 +1087,10 @@ impl Web {
             let mut state = self.state.lock().unwrap();
             state.msgs.push_back(msg);
             while state.msgs.len() > HISTORY {
-                if let Some(old) = state.msgs.pop_front() {
-                    if let Body::File { file, .. } = old.body {
-                        state.files.remove(&file);
-                    }
+                if let Some(old) = state.msgs.pop_front()
+                    && let Body::File { file, .. } = old.body
+                {
+                    state.files.remove(&file);
                 }
             }
         }
@@ -1351,12 +1350,11 @@ async fn bind_wildcard(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
     // it, and then IPv4 alone is what there is.
     match tokio::net::TcpListener::bind(SocketAddr::from(([0u16; 8], port))).await {
         Ok(listener) => Ok(vec![listener]),
-        Err(_) => Ok(vec![tokio::net::TcpListener::bind(SocketAddr::from((
-            [0, 0, 0, 0],
-            port,
-        )))
-        .await
-        .with_context(|| format!("binding port {port}"))?]),
+        Err(_) => Ok(vec![
+            tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))
+                .await
+                .with_context(|| format!("binding port {port}"))?,
+        ]),
     }
 }
 
@@ -1803,10 +1801,11 @@ mod tests {
             InboundKind::Pick { pick, .. } => assert_eq!(pick, TaskPick::Use(Some("t2".into()))),
             other => panic!("{other:?}"),
         }
-        assert!(web
-            .on_frame("phone", r#"{"t":"auto","on":true}"#)
-            .await
-            .is_err());
+        assert!(
+            web.on_frame("phone", r#"{"t":"auto","on":true}"#)
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

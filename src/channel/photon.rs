@@ -17,16 +17,16 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use crate::store::Store;
 
-use super::{inbox, Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey};
+use super::{Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey, inbox};
 
 pub const CHANNEL: &str = "photon";
 
@@ -89,10 +89,10 @@ impl SentIndex {
                 self.by_id.remove(&old);
             }
         }
-        if let Some(store) = &self.store {
-            if let Err(e) = store.record_message_thread(CHANNEL, id, &thread.to_string()) {
-                tracing::warn!("persisting photon message id {id}: {e:#}");
-            }
+        if let Some(store) = &self.store
+            && let Err(e) = store.record_message_thread(CHANNEL, id, &thread.to_string())
+        {
+            tracing::warn!("persisting photon message id {id}: {e:#}");
         }
     }
 
@@ -144,7 +144,9 @@ impl Photon {
     /// Start the sidecar and wait for it to answer.
     pub async fn start(config: Config) -> Result<Self> {
         if config.allowed_users.is_empty() {
-            bail!("refusing to start Photon with an empty allowlist — set OMATETHER_PHOTON_ALLOWED_USERS");
+            bail!(
+                "refusing to start Photon with an empty allowlist — set OMATETHER_PHOTON_ALLOWED_USERS"
+            );
         }
 
         let entry = config.sidecar_dir.join("index.mjs");
@@ -627,11 +629,11 @@ async fn wait_until_ready(
             .send()
             .await;
 
-        if let Ok(response) = response {
-            if response.status().is_success() {
-                tracing::info!("photon sidecar ready after {attempt} attempts");
-                return Ok(());
-            }
+        if let Ok(response) = response
+            && response.status().is_success()
+        {
+            tracing::info!("photon sidecar ready after {attempt} attempts");
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -662,7 +664,7 @@ type RecentLog = Arc<std::sync::Mutex<Vec<String>>>;
 const RECENT_LINES: usize = 20;
 
 async fn log_lines(stderr: tokio::process::ChildStderr, recent: RecentLog) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::photon", "{line}");
         if let Ok(mut recent) = recent.lock() {
@@ -949,27 +951,31 @@ mod tests {
         // The allowlist runs before anything is fetched, so an unknown number
         // cannot make this machine download what they sent — the reason the
         // sidecar announces a file rather than reading it.
-        assert!(parse_with_files(json!({
-            "spaceId": "space-1",
-            "messageId": "m1",
-            "senderId": "+19998887777",
-            "text": "look at this",
-            "files": [{ "name": "payload.bin", "mime": "application/octet-stream", "size": 10 }]
-        }))
-        .is_none());
+        assert!(
+            parse_with_files(json!({
+                "spaceId": "space-1",
+                "messageId": "m1",
+                "senderId": "+19998887777",
+                "text": "look at this",
+                "files": [{ "name": "payload.bin", "mime": "application/octet-stream", "size": 10 }]
+            }))
+            .is_none()
+        );
     }
 
     #[test]
     fn strangers_get_no_answer_at_all() {
         // Not even the "I can only read text" note: replying would tell whoever
         // found the number that something is listening on it.
-        assert!(parse(json!({
-            "spaceId": "space-1",
-            "messageId": "m1",
-            "senderId": "+19998887777",
-            "text": ""
-        }))
-        .is_none());
+        assert!(
+            parse(json!({
+                "spaceId": "space-1",
+                "messageId": "m1",
+                "senderId": "+19998887777",
+                "text": ""
+            }))
+            .is_none()
+        );
     }
 
     #[test]

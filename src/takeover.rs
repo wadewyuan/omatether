@@ -325,13 +325,13 @@ fn read_claude(path: &Path) -> Option<(String, PathBuf, String)> {
     let mut cwd = None;
     let mut first_prompt = None;
     for record in head_records(path, 256 * 1024)? {
-        if cwd.is_none() {
-            if let Some(entry) = record.get("entrypoint").and_then(Value::as_str) {
-                if entry != "cli" {
-                    return None;
-                }
-                cwd = record.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+        if cwd.is_none()
+            && let Some(entry) = record.get("entrypoint").and_then(Value::as_str)
+        {
+            if entry != "cli" {
+                return None;
             }
+            cwd = record.get("cwd").and_then(Value::as_str).map(PathBuf::from);
         }
         if first_prompt.is_none() && record.get("type").and_then(Value::as_str) == Some("user") {
             first_prompt = claude_prompt(&record);
@@ -583,11 +583,7 @@ fn parse_rfc3339(s: &str) -> Option<SystemTime> {
             let oh = parts.next()??;
             let om = parts.next().flatten().unwrap_or(0);
             let secs = oh * 3600 + om * 60;
-            if sign == '+' {
-                secs
-            } else {
-                -secs
-            }
+            if sign == '+' { secs } else { -secs }
         }
         _ => 0,
     };
@@ -700,14 +696,14 @@ fn short_id(id: &str) -> &str {
 }
 
 pub fn tilde(path: &Path) -> String {
-    if let Some(home) = crate::platform::home_dir() {
-        if let Ok(rest) = path.strip_prefix(&home) {
-            return if rest.as_os_str().is_empty() {
-                "~".into()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
+    if let Some(home) = crate::platform::home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return if rest.as_os_str().is_empty() {
+            "~".into()
+        } else {
+            format!("~/{}", rest.display())
+        };
     }
     path.display().to_string()
 }

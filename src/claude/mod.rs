@@ -11,12 +11,12 @@ pub mod wire;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
@@ -443,12 +443,12 @@ impl ClaudeSession {
     }
 
     fn active_model_choice(&self) -> Option<&ModelChoice> {
-        if let Some(current) = self.current_model.as_deref() {
-            if let Some(choice) = self.models.iter().find(|m| {
+        if let Some(current) = self.current_model.as_deref()
+            && let Some(choice) = self.models.iter().find(|m| {
                 m.resolved.as_deref() == Some(current) || m.value.eq_ignore_ascii_case(current)
-            }) {
-                return Some(choice);
-            }
+            })
+        {
+            return Some(choice);
         }
         self.models.iter().find(|m| m.value == "default")
     }
@@ -821,13 +821,13 @@ async fn read_events(
                 busy.store(false, Ordering::SeqCst);
                 ended = true;
             }
-            if let AgentEvent::PermissionRequest { request_id, .. } = &event {
-                if let Some(kind) = wire::permission_kind(&frame) {
-                    pending
-                        .lock()
-                        .expect("pending map poisoned")
-                        .insert(request_id.clone(), kind);
-                }
+            if let AgentEvent::PermissionRequest { request_id, .. } = &event
+                && let Some(kind) = wire::permission_kind(&frame)
+            {
+                pending
+                    .lock()
+                    .expect("pending map poisoned")
+                    .insert(request_id.clone(), kind);
             }
             if tx.send(event).await.is_err() {
                 return;

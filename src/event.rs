@@ -5,7 +5,7 @@
 //! and nothing upstream of it should leak a vendor-specific field through.
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Identifies one outstanding permission question, as the agent labelled it.
 pub type RequestId = String;

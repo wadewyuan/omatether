@@ -10,8 +10,8 @@
 
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
 const TELEGRAM_API: &str = "https://api.telegram.org";
 

@@ -1282,16 +1282,20 @@ mod tests {
 
         // Deleting a subtask cancels its active schedules.
         store.delete_thread("telegram:1#2").unwrap();
-        assert!(store
-            .list_active_schedules_for_chat("telegram:1")
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .list_active_schedules_for_chat("telegram:1")
+                .unwrap()
+                .is_empty()
+        );
 
         // Cancelling the last remaining schedule returns next time to None.
-        assert!(store
-            .cancel_schedule(b.id, "telegram:12")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .cancel_schedule(b.id, "telegram:12")
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             store
                 .next_active_schedule_time_for_channels(&["telegram"])

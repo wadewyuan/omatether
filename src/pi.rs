@@ -34,16 +34,16 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 
 use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::AgentEvent;
@@ -300,33 +300,32 @@ async fn read_events(
 
         // Capture the session id before normalizing, so the core can persist it
         // and resume this conversation after a restart.
-        if frame.get("type").and_then(Value::as_str) == Some("session") {
-            if let Some(id) = frame.get("id").and_then(Value::as_str) {
-                *session_id.lock().await = Some(id.to_string());
-            }
+        if frame.get("type").and_then(Value::as_str) == Some("session")
+            && let Some(id) = frame.get("id").and_then(Value::as_str)
+        {
+            *session_id.lock().await = Some(id.to_string());
         }
 
         // Pi's `session` frame carries no model, while its assistant
         // `message_start` / `message_end` frames carry `provider` and `model`.
         // Report it once per turn (or if it changes) so `/model` and `/status`
         // know what actually ran.
-        if let Some(model) = assistant_message_model(&frame) {
-            if reported_model.as_deref() != Some(model.as_str()) {
-                if let Some(id) = session_id.lock().await.clone() {
-                    reported_model = Some(model.clone());
-                    if tx
-                        .send(AgentEvent::Ready {
-                            session_id: id,
-                            model: Some(model),
-                            cwd: None,
-                            tools: Vec::new(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
+        if let Some(model) = assistant_message_model(&frame)
+            && reported_model.as_deref() != Some(model.as_str())
+            && let Some(id) = session_id.lock().await.clone()
+        {
+            reported_model = Some(model.clone());
+            if tx
+                .send(AgentEvent::Ready {
+                    session_id: id,
+                    model: Some(model),
+                    cwd: None,
+                    tools: Vec::new(),
+                })
+                .await
+                .is_err()
+            {
+                return;
             }
         }
 
@@ -826,9 +825,11 @@ mod tests {
             "cwd": "/tmp/pi-probe"
         });
         match normalize(&frame, true).as_slice() {
-            [AgentEvent::Ready {
-                session_id, cwd, ..
-            }] => {
+            [
+                AgentEvent::Ready {
+                    session_id, cwd, ..
+                },
+            ] => {
                 assert_eq!(session_id, "01a074d0-4a3a-7dc5-958a-f6c240d26081");
                 assert_eq!(cwd.as_deref(), Some("/tmp/pi-probe"));
             }

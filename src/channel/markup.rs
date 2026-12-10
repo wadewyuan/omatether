@@ -121,12 +121,12 @@ fn inline(text: &str) -> String {
 
         // A backslash escape is markdown's way of saying "this one is
         // literal", so the backslash itself must not survive into the output.
-        if c == '\\' {
-            if let Some(next) = chars.get(i + 1).filter(|n| n.is_ascii_punctuation()) {
-                push_escaped(&mut out, *next);
-                i += 2;
-                continue;
-            }
+        if c == '\\'
+            && let Some(next) = chars.get(i + 1).filter(|n| n.is_ascii_punctuation())
+        {
+            push_escaped(&mut out, *next);
+            i += 2;
+            continue;
         }
 
         if c == '`' {
@@ -141,20 +141,20 @@ fn inline(text: &str) -> String {
             }
         }
 
-        if c == '[' {
-            if let Some((html, next)) = link(&chars, i) {
-                out.push_str(&html);
-                i = next;
-                continue;
-            }
+        if c == '['
+            && let Some((html, next)) = link(&chars, i)
+        {
+            out.push_str(&html);
+            i = next;
+            continue;
         }
 
-        if c == '*' || c == '_' || c == '~' {
-            if let Some((html, next)) = emphasis(&chars, i, c) {
-                out.push_str(&html);
-                i = next;
-                continue;
-            }
+        if (c == '*' || c == '_' || c == '~')
+            && let Some((html, next)) = emphasis(&chars, i, c)
+        {
+            out.push_str(&html);
+            i = next;
+            continue;
         }
 
         push_escaped(&mut out, c);

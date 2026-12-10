@@ -39,9 +39,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
@@ -157,10 +157,10 @@ impl Profile {
                 command.env_remove("COPILOT_ALLOW_ALL");
                 if let Some(dir) = brief.map(|b| &b.root) {
                     let mut dirs = dir.to_string_lossy().to_string();
-                    if let Ok(existing) = std::env::var("COPILOT_CUSTOM_INSTRUCTIONS_DIRS") {
-                        if !existing.is_empty() {
-                            dirs = format!("{existing},{dirs}");
-                        }
+                    if let Ok(existing) = std::env::var("COPILOT_CUSTOM_INSTRUCTIONS_DIRS")
+                        && !existing.is_empty()
+                    {
+                        dirs = format!("{existing},{dirs}");
                     }
                     command.env("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", dirs);
                 }
@@ -574,34 +574,31 @@ impl AcpSession {
         // refused now — the conversation is worth more than the setting, and
         // the reason goes to the chat.
         let mut model = current;
-        if let Some(wanted) = &config.model {
-            if model.as_deref() != Some(wanted.as_str()) {
-                match this.switch_model(wanted).await {
-                    Ok(resolved) => model = resolved.or(Some(wanted.clone())),
-                    Err(e) => {
-                        let _ = tx
-                            .send(AgentEvent::Error {
-                                message: format!("{agent} would not take model {wanted}: {e:#}"),
-                            })
-                            .await;
-                    }
+        if let Some(wanted) = &config.model
+            && model.as_deref() != Some(wanted.as_str())
+        {
+            match this.switch_model(wanted).await {
+                Ok(resolved) => model = resolved.or(Some(wanted.clone())),
+                Err(e) => {
+                    let _ = tx
+                        .send(AgentEvent::Error {
+                            message: format!("{agent} would not take model {wanted}: {e:#}"),
+                        })
+                        .await;
                 }
             }
         }
         this.current_model = model.clone();
 
-        if let Some(wanted_effort) = &config.effort {
-            if this.current_effort.as_deref() != Some(wanted_effort.as_str()) {
-                if let Err(e) = this.switch_effort(wanted_effort).await {
-                    let _ = tx
-                        .send(AgentEvent::Error {
-                            message: format!(
-                                "{agent} would not take effort {wanted_effort}: {e:#}"
-                            ),
-                        })
-                        .await;
-                }
-            }
+        if let Some(wanted_effort) = &config.effort
+            && this.current_effort.as_deref() != Some(wanted_effort.as_str())
+            && let Err(e) = this.switch_effort(wanted_effort).await
+        {
+            let _ = tx
+                .send(AgentEvent::Error {
+                    message: format!("{agent} would not take effort {wanted_effort}: {e:#}"),
+                })
+                .await;
         }
 
         if let Some(failed) = resumed.err() {
@@ -1258,15 +1255,14 @@ fn merge_tool(shared: &Shared, frame: &Value) -> Value {
         for (key, value) in fields {
             // `rawInput` is merged too: opencode's first frame has only `cwd`
             // in it, the next adds `command`.
-            if key == "rawInput" {
-                if let (Some(Value::Object(old)), Value::Object(new)) =
+            if key == "rawInput"
+                && let (Some(Value::Object(old)), Value::Object(new)) =
                     (state.frame.get_mut("rawInput"), value)
-                {
-                    for (k, v) in new {
-                        old.insert(k.clone(), v.clone());
-                    }
-                    continue;
+            {
+                for (k, v) in new {
+                    old.insert(k.clone(), v.clone());
                 }
+                continue;
             }
             state.frame.insert(key.clone(), value.clone());
         }
@@ -2075,9 +2071,11 @@ mod tests {
         let shared = idle_shared(Some(out));
         let asked = shared.request("initialize", json!({}), Duration::from_secs(60));
         // The caller gives up before any answer: the future is dropped.
-        assert!(tokio::time::timeout(Duration::from_millis(10), asked)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), asked)
+                .await
+                .is_err()
+        );
         assert!(shared.waiting.lock().unwrap().is_empty());
     }
 
@@ -2218,12 +2216,14 @@ mod tests {
                     {"optionId": "reject", "kind": "reject_once", "name": "Reject"}]}}),
         );
         let request_id = match &events[..] {
-            [AgentEvent::PermissionRequest {
-                request_id,
-                tool,
-                input,
-                ..
-            }] => {
+            [
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    ..
+                },
+            ] => {
                 assert_eq!(tool, "Bash");
                 assert_eq!(input["command"], "ls");
                 request_id.clone()

@@ -19,9 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
-use crate::setup::{same_file, Prompter, SETTLE};
+use crate::setup::{Prompter, SETTLE, same_file};
 
 /// The scheduled task's name in Windows Task Scheduler.
 pub const TASK_NAME: &str = "Omatether";

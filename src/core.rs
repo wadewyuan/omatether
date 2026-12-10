@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{self, Agent};
 use crate::channel::{
-    inbox, Attachment, Audience, Channel, Inbound, InboundKind, TaskPick, ThreadKey,
+    Attachment, Audience, Channel, Inbound, InboundKind, TaskPick, ThreadKey, inbox,
 };
 use crate::command::{self, Command, EffortRequest, ModelRequest};
 use crate::control::{self, Op, Reply};
@@ -489,8 +489,8 @@ impl Core {
                 }
 
                 Some((key, agent_name, model, effort)) = self.model_probe_rx.recv() => {
-                    if let Ok(mut state) = self.state(&key) {
-                        if state.agent == agent_name {
+                    if let Ok(mut state) = self.state(&key)
+                        && state.agent == agent_name {
                             let mut dirty = false;
                             if state.model.is_none() && model.is_some() {
                                 state.model = model;
@@ -504,7 +504,6 @@ impl Core {
                                 let _ = self.store.put(&state);
                             }
                         }
-                    }
                 }
 
                 _ = tokio::time::sleep_until(release_at) => {
@@ -527,11 +526,9 @@ impl Core {
                     if self
                         .next_schedule_at
                         .is_some_and(|due| schedule::unix_now() >= due)
-                    {
-                        if let Err(e) = self.fire_due_schedules(schedule::unix_now()).await {
+                        && let Err(e) = self.fire_due_schedules(schedule::unix_now()).await {
                             tracing::error!("firing scheduled jobs: {e:#}");
                         }
-                    }
                     self.flush_all();
                     // After the flush, so that the first text of a turn to
                     // reach the chat retires the indicator in the same tick.
@@ -629,13 +626,12 @@ impl Core {
             }
         }?;
 
-        if let Some(id) = message_id {
-            if let Err(e) =
+        if let Some(id) = message_id
+            && let Err(e) =
                 self.store
                     .record_message_thread(platform.channel, &id, &acted.to_string())
-            {
-                tracing::warn!("recording inbound message id {id}: {e:#}");
-            }
+        {
+            tracing::warn!("recording inbound message id {id}: {e:#}");
         }
         Ok(acted)
     }
@@ -686,11 +682,11 @@ impl Core {
 
         if let Command::Prompt(body) = command {
             if let Some(pending) = self.busy_pending.get(&chat).cloned() {
-                if files.is_empty() {
-                    if let Some(choice) = bare_index(&body).and_then(BusyChoice::from_index) {
-                        self.busy_pending.remove(&chat);
-                        return self.run_busy_choice(pending, choice).await;
-                    }
+                if files.is_empty()
+                    && let Some(choice) = bare_index(&body).and_then(BusyChoice::from_index)
+                {
+                    self.busy_pending.remove(&chat);
+                    return self.run_busy_choice(pending, choice).await;
                 }
                 self.busy_pending.remove(&chat);
             }
@@ -765,10 +761,10 @@ impl Core {
             held.parts.push(text);
         }
         held.files.extend(files);
-        if let Some(id) = message_id {
-            if !id.is_empty() {
-                held.message_ids.push(id);
-            }
+        if let Some(id) = message_id
+            && !id.is_empty()
+        {
+            held.message_ids.push(id);
         }
         held.due = (now + COALESCE).min(held.limit);
 
@@ -1137,17 +1133,17 @@ impl Core {
         {
             let defaults = self.resolve_defaults(&platform, &state).await;
             let mut dirty = false;
-            if let Some(model) = defaults.model {
-                if state.model.as_deref() != Some(model.as_str()) {
-                    state.model = Some(model);
-                    dirty = true;
-                }
+            if let Some(model) = defaults.model
+                && state.model.as_deref() != Some(model.as_str())
+            {
+                state.model = Some(model);
+                dirty = true;
             }
-            if let Some(effort) = defaults.effort {
-                if state.effort.as_deref() != Some(effort.as_str()) {
-                    state.effort = Some(effort);
-                    dirty = true;
-                }
+            if let Some(effort) = defaults.effort
+                && state.effort.as_deref() != Some(effort.as_str())
+            {
+                state.effort = Some(effort);
+                dirty = true;
             }
             if dirty {
                 self.store.put(&state)?;
@@ -1215,12 +1211,11 @@ impl Core {
                     && agent::supports_session_prewarm(&state.agent)
                     && cwd.is_dir()
                     && self.ensure_thread(key).await.is_ok()
+                    && let Some(thread) = self.threads.get(key)
                 {
-                    if let Some(thread) = self.threads.get(key) {
-                        defaults.model = thread.session.current_model();
-                        if defaults.effort.is_none() {
-                            defaults.effort = thread.session.current_effort();
-                        }
+                    defaults.model = thread.session.current_model();
+                    if defaults.effort.is_none() {
+                        defaults.effort = thread.session.current_effort();
                     }
                 }
                 defaults
@@ -2422,14 +2417,13 @@ impl Core {
         };
         if let Some(next) = next {
             // A scheduled job cancelled while it waited is skipped.
-            if let Some(id) = next.schedule {
-                if !self
+            if let Some(id) = next.schedule
+                && !self
                     .store
                     .schedule(id)?
                     .is_some_and(|job| job.status == "queued")
-                {
-                    return Box::pin(self.drain_queued(key)).await;
-                }
+            {
+                return Box::pin(self.drain_queued(key)).await;
             }
             match self.start_turn(key, &next.prompt, &next.record).await {
                 Ok(true) => {
@@ -3169,10 +3163,10 @@ impl Core {
                 return;
             }
         }
-        if self.queue(key, OutJob::Turn(last)) {
-            if let Some(thread) = self.threads.get_mut(key) {
-                thread.renderer.mark_sent(text);
-            }
+        if self.queue(key, OutJob::Turn(last))
+            && let Some(thread) = self.threads.get_mut(key)
+        {
+            thread.renderer.mark_sent(text);
         }
     }
 
@@ -3208,10 +3202,10 @@ impl Core {
             }
         }
 
-        if self.queue(key, OutJob::Turn(pages.current)) {
-            if let Some(thread) = self.threads.get_mut(key) {
-                thread.renderer.mark_sent(text);
-            }
+        if self.queue(key, OutJob::Turn(pages.current))
+            && let Some(thread) = self.threads.get_mut(key)
+        {
+            thread.renderer.mark_sent(text);
         }
     }
 

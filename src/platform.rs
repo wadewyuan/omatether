@@ -317,18 +317,17 @@ fn resolve_windows_invocation(program: &str) -> (PathBuf, Vec<std::ffi::OsString
     if !is_batch {
         return (resolved, Vec::new());
     }
-    if let Ok(content) = std::fs::read_to_string(&resolved) {
-        if let Some(script) = parse_npm_cmd_shim(&resolved, &content) {
-            if script.is_file() {
-                let node = resolved
-                    .parent()
-                    .map(|d| d.join("node.exe"))
-                    .filter(|p| p.is_file())
-                    .or_else(|| find_on_path("node"))
-                    .unwrap_or_else(|| PathBuf::from("node.exe"));
-                return (node, vec![script.into_os_string()]);
-            }
-        }
+    if let Ok(content) = std::fs::read_to_string(&resolved)
+        && let Some(script) = parse_npm_cmd_shim(&resolved, &content)
+        && script.is_file()
+    {
+        let node = resolved
+            .parent()
+            .map(|d| d.join("node.exe"))
+            .filter(|p| p.is_file())
+            .or_else(|| find_on_path("node"))
+            .unwrap_or_else(|| PathBuf::from("node.exe"));
+        return (node, vec![script.into_os_string()]);
     }
     (
         PathBuf::from("cmd.exe"),
@@ -412,9 +411,9 @@ impl ProcessJob {
         {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
             use windows_sys::Win32::System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
             };
 
             let Some(raw_child) = child.raw_handle() else {
@@ -522,7 +521,7 @@ fn kill_group(pgid: libc::pid_t) {
 pub fn end_trees_on_signal() {
     #[cfg(unix)]
     tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let watch = |kind: SignalKind| {
             signal(kind)
                 .map_err(|e| tracing::warn!("cannot watch for signal {kind:?}: {e}"))

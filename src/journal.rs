@@ -263,17 +263,21 @@ mod tests {
         let slice = journal.since(&key(), mark, HANDOFF_BUDGET).unwrap();
         assert!(!slice.text.contains("first"));
         assert!(slice.text.contains("second"));
-        assert!(journal
-            .since(&key(), journal.len(&key()), HANDOFF_BUDGET)
-            .is_none());
+        assert!(
+            journal
+                .since(&key(), journal.len(&key()), HANDOFF_BUDGET)
+                .is_none()
+        );
         // Reset since the mark was taken: the whole journal, not nothing.
         journal.reset(&key());
         journal.request(&key(), "pi", "third");
-        assert!(journal
-            .since(&key(), 10_000, HANDOFF_BUDGET)
-            .unwrap()
-            .text
-            .contains("third"));
+        assert!(
+            journal
+                .since(&key(), 10_000, HANDOFF_BUDGET)
+                .unwrap()
+                .text
+                .contains("third")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

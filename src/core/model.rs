@@ -131,10 +131,9 @@ impl Core {
             && self.model_probe.is_live()
             && agent::supports_session_prewarm(&state.agent)
             && PathBuf::from(&state.cwd).is_dir()
+            && let Err(e) = self.ensure_thread(key).await
         {
-            if let Err(e) = self.ensure_thread(key).await {
-                return Ok(Err(format!("could not start {}: {e:#}", state.agent)));
-            }
+            return Ok(Err(format!("could not start {}: {e:#}", state.agent)));
         }
 
         let resolved = match self.threads.get_mut(key) {
@@ -231,20 +230,17 @@ impl Core {
             && self.model_probe.is_live()
             && agent::supports_session_prewarm(&state.agent)
             && PathBuf::from(&state.cwd).is_dir()
+            && let Err(e) = self.ensure_thread(key).await
         {
-            if let Err(e) = self.ensure_thread(key).await {
-                let mut note = format_effort_header(
-                    &state.agent,
-                    state.model.as_deref().or(state.requested_model.as_deref()),
-                    state.effort.as_deref(),
-                    state.requested_effort.as_deref(),
-                );
-                note.push_str(
-                    "\n\n/effort <level> switches; /effort default hands the choice back.",
-                );
-                note.push_str(&format!("\n{e:#}"));
-                return self.say(key, &note);
-            }
+            let mut note = format_effort_header(
+                &state.agent,
+                state.model.as_deref().or(state.requested_model.as_deref()),
+                state.effort.as_deref(),
+                state.requested_effort.as_deref(),
+            );
+            note.push_str("\n\n/effort <level> switches; /effort default hands the choice back.");
+            note.push_str(&format!("\n{e:#}"));
+            return self.say(key, &note);
         }
 
         if let Some(thread) = self.threads.get(key) {
@@ -252,17 +248,17 @@ impl Core {
             let live_effort = thread.session.current_effort();
             let offered = thread.session.efforts();
             let mut dirty = false;
-            if let Some(model) = live_model {
-                if state.model.as_deref() != Some(model.as_str()) {
-                    state.model = Some(model);
-                    dirty = true;
-                }
+            if let Some(model) = live_model
+                && state.model.as_deref() != Some(model.as_str())
+            {
+                state.model = Some(model);
+                dirty = true;
             }
-            if let Some(effort) = live_effort {
-                if state.effort.as_deref() != Some(effort.as_str()) {
-                    state.effort = Some(effort);
-                    dirty = true;
-                }
+            if let Some(effort) = live_effort
+                && state.effort.as_deref() != Some(effort.as_str())
+            {
+                state.effort = Some(effort);
+                dirty = true;
             }
             if dirty {
                 self.store.put(&state)?;
@@ -414,17 +410,17 @@ impl Core {
             let live_effort = thread.session.current_effort();
             let offered = thread.session.models();
             let mut dirty = false;
-            if let Some(model) = live_model {
-                if state.model.as_deref() != Some(model.as_str()) {
-                    state.model = Some(model);
-                    dirty = true;
-                }
+            if let Some(model) = live_model
+                && state.model.as_deref() != Some(model.as_str())
+            {
+                state.model = Some(model);
+                dirty = true;
             }
-            if let Some(effort) = live_effort {
-                if state.effort.as_deref() != Some(effort.as_str()) {
-                    state.effort = Some(effort);
-                    dirty = true;
-                }
+            if let Some(effort) = live_effort
+                && state.effort.as_deref() != Some(effort.as_str())
+            {
+                state.effort = Some(effort);
+                dirty = true;
             }
             if dirty {
                 self.store.put(&state)?;
