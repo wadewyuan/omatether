@@ -229,14 +229,14 @@ enum ModelProbe {
     Disabled,
     /// Unit tests: deterministic probe response.
     #[cfg(test)]
-    Stub(
-        Arc<
-            dyn Fn(&str, &std::path::Path, Option<&str>) -> Result<agent::ModelCatalog>
-                + Send
-                + Sync,
-        >,
-    ),
+    Stub(ProbeStub),
 }
+
+/// A test's stand-in for [`agent::probe_models`]: agent, directory and
+/// requested model in, catalog out.
+#[cfg(test)]
+type ProbeStub =
+    Arc<dyn Fn(&str, &std::path::Path, Option<&str>) -> Result<agent::ModelCatalog> + Send + Sync>;
 
 impl ModelProbe {
     fn is_live(&self) -> bool {

@@ -442,7 +442,7 @@ mod tests {
         // `telegram:1` must not be a prefix of another chat's key, and a task
         // of one chat must not read as a task of the chat next door.
         assert!(!task.to_string().starts_with("telegram:5:"));
-        assert!(!format!("telegram:50#t1").starts_with("telegram:5#"));
+        assert!(!"telegram:50#t1".to_string().starts_with("telegram:5#"));
     }
 
     #[test]

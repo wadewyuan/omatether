@@ -263,13 +263,15 @@ impl ClaudeSession {
 
         tokio::spawn(read_events(
             stdout,
-            tx.clone(),
-            busy.clone(),
-            silenced_ends.clone(),
-            pending.clone(),
-            replies.clone(),
-            internal_turn.clone(),
-            config.raw,
+            ReaderState {
+                tx: tx.clone(),
+                busy: busy.clone(),
+                silenced_ends: silenced_ends.clone(),
+                pending: pending.clone(),
+                replies: replies.clone(),
+                internal_turn: internal_turn.clone(),
+                raw: config.raw,
+            },
             Some(Handshake {
                 reply: handshake_tx,
             }),
@@ -688,8 +690,8 @@ impl Agent for ClaudeSession {
     }
 }
 
-async fn read_events(
-    stdout: tokio::process::ChildStdout,
+/// What the stdout reader shares with its [`ClaudeSession`].
+struct ReaderState {
     tx: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
     silenced_ends: Arc<AtomicUsize>,
@@ -697,8 +699,22 @@ async fn read_events(
     replies: RepliesMap,
     internal_turn: InternalTurnSlot,
     raw: bool,
+}
+
+async fn read_events(
+    stdout: tokio::process::ChildStdout,
+    state: ReaderState,
     mut handshake: Option<Handshake>,
 ) {
+    let ReaderState {
+        tx,
+        busy,
+        silenced_ends,
+        pending,
+        replies,
+        internal_turn,
+        raw,
+    } = state;
     let mut lines = crate::lines::Lines::new(stdout);
     let mut ended = false;
     let mut exit_reason = "agent exited".to_string();

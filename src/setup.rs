@@ -305,11 +305,6 @@ async fn photon(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
     Ok(())
 }
 
-// ---- web -----------------------------------------------------------------
-
-/// The chat page served from this machine. Nothing to validate live: no
-/// credential is involved, and a device is paired afterwards with
-/// `omatether web pair`, once the service is up to serve the page.
 // ---- WeChat ------------------------------------------------------------
 
 /// Optional, and asked rather than offered by default: it binds a bot to the
@@ -446,6 +441,11 @@ async fn weixin_login(
     bail!("nobody scanned the code in time; run `omatether weixin-setup` again")
 }
 
+// ---- web -----------------------------------------------------------------
+
+/// The chat page served from this machine. Nothing to validate live: no
+/// credential is involved, and a device is paired afterwards with
+/// `omatether web pair`, once the service is up to serve the page.
 async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
     println!("Web page served from this machine (optional):");
 
@@ -876,15 +876,13 @@ pub(crate) fn insert_path_dir(path: &str, dir: &str) -> Option<String> {
         return None;
     }
     let mut dirs: Vec<&str> = path.split(':').collect();
-    let at = if let Some(i) = dirs.iter().position(|entry| entry.ends_with("mise/shims")) {
-        i + 1
-    } else if let Some(i) = dirs
-        .iter()
-        .position(|entry| entry.trim_end_matches('/').ends_with("/.local/bin"))
-    {
-        i
-    } else {
-        0
+    // After mise's shims, else before ~/.local/bin, else first.
+    let at = match dirs.iter().position(|entry| entry.ends_with("mise/shims")) {
+        Some(i) => i + 1,
+        None => dirs
+            .iter()
+            .position(|entry| entry.trim_end_matches('/').ends_with("/.local/bin"))
+            .unwrap_or_default(),
     };
     dirs.insert(at, dir);
     Some(dirs.join(":"))
