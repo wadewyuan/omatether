@@ -1,6 +1,6 @@
 ---
 name: omatether
-description: Manage the omatether chat you are being driven from — start a task that runs alongside this one, list or switch the chat's tasks, close finished subtasks, change this task's working directory, take over a session started in a terminal, list the agents on this machine, show or change the model or reasoning effort, hand this task to another coding agent (claude, codex, pi, crush, opencode, grok, copilot, agy), or message the person right away (mid-turn, or when a background job finishes). Use when the person asks in words for any of these, e.g. "spin this off as its own task", "switch to the other task", "close task 2", "cd to ~/src/foo", "take over my last Claude session", "resume my codex session", "which agents do you have", "switch to sonnet", "set effort to high", "think harder", "give this to codex", "hand off to claude", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
+description: Manage the omatether chat you are being driven from — start a task that runs alongside this one, list or switch the chat's tasks, close finished subtasks, change this task's working directory, take over a session started in a terminal, list the agents on this machine, show or change the model or reasoning effort, hand this task to another coding agent (claude, codex, pi, crush, opencode, grok, copilot, agy), schedule persistent delayed or recurring prompts that survive restarts, or message the person right away. Use when the person asks in words for any of these, e.g. "spin this off as its own task", "switch to the other task", "close task 2", "cd to ~/src/foo", "take over my last Claude session", "which agents do you have", "switch to sonnet", "set effort to high", "give this to codex", "check again at 8:30am", "text me when the build finishes". Only works when OMATETHER_THREAD is set in your environment, which means omatether started you.
 ---
 
 # omatether — acting on the chat you are in
@@ -90,6 +90,25 @@ minutes" — and from a background job that outlives your turn:
 `make release && omatether send "release built"`. Don't use it to repeat what
 your reply will say anyway. Files must be in the working directory or the
 temp directory, and nothing hidden; a refusal says why.
+
+```bash
+omatether schedule add --in 2h "<prompt>"
+omatether schedule add --at 08:30 "<prompt>"
+omatether schedule add --cron "30 8 * * *" --max-runs 1 "<prompt>"
+omatether schedule list
+omatether schedule cancel <id | all>
+```
+Schedules a prompt to run on **this** task later, stored in omatether's
+database rather than in your own process memory. Prefer this over an agent's
+built-in in-memory timer whenever the wait could outlive a service or agent
+restart: when the time arrives, omatether automatically resumes this task's
+session if its process is no longer running, runs the prompt, and delivers the
+reply to the chat. Pick exactly one of `--in <delay>` (`30s`, `15m`, `2h`,
+`1h30m`, `2d`), `--at <time>` (`HH:MM` local or `YYYY-MM-DD HH:MM`), or
+`--cron "<5-field>"` (optional `--max-runs <n>`). Times are this machine's
+local time zone, daylight saving included. A run missed by more than 30
+minutes (the machine was off) is skipped and the chat is told; change that with
+`--misfire-secs <n>`, `0` meaning however late.
 
 ```bash
 omatether agent list

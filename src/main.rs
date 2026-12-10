@@ -22,6 +22,7 @@ mod outbox;
 mod pi;
 mod platform;
 mod render;
+mod schedule;
 mod sendfile;
 mod setup;
 mod skill;
@@ -234,6 +235,16 @@ enum Mode {
         #[arg(long)]
         thread: Option<String>,
     },
+
+    /// Persistent scheduled prompts managed by omatether so they survive
+    /// service and agent restarts, automatically resuming the session when due.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long, global = true)]
+        thread: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -261,6 +272,39 @@ enum TaskAction {
     Close {
         #[arg(required = true)]
         numbers: Vec<u32>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ScheduleAction {
+    /// List active scheduled jobs in this chat.
+    List,
+    /// Schedule a prompt for this task (pick one of --in, --at, or --cron).
+    Add {
+        /// Run once after a relative delay (e.g. 30m, 2h, 1h30m, 2d).
+        #[arg(long = "in", value_name = "DELAY")]
+        after: Option<String>,
+        /// Run once at a wall-clock time (e.g. 02:00, 08:30, "2026-12-10 08:30").
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+        /// Run on a 5-field cron schedule (minute hour day month weekday).
+        #[arg(long, value_name = "EXPR")]
+        cron: Option<String>,
+        /// Stop a --cron schedule after this many runs (default: unlimited).
+        #[arg(long)]
+        max_runs: Option<u32>,
+        /// How late a missed run may still start, in seconds, after a
+        /// restart or sleep (default 1800 = 30m; 0 = however late).
+        #[arg(long)]
+        misfire_secs: Option<i64>,
+        /// The prompt to send to this task when the schedule fires.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Cancel one or more active scheduled jobs by id, or `all`.
+    Cancel {
+        #[arg(required = true)]
+        targets: Vec<String>,
     },
 }
 
@@ -882,6 +926,40 @@ async fn run(args: Args) -> Result<()> {
             };
             tokio::task::spawn_blocking(move || control_call(thread, op)).await?
         }
+        Mode::Schedule { action, thread } => {
+            let op = match action {
+                ScheduleAction::List => control::Op::ScheduleList,
+                ScheduleAction::Add {
+                    after,
+                    at,
+                    cron,
+                    max_runs,
+                    misfire_secs,
+                    prompt,
+                } => control::Op::ScheduleAdd {
+                    after,
+                    at,
+                    cron,
+                    max_runs,
+                    misfire_secs,
+                    prompt: prompt.join(" "),
+                },
+                ScheduleAction::Cancel { targets } => {
+                    let all = targets.iter().any(|t| t.eq_ignore_ascii_case("all"));
+                    let mut ids = Vec::new();
+                    if !all {
+                        for t in targets {
+                            let id: i64 = t.trim().trim_start_matches('#').parse().with_context(
+                                || format!("invalid schedule id '{t}' (use a number or 'all')"),
+                            )?;
+                            ids.push(id);
+                        }
+                    }
+                    control::Op::ScheduleCancel { ids, all }
+                }
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
     }
 }
 
@@ -955,6 +1033,10 @@ async fn serve(
              or OMATETHER_WEB (tailnet, lan or local)."
         );
     }
+
+    // Logged once so a schedule that fires an hour off can be checked
+    // against the zone `serve` actually read.
+    tracing::info!("scheduled jobs use time zone {}", schedule::Zone::system().name);
 
     let default_agent = agent.unwrap_or_else(agent::default_agent);
     if let Some(reason) = agent::unavailable_reason(&default_agent) {
@@ -1601,6 +1683,7 @@ async fn handle_input(
         | command::Command::Close(_)
         // The repl has no chat to send a file to.
         | command::Command::Send(_)
+        | command::Command::Schedules(_)
         // The repl prints every tool call as it happens; there is nothing
         // left out to look back at.
         | command::Command::Log => {

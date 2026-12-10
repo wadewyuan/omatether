@@ -46,6 +46,7 @@ pub const COMMANDS: &[(&str, &str, bool)] = &[
     ("model", "which model the agent runs", true),
     ("effort", "reasoning effort level", true),
     ("send", "send me a file the agent made", true),
+    ("schedules", "list or cancel scheduled jobs", true),
     ("status", "agent, model, effort, directory, session", false),
     (
         "log",

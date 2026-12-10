@@ -58,6 +58,7 @@ md-5 = "0.10"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 if-addrs = "0.15"
 time = "0.3"
+jiff = "1.1.1"
 
 [target.'cfg(unix)'.dependencies]
 # accept(2) without its address: see src/channel/listen.rs. Already in the tree.
