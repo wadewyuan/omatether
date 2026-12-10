@@ -17,16 +17,16 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use crate::store::Store;
 
-use super::{inbox, Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey};
+use super::{Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey, inbox};
 
 pub const CHANNEL: &str = "photon";
 
@@ -89,10 +89,10 @@ impl SentIndex {
                 self.by_id.remove(&old);
             }
         }
-        if let Some(store) = &self.store {
-            if let Err(e) = store.record_message_thread(CHANNEL, id, &thread.to_string()) {
-                tracing::warn!("persisting photon message id {id}: {e:#}");
-            }
+        if let Some(store) = &self.store
+            && let Err(e) = store.record_message_thread(CHANNEL, id, &thread.to_string())
+        {
+            tracing::warn!("persisting photon message id {id}: {e:#}");
         }
     }
 
@@ -100,16 +100,16 @@ impl SentIndex {
         if let Some(task) = self.by_id.get(id) {
             return task.same_chat(chat).then(|| task.clone());
         }
-        let stored = self
-            .store
-            .as_ref()
-            .and_then(|store| match store.message_thread(CHANNEL, id) {
-                Ok(found) => found,
-                Err(e) => {
-                    tracing::warn!("looking up photon reply target {id}: {e:#}");
-                    None
-                }
-            })?;
+        let stored =
+            self.store
+                .as_ref()
+                .and_then(|store| match store.message_thread(CHANNEL, id) {
+                    Ok(found) => found,
+                    Err(e) => {
+                        tracing::warn!("looking up photon reply target {id}: {e:#}");
+                        None
+                    }
+                })?;
         let base = chat.platform();
         let prefix = base.to_string();
         if stored == prefix {
@@ -144,7 +144,9 @@ impl Photon {
     /// Start the sidecar and wait for it to answer.
     pub async fn start(config: Config) -> Result<Self> {
         if config.allowed_users.is_empty() {
-            bail!("refusing to start Photon with an empty allowlist — set OMATETHER_PHOTON_ALLOWED_USERS");
+            bail!(
+                "refusing to start Photon with an empty allowlist — set OMATETHER_PHOTON_ALLOWED_USERS"
+            );
         }
 
         let entry = config.sidecar_dir.join("index.mjs");
@@ -165,7 +167,8 @@ impl Photon {
             port => port,
         };
 
-        let mut child = crate::platform::tokio_command("node")
+        let mut command = crate::platform::tokio_command("node");
+        command
             .arg(&entry)
             .current_dir(&config.sidecar_dir)
             .env("PHOTON_PROJECT_ID", &config.project_id)
@@ -179,10 +182,9 @@ impl Photon {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let (mut child, job) = crate::platform::spawn_tree(&mut command)
             .context("spawning the photon sidecar — is node on PATH?")?;
-        let job = crate::platform::ProcessJob::attach(&child);
 
         // Keep the sidecar's last words, so a startup failure can quote the
         // reason instead of pointing at a log the operator may not have.
@@ -434,7 +436,7 @@ impl Photon {
             .post(format!("{}/send", self.base))
             .header("x-omatether-token", &self.token)
             .timeout(Duration::from_secs(30))
-            .json(&json!({ "spaceId": thread.chat_id, "text": clip(text), "format": format }))
+            .json(&json!({ "spaceId": thread.chat_id, "text": super::clip(MAX_TEXT, text), "format": format }))
             .send()
             .await
             .context("photon /send")?
@@ -495,7 +497,7 @@ impl Channel for Photon {
             .json(&json!({
                 "spaceId": thread.chat_id,
                 "path": path,
-                "caption": clip(caption),
+                "caption": super::clip(MAX_TEXT, caption),
             }))
             .send()
             .await
@@ -627,11 +629,11 @@ async fn wait_until_ready(
             .send()
             .await;
 
-        if let Ok(response) = response {
-            if response.status().is_success() {
-                tracing::info!("photon sidecar ready after {attempt} attempts");
-                return Ok(());
-            }
+        if let Ok(response) = response
+            && response.status().is_success()
+        {
+            tracing::info!("photon sidecar ready after {attempt} attempts");
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -662,7 +664,7 @@ type RecentLog = Arc<std::sync::Mutex<Vec<String>>>;
 const RECENT_LINES: usize = 20;
 
 async fn log_lines(stderr: tokio::process::ChildStderr, recent: RecentLog) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::photon", "{line}");
         if let Ok(mut recent) = recent.lock() {
@@ -851,14 +853,6 @@ fn digits(value: &str) -> String {
     value.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
-fn clip(text: &str) -> String {
-    if text.chars().count() <= MAX_TEXT {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(MAX_TEXT).collect();
-    format!("{kept}\n\n… truncated")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,27 +951,31 @@ mod tests {
         // The allowlist runs before anything is fetched, so an unknown number
         // cannot make this machine download what they sent — the reason the
         // sidecar announces a file rather than reading it.
-        assert!(parse_with_files(json!({
-            "spaceId": "space-1",
-            "messageId": "m1",
-            "senderId": "+19998887777",
-            "text": "look at this",
-            "files": [{ "name": "payload.bin", "mime": "application/octet-stream", "size": 10 }]
-        }))
-        .is_none());
+        assert!(
+            parse_with_files(json!({
+                "spaceId": "space-1",
+                "messageId": "m1",
+                "senderId": "+19998887777",
+                "text": "look at this",
+                "files": [{ "name": "payload.bin", "mime": "application/octet-stream", "size": 10 }]
+            }))
+            .is_none()
+        );
     }
 
     #[test]
     fn strangers_get_no_answer_at_all() {
         // Not even the "I can only read text" note: replying would tell whoever
         // found the number that something is listening on it.
-        assert!(parse(json!({
-            "spaceId": "space-1",
-            "messageId": "m1",
-            "senderId": "+19998887777",
-            "text": ""
-        }))
-        .is_none());
+        assert!(
+            parse(json!({
+                "spaceId": "space-1",
+                "messageId": "m1",
+                "senderId": "+19998887777",
+                "text": ""
+            }))
+            .is_none()
+        );
     }
 
     #[test]
@@ -1089,15 +1087,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn long_text_is_clipped() {
-        let clipped = clip(&"x".repeat(MAX_TEXT + 100));
-        assert!(clipped.ends_with("… truncated"));
-    }
-
-    #[test]
-    fn empty_allowlist_is_refused() {
-        // Constructing Config is enough; start() rejects before spawning.
+    #[tokio::test]
+    async fn empty_allowlist_is_refused() {
         let config = Config {
             sidecar_dir: PathBuf::from("/nonexistent"),
             project_id: "p".into(),
@@ -1107,6 +1098,10 @@ mod tests {
             inbox_dir: PathBuf::from("/nonexistent"),
             state_path: None,
         };
-        assert!(config.allowed_users.is_empty());
+        let err = Photon::start(config)
+            .await
+            .err()
+            .expect("empty allowlist must be refused");
+        assert!(err.to_string().contains("allowlist"), "{err}");
     }
 }

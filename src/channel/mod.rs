@@ -8,12 +8,14 @@
 //! there has to arrive whole. [`Channel::can_edit`] is how the core learns
 //! which world it is in without knowing which channel it is talking to.
 
+mod http;
 pub mod inbox;
 mod listen;
 mod markup;
 pub mod mcp;
 pub mod photon;
 pub mod photon_setup;
+pub mod tailnet;
 pub mod telegram;
 pub mod telegram_setup;
 pub mod web;
@@ -24,7 +26,7 @@ pub mod weixin_setup;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 
 /// The commands a chat offers as a menu: name, what it does, and whether it
@@ -42,7 +44,11 @@ pub const COMMANDS: &[(&str, &str, bool)] = &[
     ("close", "close a subtask by number, all, or this one", true),
     ("cd", "set the working directory", true),
     ("agent", "switch agent (claude, codex, pi, ...)", true),
-    ("resume", "take over a session started outside the chat", true),
+    (
+        "resume",
+        "take over a session started outside the chat",
+        true,
+    ),
     ("model", "which model the agent runs", true),
     ("effort", "reasoning effort level", true),
     ("send", "send me a file the agent made", true),
@@ -392,6 +398,20 @@ pub enum Audience {
     Agent,
 }
 
+/// `text`, or its first `max` characters and a note that it was cut.
+///
+/// Insurance, not the way a long turn is handled: the core pages a turn into
+/// messages well under any platform's limit before it gets here, so what this
+/// still catches is a standalone note — and it says it cut, rather than
+/// letting the platform refuse the message outright.
+pub(crate) fn clip(max: usize, text: &str) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max).collect();
+    format!("{kept}\n\n… truncated")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +442,7 @@ mod tests {
         // `telegram:1` must not be a prefix of another chat's key, and a task
         // of one chat must not read as a task of the chat next door.
         assert!(!task.to_string().starts_with("telegram:5:"));
-        assert!(!format!("telegram:50#t1").starts_with("telegram:5#"));
+        assert!(!"telegram:50#t1".to_string().starts_with("telegram:5#"));
     }
 
     #[test]
@@ -433,5 +453,17 @@ mod tests {
         assert!(task.same_chat(&topic));
         assert!(!task.same_chat(&key(None)));
         assert_eq!(task.with_task(None), topic);
+    }
+
+    #[test]
+    fn clip_cuts_over_limit_and_counts_characters_not_bytes() {
+        assert_eq!(clip(10, "hello"), "hello");
+        assert_eq!(clip(5, "hello"), "hello");
+        assert_eq!(clip(5, "hello!"), "hello\n\n… truncated");
+
+        // Multibyte characters count as one character each, never split mid-char.
+        assert_eq!(clip(3, "你好世"), "你好世");
+        assert_eq!(clip(3, "你好世界"), "你好世\n\n… truncated");
+        assert_eq!(clip(2, "🎉🚀🔥"), "🎉🚀\n\n… truncated");
     }
 }

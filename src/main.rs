@@ -17,6 +17,7 @@ mod crush;
 mod event;
 mod journal;
 mod launchd;
+mod lines;
 mod mcp_keys;
 mod outbox;
 mod pi;
@@ -34,7 +35,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -502,7 +503,7 @@ fn lan_addresses() -> Vec<String> {
 }
 
 fn tailnet_addresses() -> Vec<String> {
-    crate::channel::mcp::tailscale_std()
+    crate::channel::tailnet::tailscale_std()
         .args(["ip", "-4"])
         .output()
         .ok()
@@ -591,7 +592,7 @@ async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::
 async fn magic_dns_name() -> Option<String> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        crate::channel::mcp::tailscale()
+        crate::channel::tailnet::tailscale()
             .args(["status", "--json", "--self", "--peers=false"])
             .output(),
     )
@@ -787,6 +788,9 @@ fn put_self_on_path() {
 }
 
 async fn run(args: Args) -> Result<()> {
+    // Agents lead their own process groups, so a stop signal aimed at ours
+    // no longer reaches them: end their trees on the way out.
+    platform::end_trees_on_signal();
     match args.command {
         Mode::Serve {
             dir,
@@ -853,7 +857,9 @@ async fn run(args: Args) -> Result<()> {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("list"))
                 .collect();
-            let listing = session.iter().any(|s| s.trim().eq_ignore_ascii_case("list"));
+            let listing = session
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("list"));
             let (agent, which) = takeover::parse_request(&words.join(" "));
             let op = if listing || which.is_empty() {
                 control::Op::ResumeList {
@@ -949,9 +955,10 @@ async fn run(args: Args) -> Result<()> {
                     let mut ids = Vec::new();
                     if !all {
                         for t in targets {
-                            let id: i64 = t.trim().trim_start_matches('#').parse().with_context(
-                                || format!("invalid schedule id '{t}' (use a number or 'all')"),
-                            )?;
+                            let id: i64 =
+                                t.trim().trim_start_matches('#').parse().with_context(|| {
+                                    format!("invalid schedule id '{t}' (use a number or 'all')")
+                                })?;
                             ids.push(id);
                         }
                     }
@@ -1036,7 +1043,10 @@ async fn serve(
 
     // Logged once so a schedule that fires an hour off can be checked
     // against the zone `serve` actually read.
-    tracing::info!("scheduled jobs use time zone {}", schedule::Zone::system().name);
+    tracing::info!(
+        "scheduled jobs use time zone {}",
+        schedule::Zone::system().name
+    );
 
     let default_agent = agent.unwrap_or_else(agent::default_agent);
     if let Some(reason) = agent::unavailable_reason(&default_agent) {
@@ -1370,12 +1380,11 @@ async fn repl(
                         }
                         // Answer it here rather than inside `render`, which is
                         // sync and has no session to answer with.
-                        if auto {
-                            if let Some(p) = pending.take() {
+                        if auto
+                            && let Some(p) = pending.take() {
                                 session.decide(&p.request_id, Decision::allow()).await?;
                                 println!("[auto-allowed {}]", p.tool);
                             }
-                        }
                         if !input_open && !turn_running {
                             break;
                         }
@@ -1568,12 +1577,11 @@ async fn handle_input(
                     }
                 );
                 // Whatever is already waiting was asked under the old rule.
-                if want {
-                    if let Some(p) = pending.take() {
+                if want
+                    && let Some(p) = pending.take() {
                         session.decide(&p.request_id, Decision::allow()).await?;
                         println!("[auto-allowed {}]", p.tool);
                     }
-                }
             }
             None => println!("[auto {}]", if *auto { "on" } else { "off" }),
         },
@@ -1636,8 +1644,8 @@ async fn handle_input(
                 command::EffortRequest::Report => {
                     let mut current = session.current_effort();
                     let mut offered = session.efforts();
-                    if offered.is_empty() && !crate::agent::supports_session_prewarm(agent) {
-                        if let Ok(catalog) =
+                    if offered.is_empty() && !crate::agent::supports_session_prewarm(agent)
+                        && let Ok(catalog) =
                             crate::agent::probe_models(agent, dir, None, None).await
                         {
                             if current.is_none() {
@@ -1645,7 +1653,6 @@ async fn handle_input(
                             }
                             offered = catalog.efforts;
                         }
-                    }
                     println!(
                         "[effort] running {}",
                         current.as_deref().unwrap_or("default")

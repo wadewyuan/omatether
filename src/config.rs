@@ -67,20 +67,32 @@ fn unquote(value: &str) -> &str {
 /// environment is spawned: `set_var` is only sound while nothing else is
 /// reading it.
 pub fn load_into_env(path: &Path) -> Result<Vec<String>> {
+    let missing = vars_to_take(path, |key| std::env::var_os(key).is_some())?;
+    let mut taken = Vec::with_capacity(missing.len());
+    for (key, value) in missing {
+        // SAFETY: see above — called before the runtime or any other thread
+        // exists.
+        unsafe { std::env::set_var(&key, value) };
+        taken.push(key);
+    }
+    Ok(taken)
+}
+
+/// The file's variables that `is_set` says the environment lacks. Apart from
+/// [`load_into_env`] so a test can check it without writing the process's
+/// environment, which is not sound while other tests run.
+fn vars_to_take(path: &Path, is_set: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     warn_if_readable_by_others(path);
-    let mut taken = Vec::new();
-    for (key, value) in parse(&text) {
-        if std::env::var_os(&key).is_none() {
-            std::env::set_var(&key, value);
-            taken.push(key);
-        }
-    }
-    Ok(taken)
+    // `parse` is a BTreeMap, so this comes out in name order.
+    Ok(parse(&text)
+        .into_iter()
+        .filter(|(key, _)| !is_set(key))
+        .collect())
 }
 
 /// Put the login shell's `PATH` ahead of the one this process was started with.
@@ -118,7 +130,8 @@ pub fn adopt_login_path() -> Option<String> {
         let current = std::env::var("PATH").unwrap_or_default();
         let merged = merge_paths(&login, &current);
         if merged != current {
-            std::env::set_var("PATH", &merged);
+            // SAFETY: as for `load_into_env`, before the runtime starts.
+            unsafe { std::env::set_var("PATH", &merged) };
         }
         Some(shell)
     }
@@ -304,21 +317,20 @@ mod tests {
             "OMATETHER_TEST_CONFIG_SET=from-file\nOMATETHER_TEST_CONFIG_NEW=from-file\n",
         )
         .unwrap();
-        std::env::set_var("OMATETHER_TEST_CONFIG_SET", "from-env");
-        std::env::remove_var("OMATETHER_TEST_CONFIG_NEW");
-
-        let taken = load_into_env(&path).unwrap();
+        let taken = vars_to_take(&path, |key| key == "OMATETHER_TEST_CONFIG_SET").unwrap();
 
         assert_eq!(
-            std::env::var("OMATETHER_TEST_CONFIG_SET").unwrap(),
-            "from-env"
+            taken,
+            vec![(
+                "OMATETHER_TEST_CONFIG_NEW".to_string(),
+                "from-file".to_string()
+            )]
         );
-        assert_eq!(
-            std::env::var("OMATETHER_TEST_CONFIG_NEW").unwrap(),
-            "from-file"
+        assert!(
+            vars_to_take(&dir.join("absent"), |_| false)
+                .unwrap()
+                .is_empty()
         );
-        assert_eq!(taken, vec!["OMATETHER_TEST_CONFIG_NEW".to_string()]);
-        assert!(load_into_env(&dir.join("absent")).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

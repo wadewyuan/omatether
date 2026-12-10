@@ -13,13 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{
-    inbox, markup, Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey,
+    Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey, inbox, markup,
 };
 
 pub const CHANNEL: &str = "telegram";
@@ -225,7 +225,7 @@ impl Telegram {
     ///
     /// Telegram counts a message as "1-4096 characters after entities
     /// parsing", so the tags and the `&amp;`s cost nothing against the limit —
-    /// [`clip`] measures the right string.
+    /// [`super::clip`] measures the right string.
     ///
     /// The fallback should never fire: [`markup::to_html`] emits every tag
     /// itself and its tests hold it to balanced output. It is here because the
@@ -482,17 +482,19 @@ impl Telegram {
                 _ => return None,
             };
 
-            if clear_keyboard {
-                if let (Some(chat_id), Some(message_id)) = (
-                    msg.get("chat").and_then(|c| c.get("id")).and_then(Value::as_i64),
+            if clear_keyboard
+                && let (Some(chat_id), Some(message_id)) = (
+                    msg.get("chat")
+                        .and_then(|c| c.get("id"))
+                        .and_then(Value::as_i64),
                     msg.get("message_id").and_then(Value::as_i64),
-                ) {
-                    let mut pending = self.clear_on_ack.lock().expect("clear_on_ack");
-                    if pending.len() >= 64 {
-                        pending.clear();
-                    }
-                    pending.insert(ack, (chat_id, message_id));
+                )
+            {
+                let mut pending = self.clear_on_ack.lock().expect("clear_on_ack");
+                if pending.len() >= 64 {
+                    pending.clear();
                 }
+                pending.insert(ack, (chat_id, message_id));
             }
 
             return Some((
@@ -684,7 +686,9 @@ impl Channel for Telegram {
     /// HTML rather than either of Telegram's markdown dialects.
     async fn send(&self, thread: &ThreadKey, text: &str) -> Result<MessageId> {
         let body = self.target(thread);
-        let result = self.call_rendered("sendMessage", body, &clip(text)).await?;
+        let result = self
+            .call_rendered("sendMessage", body, &super::clip(MAX_TEXT, text))
+            .await?;
         Ok(result
             .get("message_id")
             .and_then(Value::as_i64)
@@ -699,7 +703,7 @@ impl Channel for Telegram {
         });
 
         match self
-            .call_rendered("editMessageText", body, &clip(text))
+            .call_rendered("editMessageText", body, &super::clip(MAX_TEXT, text))
             .await
         {
             Ok(_) => Ok(()),
@@ -729,7 +733,9 @@ impl Channel for Telegram {
         }
         let mut body = self.target(thread);
         body["reply_markup"] = json!({ "inline_keyboard": keyboard(choices) });
-        let result = self.call_rendered("sendMessage", body, &clip(text)).await?;
+        let result = self
+            .call_rendered("sendMessage", body, &super::clip(MAX_TEXT, text))
+            .await?;
         Ok(result
             .get("message_id")
             .and_then(Value::as_i64)
@@ -751,7 +757,7 @@ impl Channel for Telegram {
         question: &str,
     ) -> Result<MessageId> {
         let mut body = self.target(thread);
-        body["text"] = json!(clip(text));
+        body["text"] = json!(super::clip(MAX_TEXT, text));
         body["reply_markup"] = json!({
             "inline_keyboard": [[
                 { "text": "Allow", "callback_data": format!("{CB_ALLOW}:{question}"), "style": "success" },
@@ -832,9 +838,13 @@ impl Channel for Telegram {
             json!({ "callback_query_id": token, "text": note }),
         )
         .await?;
-        let to_clear = self.clear_on_ack.lock().expect("clear_on_ack").remove(token);
-        if let Some((chat_id, message_id)) = to_clear {
-            if let Err(e) = self
+        let to_clear = self
+            .clear_on_ack
+            .lock()
+            .expect("clear_on_ack")
+            .remove(token);
+        if let Some((chat_id, message_id)) = to_clear
+            && let Err(e) = self
                 .call(
                     "deleteMessage",
                     json!({
@@ -843,13 +853,12 @@ impl Channel for Telegram {
                     }),
                 )
                 .await
+        {
+            let msg = e.to_string();
+            if !msg.contains("message to delete not found")
+                && !msg.contains("message can't be deleted")
             {
-                let msg = e.to_string();
-                if !msg.contains("message to delete not found")
-                    && !msg.contains("message can't be deleted")
-                {
-                    tracing::warn!("telegram deleting busy message: {e:#}");
-                }
+                tracing::warn!("telegram deleting busy message: {e:#}");
             }
         }
         Ok(())
@@ -1158,18 +1167,6 @@ fn button_label(label: &str) -> String {
     let mut cut: String = label.chars().take(MAX - 1).collect();
     cut.push('…');
     cut
-}
-
-/// Insurance, not the way a long turn is handled. The core pages a turn into
-/// messages well under this before it gets here (`PAGE_BUDGET` in `core.rs`), so
-/// what this still catches is a standalone note — and it says it cut, rather
-/// than letting Telegram refuse the message outright.
-fn clip(text: &str) -> String {
-    if text.chars().count() <= MAX_TEXT {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(MAX_TEXT).collect();
-    format!("{kept}\n\n… truncated")
 }
 
 #[cfg(test)]
@@ -1551,7 +1548,9 @@ mod tests {
                         "use:t1" => assert_eq!(pick, TaskPick::Use(Some("t1".into()))),
                         "new" => assert_eq!(pick, TaskPick::New),
                         "queue:abc123" => assert_eq!(pick, TaskPick::BusyQueue("abc123".into())),
-                        "sendnow:abc123" => assert_eq!(pick, TaskPick::BusySendNow("abc123".into())),
+                        "sendnow:abc123" => {
+                            assert_eq!(pick, TaskPick::BusySendNow("abc123".into()))
+                        }
                         "subtask:abc123" => assert_eq!(pick, TaskPick::BusyNew("abc123".into())),
                         other => panic!("unexpected {other}"),
                     }
@@ -1613,18 +1612,6 @@ mod tests {
             }
             other => panic!("expected decision, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn long_text_is_clipped_not_split() {
-        let clipped = clip(&"x".repeat(MAX_TEXT + 500));
-        assert!(clipped.ends_with("… truncated"));
-        assert!(clipped.chars().count() < MAX_TEXT + 20);
-    }
-
-    #[test]
-    fn short_text_is_untouched() {
-        assert_eq!(clip("hello"), "hello");
     }
 
     #[test]

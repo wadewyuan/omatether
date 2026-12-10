@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 
 /// What every key starts with, so one pasted somewhere it should not be is
@@ -33,7 +33,9 @@ pub struct Entry {
 }
 
 pub fn default_path() -> PathBuf {
-    crate::platform::config_home().join("omatether").join("mcp-keys")
+    crate::platform::config_home()
+        .join("omatether")
+        .join("mcp-keys")
 }
 
 /// Every key in the file. A missing file is no keys, not an error.
@@ -102,10 +104,7 @@ pub fn add(path: &Path, name: &str) -> Result<String> {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     );
 
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let created = now();
     entries.push(Entry {
         name: name.to_string(),
         hash: digest(&key),
@@ -145,10 +144,7 @@ pub fn digest_hex(text: &str) -> String {
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_second().try_into().unwrap_or(0)
 }
 
 /// Every offer still open. Expired ones are dropped as they are read.
@@ -436,8 +432,10 @@ mod tests {
 
     #[test]
     fn no_file_is_no_keys() {
-        assert!(load(Path::new("/nonexistent/omt/mcp-keys"))
-            .unwrap()
-            .is_empty());
+        assert!(
+            load(Path::new("/nonexistent/omt/mcp-keys"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

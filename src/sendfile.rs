@@ -210,7 +210,7 @@ mod tests {
         let key = file(&s.cwd.join(".ssh"), "id_rsa");
         std::os::unix::fs::symlink(&key, s.cwd.join("notes.txt")).unwrap();
 
-        let why = resolve("notes.txt", &[s.cwd.clone()]).unwrap_err();
+        let why = resolve("notes.txt", std::slice::from_ref(&s.cwd)).unwrap_err();
         assert!(why.contains("hidden"), "{why}");
         clean(&s);
     }
@@ -232,7 +232,7 @@ mod tests {
         let s = scratch("policy");
         let elsewhere = s.cwd.parent().unwrap().to_path_buf();
 
-        let why = resolve(elsewhere.to_str().unwrap(), &[s.cwd.clone()]).unwrap_err();
+        let why = resolve(elsewhere.to_str().unwrap(), std::slice::from_ref(&s.cwd)).unwrap_err();
         assert!(why.contains("outside"), "{why}");
         clean(&s);
     }
@@ -263,7 +263,7 @@ mod tests {
 
         let written = "build/../../secret.txt";
         let why = resolve(written, &[s.cwd.clone(), s.state.clone()]);
-        assert!(matches!(why, Err(_)), "{why:?}");
+        assert!(why.is_err(), "{why:?}");
         assert!(why.unwrap_err().contains("outside"));
         clean(&s);
     }
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn a_missing_file_says_so() {
         let s = scratch("missing");
-        let why = resolve("nope.png", &[s.cwd.clone()]).unwrap_err();
+        let why = resolve("nope.png", std::slice::from_ref(&s.cwd)).unwrap_err();
         assert!(why.contains("not there"), "{why}");
         clean(&s);
     }
@@ -280,7 +280,7 @@ mod tests {
     fn a_directory_is_not_a_file() {
         let s = scratch("dir");
         std::fs::create_dir_all(s.cwd.join("build")).unwrap();
-        let why = resolve("build", &[s.cwd.clone()]).unwrap_err();
+        let why = resolve("build", std::slice::from_ref(&s.cwd)).unwrap_err();
         assert!(why.contains("not a file"), "{why}");
         clean(&s);
     }

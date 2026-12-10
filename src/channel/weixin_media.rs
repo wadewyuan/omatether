@@ -17,9 +17,9 @@
 //!
 //! Pure functions here; the requests are in `weixin.rs`, next to the token.
 
-use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
-use anyhow::{bail, Context, Result};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use md5::Digest as _;
 use serde_json::Value;

@@ -39,10 +39,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -59,6 +59,12 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a request sent mid-session may take — someone is waiting on a
 /// chat message for the answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long `session/cancel` waits for the agent to finish aborting its
+/// in-flight `session/prompt` RPC before returning. Both `opencode` and `agy`
+/// reject a new `session/prompt` until the cancelled one has answered, so an
+/// interrupt-and-send needs this reply first; in practice it lands in ~5–50ms.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long `session/close` may take during shutdown before we move on to
 /// closing stdin.
@@ -157,10 +163,10 @@ impl Profile {
                 command.env_remove("COPILOT_ALLOW_ALL");
                 if let Some(dir) = brief.map(|b| &b.root) {
                     let mut dirs = dir.to_string_lossy().to_string();
-                    if let Ok(existing) = std::env::var("COPILOT_CUSTOM_INSTRUCTIONS_DIRS") {
-                        if !existing.is_empty() {
-                            dirs = format!("{existing},{dirs}");
-                        }
+                    if let Ok(existing) = std::env::var("COPILOT_CUSTOM_INSTRUCTIONS_DIRS")
+                        && !existing.is_empty()
+                    {
+                        dirs = format!("{existing},{dirs}");
                     }
                     command.env("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", dirs);
                 }
@@ -265,7 +271,11 @@ enum Waiting {
     Reply(oneshot::Sender<Result<Value, String>>),
     /// A `session/prompt`: its reply is the end of the turn. `silenced` once
     /// the turn has been cancelled, so a late answer cannot end the next one.
-    Prompt { silenced: bool },
+    /// `done` wakes any `cancel()` waiting for the cancelled prompt's reply.
+    Prompt {
+        silenced: bool,
+        done: Vec<oneshot::Sender<()>>,
+    },
 }
 
 /// One question the agent is blocked on, keyed by the id we gave the core.
@@ -285,6 +295,14 @@ struct Shared {
     waiting: Mutex<HashMap<u64, Waiting>>,
     questions: Mutex<HashMap<String, Question>>,
     busy: AtomicBool,
+    /// True while the ACP subprocess's stdio is still open. Cleared when
+    /// stdout reaches EOF, stdin fails, or shutdown closes stdin.
+    alive: AtomicBool,
+    /// True while `cancel()` is waiting for a cancelled `session/prompt` to
+    /// finish winding down. Suppresses trailing updates from the dying turn
+    /// and answers any late permission request as `cancelled` so the cancel
+    /// cannot deadlock.
+    cancelling: AtomicBool,
     /// Per tool call id: what has been learned of it so far, and whether it
     /// has been announced. ACP sends a call as `tool_call` and then any
     /// number of `tool_call_update`s, each carrying some of the fields.
@@ -304,6 +322,30 @@ struct Shared {
     thinking: AtomicBool,
 }
 
+/// Clears a boolean flag on [`Shared`] when dropped.
+struct FlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Removes a request's reply slot from [`Shared::waiting`] when dropped.
+struct WaitingSlot<'a> {
+    waiting: &'a Mutex<HashMap<u64, Waiting>>,
+    id: u64,
+}
+
+impl Drop for WaitingSlot<'_> {
+    fn drop(&mut self) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 #[derive(Default)]
 struct ToolState {
     frame: Map<String, Value>,
@@ -314,15 +356,19 @@ impl Shared {
     fn send(&self, frame: Value) -> Result<()> {
         let guard = self.out.lock().unwrap();
         let Some(out) = guard.as_ref() else {
+            self.alive.store(false, Ordering::SeqCst);
             bail!("{} is not running", self.agent);
         };
-        out.send(frame.to_string())
-            .map_err(|_| anyhow!("{} is not running", self.agent))
+        out.send(frame.to_string()).map_err(|_| {
+            self.alive.store(false, Ordering::SeqCst);
+            anyhow!("{} is not running", self.agent)
+        })
     }
 
     /// Drop the stdin sender so the writer task flushes any queued frames and
     /// closes the child's stdin (EOF).
     fn close_stdin(&self) {
+        self.alive.store(false, Ordering::SeqCst);
         self.out.lock().unwrap().take();
     }
 
@@ -345,6 +391,12 @@ impl Shared {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.waiting.lock().unwrap().insert(id, Waiting::Reply(tx));
+        // However this ends — an answer, a failed send, a timeout, or the
+        // caller dropping this future — the slot does not outlive it.
+        let _slot = WaitingSlot {
+            waiting: &self.waiting,
+            id,
+        };
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
 
         match tokio::time::timeout(timeout, rx).await {
@@ -352,7 +404,6 @@ impl Shared {
             Ok(Ok(Err(message))) => Err(anyhow!(message)),
             Ok(Err(_)) => Err(anyhow!("{} exited{}", self.agent, self.stderr_tail())),
             Err(_) => {
-                self.waiting.lock().unwrap().remove(&id);
                 bail!(
                     "{} did not answer {method} within {}s",
                     self.agent,
@@ -436,10 +487,8 @@ impl AcpSession {
         command.envs(config.env.iter().map(|(k, v)| (k, v)));
         profile.configure(&mut command, brief_path.as_ref());
 
-        let mut child = command
-            .spawn()
+        let (mut child, job) = crate::platform::spawn_tree(&mut command)
             .with_context(|| format!("spawning `{program}` — is it on PATH?"))?;
-        let job = crate::platform::ProcessJob::attach(&child);
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
@@ -453,6 +502,8 @@ impl AcpSession {
             waiting: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             busy: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            cancelling: AtomicBool::new(false),
             tools: Mutex::new(HashMap::new()),
             stderr: Mutex::new(VecDeque::new()),
             replaying: AtomicBool::new(false),
@@ -556,34 +607,31 @@ impl AcpSession {
         // refused now — the conversation is worth more than the setting, and
         // the reason goes to the chat.
         let mut model = current;
-        if let Some(wanted) = &config.model {
-            if model.as_deref() != Some(wanted.as_str()) {
-                match this.switch_model(wanted).await {
-                    Ok(resolved) => model = resolved.or(Some(wanted.clone())),
-                    Err(e) => {
-                        let _ = tx
-                            .send(AgentEvent::Error {
-                                message: format!("{agent} would not take model {wanted}: {e:#}"),
-                            })
-                            .await;
-                    }
+        if let Some(wanted) = &config.model
+            && model.as_deref() != Some(wanted.as_str())
+        {
+            match this.switch_model(wanted).await {
+                Ok(resolved) => model = resolved.or(Some(wanted.clone())),
+                Err(e) => {
+                    let _ = tx
+                        .send(AgentEvent::Error {
+                            message: format!("{agent} would not take model {wanted}: {e:#}"),
+                        })
+                        .await;
                 }
             }
         }
         this.current_model = model.clone();
 
-        if let Some(wanted_effort) = &config.effort {
-            if this.current_effort.as_deref() != Some(wanted_effort.as_str()) {
-                if let Err(e) = this.switch_effort(wanted_effort).await {
-                    let _ = tx
-                        .send(AgentEvent::Error {
-                            message: format!(
-                                "{agent} would not take effort {wanted_effort}: {e:#}"
-                            ),
-                        })
-                        .await;
-                }
-            }
+        if let Some(wanted_effort) = &config.effort
+            && this.current_effort.as_deref() != Some(wanted_effort.as_str())
+            && let Err(e) = this.switch_effort(wanted_effort).await
+        {
+            let _ = tx
+                .send(AgentEvent::Error {
+                    message: format!("{agent} would not take effort {wanted_effort}: {e:#}"),
+                })
+                .await;
         }
 
         if let Some(failed) = resumed.err() {
@@ -938,7 +986,7 @@ fn write_brief(profile: Profile, brief: &str) -> Result<Brief> {
 }
 
 async fn read_stderr(stderr: tokio::process::ChildStderr, shared: Arc<Shared>) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::acp", agent = shared.agent, "stderr: {line}");
         let mut tail = shared.stderr.lock().unwrap();
@@ -954,7 +1002,7 @@ async fn read_frames(
     shared: Arc<Shared>,
     tx: mpsc::Sender<AgentEvent>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         // A mise shim's activation line, or anything else that is not a
@@ -981,6 +1029,7 @@ async fn read_frames(
 
     // The process is gone. Anyone awaiting a reply learns it from the dropped
     // sender; a running turn has to be told, or the chat waits forever.
+    shared.alive.store(false, Ordering::SeqCst);
     let waiting: Vec<Waiting> = shared
         .waiting
         .lock()
@@ -988,9 +1037,15 @@ async fn read_frames(
         .drain()
         .map(|(_, w)| w)
         .collect();
-    let turn_open = waiting
-        .iter()
-        .any(|w| matches!(w, Waiting::Prompt { silenced: false }));
+    let turn_open = waiting.iter().any(|w| {
+        matches!(
+            w,
+            Waiting::Prompt {
+                silenced: false,
+                ..
+            }
+        )
+    });
     drop(waiting);
     shared.questions.lock().unwrap().clear();
     shared.busy.store(false, Ordering::SeqCst);
@@ -1032,13 +1087,16 @@ fn handle_frame(shared: &Shared, frame: Value) -> Vec<AgentEvent> {
                     let _ = tx.send(outcome);
                     Vec::new()
                 }
-                Waiting::Prompt { silenced } => {
-                    shared.busy.store(false, Ordering::SeqCst);
-                    shared.questions.lock().unwrap().clear();
-                    shared.tools.lock().unwrap().clear();
+                Waiting::Prompt { silenced, done } => {
+                    for tx in done {
+                        let _ = tx.send(());
+                    }
                     if silenced {
                         return Vec::new();
                     }
+                    shared.busy.store(false, Ordering::SeqCst);
+                    shared.questions.lock().unwrap().clear();
+                    shared.tools.lock().unwrap().clear();
                     let denied = shared.denied.swap(false, Ordering::SeqCst);
                     vec![turn_end(shared.agent, outcome, denied)]
                 }
@@ -1048,6 +1106,14 @@ fn handle_frame(shared: &Shared, frame: Value) -> Vec<AgentEvent> {
         // The agent asking us something.
         (Some(method), Some(rpc_id)) => match method {
             "session/request_permission" => {
+                if shared.cancelling.load(Ordering::SeqCst) {
+                    let _ = shared.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {"outcome": {"outcome": "cancelled"}},
+                    }));
+                    return Vec::new();
+                }
                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
                 let options = params
                     .get("options")
@@ -1085,7 +1151,7 @@ fn handle_frame(shared: &Shared, frame: Value) -> Vec<AgentEvent> {
         },
 
         (Some("session/update"), None) => {
-            if shared.replaying.load(Ordering::SeqCst) {
+            if shared.replaying.load(Ordering::SeqCst) || shared.cancelling.load(Ordering::SeqCst) {
                 return Vec::new();
             }
             let update = frame
@@ -1240,15 +1306,14 @@ fn merge_tool(shared: &Shared, frame: &Value) -> Value {
         for (key, value) in fields {
             // `rawInput` is merged too: opencode's first frame has only `cwd`
             // in it, the next adds `command`.
-            if key == "rawInput" {
-                if let (Some(Value::Object(old)), Value::Object(new)) =
+            if key == "rawInput"
+                && let (Some(Value::Object(old)), Value::Object(new)) =
                     (state.frame.get_mut("rawInput"), value)
-                {
-                    for (k, v) in new {
-                        old.insert(k.clone(), v.clone());
-                    }
-                    continue;
+            {
+                for (k, v) in new {
+                    old.insert(k.clone(), v.clone());
                 }
+                continue;
             }
             state.frame.insert(key.clone(), value.clone());
         }
@@ -1346,6 +1411,10 @@ impl Agent for AcpSession {
         self.shared.busy.load(Ordering::SeqCst)
     }
 
+    fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::SeqCst)
+    }
+
     fn has_active_tools(&self) -> bool {
         self.shared.has_active_tools()
     }
@@ -1357,11 +1426,13 @@ impl Agent for AcpSession {
         self.shared.denied.store(false, Ordering::SeqCst);
         self.shared.tools.lock().unwrap().clear();
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
-        self.shared
-            .waiting
-            .lock()
-            .unwrap()
-            .insert(id, Waiting::Prompt { silenced: false });
+        self.shared.waiting.lock().unwrap().insert(
+            id,
+            Waiting::Prompt {
+                silenced: false,
+                done: Vec::new(),
+            },
+        );
         let sent = self.shared.send(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1475,6 +1546,8 @@ impl Agent for AcpSession {
         if !was_busy && questions.is_empty() && !had_active_tools {
             return Ok(());
         }
+        self.shared.cancelling.store(true, Ordering::SeqCst);
+        let _cancelling = FlagGuard(&self.shared.cancelling);
         for question in questions {
             let _ = self.shared.send(json!({
                 "jsonrpc": "2.0",
@@ -1482,15 +1555,37 @@ impl Agent for AcpSession {
                 "result": {"outcome": {"outcome": "cancelled"}},
             }));
         }
-        // The turn's own reply still comes, `stopReason: "cancelled"`, and by
-        // then the core has moved on — possibly into the next turn.
+        // The turn's own reply still comes, `stopReason: "cancelled"`, and the
+        // agent will reject a follow-up `session/prompt` until it has finished
+        // winding that turn down. Mark it silenced and wait briefly for its
+        // reply so an immediate "Interrupt & send now" does not race it.
+        let mut wait_done = Vec::new();
         for waiting in self.shared.waiting.lock().unwrap().values_mut() {
-            if let Waiting::Prompt { silenced } = waiting {
+            if let Waiting::Prompt { silenced, done } = waiting {
                 *silenced = true;
+                let (tx, rx) = oneshot::channel();
+                done.push(tx);
+                wait_done.push(rx);
             }
         }
         self.shared
-            .notify("session/cancel", json!({"sessionId": self.session_id}))
+            .notify("session/cancel", json!({"sessionId": self.session_id}))?;
+        if !wait_done.is_empty() {
+            let drain = async {
+                for rx in wait_done {
+                    let _ = rx.await;
+                }
+            };
+            if tokio::time::timeout(CANCEL_TIMEOUT, drain).await.is_err() {
+                tracing::warn!(
+                    target: "omatether::acp",
+                    agent = self.profile.name(),
+                    "session/cancel did not finish within {}s",
+                    CANCEL_TIMEOUT.as_secs()
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn shutdown(&mut self) -> Result<()> {
@@ -1895,9 +1990,7 @@ pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>
     let mut command = crate::platform::tokio_command(program);
     command
         .args(args)
-        .current_dir(
-            crate::platform::home_dir().unwrap_or_else(std::env::temp_dir),
-        )
+        .current_dir(crate::platform::home_dir().unwrap_or_else(std::env::temp_dir))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1909,7 +2002,7 @@ pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>
         .spawn()
         .with_context(|| format!("spawning `{program}` — is it on PATH?"))?;
     let mut stdin = child.stdin.take().expect("stdin was piped");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout was piped")).lines();
+    let mut lines = crate::lines::Lines::new(child.stdout.take().expect("stdout was piped"));
 
     let exchange = async {
         let mut next = 0u64;
@@ -1970,7 +2063,7 @@ pub async fn list_sessions(agent: &str, timeout: Duration) -> Result<Vec<Listed>
 /// the agent writes first.
 async fn exchange_one(
     stdin: &mut tokio::process::ChildStdin,
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    lines: &mut crate::lines::Lines<tokio::process::ChildStdout>,
     id: u64,
     frame: &Value,
 ) -> Result<Value> {
@@ -2027,6 +2120,48 @@ fn parse_session_list(result: &Value) -> Vec<Listed> {
 mod tests {
     use super::*;
 
+    fn idle_shared(out: Option<mpsc::UnboundedSender<String>>) -> Shared {
+        Shared {
+            agent: "test",
+            out: Mutex::new(out),
+            next_id: AtomicU64::new(1),
+            waiting: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
+            busy: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            cancelling: AtomicBool::new(false),
+            tools: Mutex::new(HashMap::new()),
+            stderr: Mutex::new(VecDeque::new()),
+            replaying: AtomicBool::new(false),
+            denied: AtomicBool::new(false),
+            thinking: AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_went_out_leaves_no_reply_slot() {
+        let shared = idle_shared(None);
+        let sent = shared
+            .request("initialize", json!({}), Duration::from_secs(1))
+            .await;
+        assert!(sent.is_err());
+        assert!(shared.waiting.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_request_leaves_no_reply_slot() {
+        let (out, _rx) = mpsc::unbounded_channel();
+        let shared = idle_shared(Some(out));
+        let asked = shared.request("initialize", json!({}), Duration::from_secs(60));
+        // The caller gives up before any answer: the future is dropped.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), asked)
+                .await
+                .is_err()
+        );
+        assert!(shared.waiting.lock().unwrap().is_empty());
+    }
+
     fn shared() -> (Arc<Shared>, mpsc::UnboundedReceiver<String>) {
         let (out, rx) = mpsc::unbounded_channel();
         (
@@ -2037,6 +2172,8 @@ mod tests {
                 waiting: Mutex::new(HashMap::new()),
                 questions: Mutex::new(HashMap::new()),
                 busy: AtomicBool::new(false),
+                alive: AtomicBool::new(true),
+                cancelling: AtomicBool::new(false),
                 tools: Mutex::new(HashMap::new()),
                 stderr: Mutex::new(VecDeque::new()),
                 replaying: AtomicBool::new(false),
@@ -2164,12 +2301,14 @@ mod tests {
                     {"optionId": "reject", "kind": "reject_once", "name": "Reject"}]}}),
         );
         let request_id = match &events[..] {
-            [AgentEvent::PermissionRequest {
-                request_id,
-                tool,
-                input,
-                ..
-            }] => {
+            [
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    ..
+                },
+            ] => {
                 assert_eq!(tool, "Bash");
                 assert_eq!(input["command"], "ls");
                 request_id.clone()
@@ -2191,10 +2330,13 @@ mod tests {
     fn the_prompt_reply_ends_the_turn_and_a_cancelled_one_ends_nothing() {
         let (s, _rx) = shared();
         s.busy.store(true, Ordering::SeqCst);
-        s.waiting
-            .lock()
-            .unwrap()
-            .insert(3, Waiting::Prompt { silenced: false });
+        s.waiting.lock().unwrap().insert(
+            3,
+            Waiting::Prompt {
+                silenced: false,
+                done: Vec::new(),
+            },
+        );
         let events = handle_frame(
             &s,
             json!({"jsonrpc": "2.0", "id": 3,
@@ -2206,10 +2348,13 @@ mod tests {
         ));
         assert!(!s.busy.load(Ordering::SeqCst));
 
-        s.waiting
-            .lock()
-            .unwrap()
-            .insert(4, Waiting::Prompt { silenced: true });
+        s.waiting.lock().unwrap().insert(
+            4,
+            Waiting::Prompt {
+                silenced: true,
+                done: Vec::new(),
+            },
+        );
         let events = handle_frame(
             &s,
             json!({"jsonrpc": "2.0", "id": 4,
@@ -2578,7 +2723,8 @@ Available models:
         } else {
             "python"
         };
-        let mut child = crate::platform::tokio_command(python)
+        let mut command = crate::platform::tokio_command(python);
+        command
             .arg("-u")
             .arg("-c")
             .arg(
@@ -2599,9 +2745,8 @@ with open(marker, "a") as f:
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        let (mut child, job) = crate::platform::spawn_tree(&mut command).unwrap();
 
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -2614,6 +2759,8 @@ with open(marker, "a") as f:
             waiting: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             busy: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            cancelling: AtomicBool::new(false),
             tools: Mutex::new(HashMap::new()),
             stderr: Mutex::new(VecDeque::new()),
             replaying: AtomicBool::new(false),
@@ -2633,7 +2780,6 @@ with open(marker, "a") as f:
         });
         tokio::spawn(read_frames(stdout, shared.clone(), tx));
 
-        let job = crate::platform::ProcessJob::attach(&child);
         let mut session = AcpSession {
             profile: Profile::Agy,
             shared,
@@ -2718,16 +2864,213 @@ with open(marker, "a") as f:
         assert!(parse_session_list(&json!({})).is_empty());
     }
 
-    /// `cargo test -- --ignored live_list_sessions --nocapture`
+    #[test]
+    fn silenced_prompt_reply_does_not_clobber_newer_turn_state() {
+        let (s, _rx) = shared();
+        let (done_tx, mut done_rx) = oneshot::channel();
+        s.waiting.lock().unwrap().insert(
+            4,
+            Waiting::Prompt {
+                silenced: true,
+                done: vec![done_tx],
+            },
+        );
+        // Simulate a newer turn already in flight with an active tool and open
+        // permission question.
+        s.busy.store(true, Ordering::SeqCst);
+        s.questions.lock().unwrap().insert(
+            "acp-9".into(),
+            Question {
+                rpc_id: json!(9),
+                options: Vec::new(),
+            },
+        );
+        s.tools
+            .lock()
+            .unwrap()
+            .insert("t1".into(), ToolState::default());
+
+        let events = handle_frame(
+            &s,
+            json!({"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "cancelled"}}),
+        );
+        assert!(events.is_empty());
+        assert!(done_rx.try_recv().is_ok(), "cancel waiter must be notified");
+        assert!(s.busy.load(Ordering::SeqCst), "newer turn must stay busy");
+        assert!(
+            s.questions.lock().unwrap().contains_key("acp-9"),
+            "newer turn's open question must not be cleared"
+        );
+        assert!(
+            s.has_active_tools(),
+            "newer turn's active tools must not be cleared"
+        );
+    }
+
+    #[test]
+    fn permission_and_updates_during_cancel_are_suppressed() {
+        let (s, mut rx) = shared();
+        s.cancelling.store(true, Ordering::SeqCst);
+
+        let update_events = handle_frame(
+            &s,
+            update(json!({"sessionUpdate": "agent_message_chunk",
+                          "content": {"type": "text", "text": "dying turn"}})),
+        );
+        assert!(update_events.is_empty());
+
+        let perm_events = handle_frame(
+            &s,
+            json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission",
+                   "params": {"toolCall": {"toolCallId": "c1", "title": "Bash"},
+                              "options": [{"optionId": "allow", "kind": "allow_once"}]}}),
+        );
+        assert!(perm_events.is_empty());
+        assert!(s.questions.lock().unwrap().is_empty());
+        let reply: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["id"], 77);
+        assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+    }
+
     #[tokio::test]
-    #[ignore]
-    async fn live_list_sessions() {
-        for agent in ["opencode", "copilot", "grok", "agy"] {
-            let listed = list_sessions(agent, Duration::from_secs(20)).await;
-            match listed {
-                Ok(l) => println!("{agent}: {} sessions, first {:?}", l.len(), l.first()),
-                Err(e) => println!("{agent}: {e:#}"),
+    async fn cancel_waits_for_prompt_reply_so_next_prompt_does_not_race() {
+        // Mimic opencode / agy: reject a second `session/prompt` if it arrives
+        // before `session/cancel` finishes winding down the first one.
+        let python = if cfg!(unix) { "python3" } else { "python" };
+        let mut command = crate::platform::tokio_command(python);
+        command
+            .arg("-u")
+            .arg("-c")
+            .arg(
+                r#"
+import json, sys, time
+
+active_id = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "session/prompt":
+        if active_id is not None:
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {"code": -32603, "message": "Internal error", "data": "Session already has an active ACP prompt"},
+            }), flush=True)
+            continue
+        text = msg["params"]["prompt"][0]["text"]
+        if text == "first":
+            active_id = msg["id"]
+        else:
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "ses_race", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "second answer"},
+                }},
+            }), flush=True)
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"stopReason": "end_turn"},
+            }), flush=True)
+    elif method == "session/cancel" and active_id is not None:
+        time.sleep(0.05)
+        # Trailing update from the dying turn — must be suppressed.
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "ses_race", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "stale from first"},
+            }},
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": active_id,
+            "result": {"stopReason": "cancelled"},
+        }), flush=True)
+        active_id = None
+"#,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let (mut child, job) = crate::platform::spawn_tree(&mut command).unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel(32);
+        let shared = Arc::new(Shared {
+            agent: "opencode",
+            out: Mutex::new(Some(out_tx)),
+            next_id: AtomicU64::new(1),
+            waiting: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
+            busy: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            cancelling: AtomicBool::new(false),
+            tools: Mutex::new(HashMap::new()),
+            stderr: Mutex::new(VecDeque::new()),
+            replaying: AtomicBool::new(false),
+            denied: AtomicBool::new(false),
+            thinking: AtomicBool::new(false),
+        });
+        tokio::spawn(async move {
+            while let Some(line) = out_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                    || stdin.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            stdin.shutdown().await.ok();
+        });
+        tokio::spawn(read_frames(stdout, shared.clone(), tx));
+
+        let mut session = AcpSession {
+            profile: Profile::Opencode,
+            shared,
+            session_id: "ses_race".into(),
+            child,
+            _job: job,
+            can_close: false,
+            models: Vec::new(),
+            model_switch: ModelSwitch::None,
+            default_model: None,
+            current_model: None,
+            effort_config_id: None,
+            efforts: Vec::new(),
+            default_effort: None,
+            current_effort: None,
+        };
+
+        assert!(session.is_alive());
+        session.prompt("first").await.unwrap();
+        session.cancel().await.unwrap();
+        // Immediately follow with the second prompt — must succeed without
+        // racing the cancelled first prompt.
+        session.prompt("second").await.unwrap();
+
+        let mut texts = Vec::new();
+        let mut ended_ok = None;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                AgentEvent::TextDelta { text } => texts.push(text),
+                AgentEvent::TurnEnd { ok, detail } => {
+                    ended_ok = Some((ok, detail));
+                    break;
+                }
+                _ => {}
             }
         }
+        assert_eq!(texts, vec!["second answer"]);
+        assert_eq!(ended_ok, Some((true, None)));
+
+        session.shutdown().await.unwrap();
+        assert!(!session.is_alive());
     }
 }

@@ -11,13 +11,13 @@ pub mod wire;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -176,6 +176,8 @@ pub struct ClaudeSession {
     session_id: String,
     /// Shared with the reader task, which clears it when a turn ends.
     busy: Arc<AtomicBool>,
+    /// Shared with the reader task, which clears it when stdout closes.
+    alive: Arc<AtomicBool>,
     /// Interrupted turns whose trailing `result` frame has not arrived yet,
     /// so a `cancel()` followed immediately by a new `prompt()` does not let
     /// the cancelled turn's `TurnEnd` cut off the new turn.
@@ -243,10 +245,8 @@ impl ClaudeSession {
         }
         command.envs(config.env.iter().map(|(k, v)| (k, v)));
 
-        let mut child = command
-            .spawn()
+        let (mut child, job) = crate::platform::spawn_tree(&mut command)
             .context("failed to spawn `claude` — is it on PATH?")?;
-        let job = crate::platform::ProcessJob::attach(&child);
 
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
@@ -254,6 +254,7 @@ impl ClaudeSession {
 
         let (tx, rx) = mpsc::channel(EVENT_BUFFER);
         let busy = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let silenced_ends = Arc::new(AtomicUsize::new(0));
         let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let replies: RepliesMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -265,13 +266,16 @@ impl ClaudeSession {
 
         tokio::spawn(read_events(
             stdout,
-            tx.clone(),
-            busy.clone(),
-            silenced_ends.clone(),
-            pending.clone(),
-            replies.clone(),
-            internal_turn.clone(),
-            config.raw,
+            ReaderState {
+                tx: tx.clone(),
+                busy: busy.clone(),
+                alive: alive.clone(),
+                silenced_ends: silenced_ends.clone(),
+                pending: pending.clone(),
+                replies: replies.clone(),
+                internal_turn: internal_turn.clone(),
+                raw: config.raw,
+            },
             Some(Handshake {
                 reply: handshake_tx,
             }),
@@ -288,6 +292,7 @@ impl ClaudeSession {
             stdin,
             session_id: session_id.to_string(),
             busy,
+            alive,
             silenced_ends,
             pending,
             replies,
@@ -377,11 +382,14 @@ impl ClaudeSession {
     async fn write_frame(&mut self, frame: &Value) -> Result<()> {
         let mut line = serde_json::to_vec(frame)?;
         line.push(b'\n');
-        self.stdin
-            .write_all(&line)
-            .await
-            .context("agent stdin closed")?;
-        self.stdin.flush().await?;
+        if let Err(e) = self.stdin.write_all(&line).await {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(e).context("agent stdin closed");
+        }
+        if let Err(e) = self.stdin.flush().await {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -443,12 +451,12 @@ impl ClaudeSession {
     }
 
     fn active_model_choice(&self) -> Option<&ModelChoice> {
-        if let Some(current) = self.current_model.as_deref() {
-            if let Some(choice) = self.models.iter().find(|m| {
+        if let Some(current) = self.current_model.as_deref()
+            && let Some(choice) = self.models.iter().find(|m| {
                 m.resolved.as_deref() == Some(current) || m.value.eq_ignore_ascii_case(current)
-            }) {
-                return Some(choice);
-            }
+            })
+        {
+            return Some(choice);
         }
         self.models.iter().find(|m| m.value == "default")
     }
@@ -456,7 +464,9 @@ impl ClaudeSession {
     fn active_model_supports_effort(&self) -> bool {
         match self.active_model_choice() {
             Some(choice) => {
-                choice.supports_effort.unwrap_or(!choice.supported_effort_levels.is_empty())
+                choice
+                    .supports_effort
+                    .unwrap_or(!choice.supported_effort_levels.is_empty())
                     || (choice.supports_effort.is_none()
                         && self.models.iter().all(|m| m.supports_effort.is_none()))
             }
@@ -527,9 +537,12 @@ impl Agent for ClaudeSession {
         true
     }
 
-
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     async fn prompt(&mut self, text: &str) -> Result<()> {
@@ -619,10 +632,7 @@ impl Agent for ClaudeSession {
             None => (None, "/effort auto".to_string()),
             Some(level) => {
                 if !self.active_model_supports_effort() {
-                    let model = self
-                        .current_model
-                        .as_deref()
-                        .unwrap_or("the active model");
+                    let model = self.current_model.as_deref().unwrap_or("the active model");
                     bail!("claude model {model} does not support effort levels");
                 }
                 let supported = self.efforts();
@@ -692,18 +702,34 @@ impl Agent for ClaudeSession {
     }
 }
 
-async fn read_events(
-    stdout: tokio::process::ChildStdout,
+/// What the stdout reader shares with its [`ClaudeSession`].
+struct ReaderState {
     tx: mpsc::Sender<AgentEvent>,
     busy: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     silenced_ends: Arc<AtomicUsize>,
     pending: PendingMap,
     replies: RepliesMap,
     internal_turn: InternalTurnSlot,
     raw: bool,
+}
+
+async fn read_events(
+    stdout: tokio::process::ChildStdout,
+    state: ReaderState,
     mut handshake: Option<Handshake>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let ReaderState {
+        tx,
+        busy,
+        alive,
+        silenced_ends,
+        pending,
+        replies,
+        internal_turn,
+        raw,
+    } = state;
+    let mut lines = crate::lines::Lines::new(stdout);
     let mut ended = false;
     let mut exit_reason = "agent exited".to_string();
 
@@ -809,13 +835,13 @@ async fn read_events(
                 busy.store(false, Ordering::SeqCst);
                 ended = true;
             }
-            if let AgentEvent::PermissionRequest { request_id, .. } = &event {
-                if let Some(kind) = wire::permission_kind(&frame) {
-                    pending
-                        .lock()
-                        .expect("pending map poisoned")
-                        .insert(request_id.clone(), kind);
-                }
+            if let AgentEvent::PermissionRequest { request_id, .. } = &event
+                && let Some(kind) = wire::permission_kind(&frame)
+            {
+                pending
+                    .lock()
+                    .expect("pending map poisoned")
+                    .insert(request_id.clone(), kind);
             }
             if tx.send(event).await.is_err() {
                 return;
@@ -823,10 +849,9 @@ async fn read_events(
         }
     }
 
+    alive.store(false, Ordering::SeqCst);
     busy.store(false, Ordering::SeqCst);
-    *internal_turn
-        .lock()
-        .expect("internal_turn lock poisoned") = None;
+    *internal_turn.lock().expect("internal_turn lock poisoned") = None;
 
     // The process is long-lived across turns, so its stdout closing mid-turn
     // is a crash, not a normal end — say so as a failed turn rather than a
@@ -1026,7 +1051,7 @@ fn handshake_outcome(frame: &Value, request_id: &str) -> Option<Result<(), Strin
 }
 
 async fn log_stderr(stderr: tokio::process::ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::claude", "{line}");
     }

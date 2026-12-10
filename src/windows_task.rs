@@ -19,9 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
-use crate::setup::{same_file, Prompter, SETTLE};
+use crate::setup::{Prompter, SETTLE, same_file};
 
 /// The scheduled task's name in Windows Task Scheduler.
 pub const TASK_NAME: &str = "Omatether";
@@ -147,7 +147,10 @@ pub async fn install(prompter: &mut Prompter) -> Result<()> {
     if let Some(xml) = &existing_xml {
         match task_exe(xml) {
             Some(existing_exe) if same_file(&existing_exe, &exe) => {
-                println!("  ✓ task {TASK_NAME} already runs {}", existing_exe.display());
+                println!(
+                    "  ✓ task {TASK_NAME} already runs {}",
+                    existing_exe.display()
+                );
                 need_register = false;
             }
             Some(existing_exe) => {

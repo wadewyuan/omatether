@@ -34,16 +34,16 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 
 use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::AgentEvent;
@@ -53,9 +53,8 @@ const EVENT_BUFFER: usize = 256;
 /// Valid `--thinking` values accepted by Pi (`pi --help`). Pi only logs a
 /// stderr warning on unknown levels rather than exiting non-zero, so we check
 /// against this list up front.
-pub const VALID_THINKING_LEVELS: &[&str] = &[
-    "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
+pub const VALID_THINKING_LEVELS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 pub fn validate_thinking_level(level: &str) -> Result<String> {
     let trimmed = level.trim();
@@ -140,7 +139,6 @@ impl Agent for PiSession {
         false
     }
 
-
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
     }
@@ -186,15 +184,14 @@ impl Agent for PiSession {
 
         // Leave the busy flag honest if the spawn fails — same lesson as the
         // Codex adapter: nothing else clears it when there is no reader task.
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let (mut child, job) = match crate::platform::spawn_tree(&mut command) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 self.busy.store(false, Ordering::SeqCst);
                 return Err(e).context("spawning `pi` — is it on PATH?");
             }
         };
 
-        let job = crate::platform::ProcessJob::attach(&child);
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         *self.child.lock().await = Some((child, job));
@@ -268,7 +265,7 @@ async fn read_events(
     child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
     announce_ready: bool,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     let mut ended = false;
     let mut reported_model: Option<String> = None;
 
@@ -303,33 +300,32 @@ async fn read_events(
 
         // Capture the session id before normalizing, so the core can persist it
         // and resume this conversation after a restart.
-        if frame.get("type").and_then(Value::as_str) == Some("session") {
-            if let Some(id) = frame.get("id").and_then(Value::as_str) {
-                *session_id.lock().await = Some(id.to_string());
-            }
+        if frame.get("type").and_then(Value::as_str) == Some("session")
+            && let Some(id) = frame.get("id").and_then(Value::as_str)
+        {
+            *session_id.lock().await = Some(id.to_string());
         }
 
         // Pi's `session` frame carries no model, while its assistant
         // `message_start` / `message_end` frames carry `provider` and `model`.
         // Report it once per turn (or if it changes) so `/model` and `/status`
         // know what actually ran.
-        if let Some(model) = assistant_message_model(&frame) {
-            if reported_model.as_deref() != Some(model.as_str()) {
-                if let Some(id) = session_id.lock().await.clone() {
-                    reported_model = Some(model.clone());
-                    if tx
-                        .send(AgentEvent::Ready {
-                            session_id: id,
-                            model: Some(model),
-                            cwd: None,
-                            tools: Vec::new(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
+        if let Some(model) = assistant_message_model(&frame)
+            && reported_model.as_deref() != Some(model.as_str())
+            && let Some(id) = session_id.lock().await.clone()
+        {
+            reported_model = Some(model.clone());
+            if tx
+                .send(AgentEvent::Ready {
+                    session_id: id,
+                    model: Some(model),
+                    cwd: None,
+                    tools: Vec::new(),
+                })
+                .await
+                .is_err()
+            {
+                return;
             }
         }
 
@@ -359,7 +355,13 @@ async fn read_events(
             .await;
     }
 
-    *child.lock().await = None;
+    if let Some((_child, job)) = child.lock().await.take() {
+        // A turn that finished leaves what it started in the background
+        // alone; one that died takes its tree with it when `job` drops.
+        if ended {
+            job.release();
+        }
+    }
     busy.store(false, Ordering::SeqCst);
 }
 
@@ -588,7 +590,9 @@ pub async fn probe_defaults(
     .await
     {
         return ActiveDefaults {
-            model: catalog.current.or_else(|| requested_model.map(String::from)),
+            model: catalog
+                .current
+                .or_else(|| requested_model.map(String::from)),
             effort: catalog
                 .current_effort
                 .or_else(|| requested_effort.map(String::from))
@@ -797,7 +801,7 @@ fn tool_input(part: &Value) -> Value {
 }
 
 async fn log_stderr(stderr: tokio::process::ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         tracing::info!(target: "omatether::pi", "{line}");
     }
@@ -821,9 +825,11 @@ mod tests {
             "cwd": "/tmp/pi-probe"
         });
         match normalize(&frame, true).as_slice() {
-            [AgentEvent::Ready {
-                session_id, cwd, ..
-            }] => {
+            [
+                AgentEvent::Ready {
+                    session_id, cwd, ..
+                },
+            ] => {
                 assert_eq!(session_id, "01a074d0-4a3a-7dc5-958a-f6c240d26081");
                 assert_eq!(cwd.as_deref(), Some("/tmp/pi-probe"));
             }

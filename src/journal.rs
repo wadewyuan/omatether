@@ -155,33 +155,13 @@ fn quote(text: &str) -> String {
         .join("\n")
 }
 
-/// `2026-11-30 14:02 UTC`, with no time crate. Days-to-civil is Howard
-/// Hinnant's algorithm.
+/// `2026-11-30 14:02 UTC`.
 pub fn utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    utc(secs)
+    utc(jiff::Timestamp::now())
 }
 
-fn utc(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        rem / 3600,
-        rem % 3600 / 60
-    )
+fn utc(at: jiff::Timestamp) -> String {
+    at.strftime("%Y-%m-%d %H:%M UTC").to_string()
 }
 
 /// The file the next agent is pointed at, written into the thread's inbox so it
@@ -263,17 +243,21 @@ mod tests {
         let slice = journal.since(&key(), mark, HANDOFF_BUDGET).unwrap();
         assert!(!slice.text.contains("first"));
         assert!(slice.text.contains("second"));
-        assert!(journal
-            .since(&key(), journal.len(&key()), HANDOFF_BUDGET)
-            .is_none());
+        assert!(
+            journal
+                .since(&key(), journal.len(&key()), HANDOFF_BUDGET)
+                .is_none()
+        );
         // Reset since the mark was taken: the whole journal, not nothing.
         journal.reset(&key());
         journal.request(&key(), "pi", "third");
-        assert!(journal
-            .since(&key(), 10_000, HANDOFF_BUDGET)
-            .unwrap()
-            .text
-            .contains("third"));
+        assert!(
+            journal
+                .since(&key(), 10_000, HANDOFF_BUDGET)
+                .unwrap()
+                .text
+                .contains("third")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -319,9 +303,18 @@ mod tests {
 
     #[test]
     fn utc_is_formatted_without_a_time_crate() {
-        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(
+            utc(jiff::Timestamp::from_second(0).unwrap()),
+            "1970-01-01 00:00 UTC"
+        );
         // 2026-11-30 14:02:09 UTC
-        assert_eq!(utc(1_796_047_329), "2026-11-30 14:02 UTC");
-        assert_eq!(utc(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(
+            utc(jiff::Timestamp::from_second(1_796_047_329).unwrap()),
+            "2026-11-30 14:02 UTC"
+        );
+        assert_eq!(
+            utc(jiff::Timestamp::from_second(951_782_400).unwrap()),
+            "2000-02-29 00:00 UTC"
+        );
     }
 }

@@ -12,10 +12,10 @@
 
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
-use super::weixin::{get, post, DEFAULT_BASE_URL};
+use super::weixin::{DEFAULT_BASE_URL, get, post};
 
 /// `bot_type` Tencent's channel asks for.
 const BOT_TYPE: &str = "3";

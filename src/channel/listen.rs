@@ -51,37 +51,75 @@ mod imp {
     fn accept_raw(
         listener: &std::net::TcpListener,
     ) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
-        // SAFETY: null address and length are allowed and ask for no address.
-        let fd = unsafe {
-            libc::accept(
-                listener.as_raw_fd(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if fd < 0 {
-            // WouldBlock passes through here and `try_io` reads it as not ready.
-            return Err(io::Error::last_os_error());
-        }
+        let fd = accept_cloexec_nonblocking(listener.as_raw_fd())?;
         // SAFETY: `accept` just returned this descriptor, and nothing else owns it.
         let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        set_cloexec(fd)?;
-        // BSDs inherit O_NONBLOCK from the listener and Linux does not; setting
-        // it is right on both.
-        stream.set_nonblocking(true)?;
         let peer = stream.peer_addr().map_err(|e| {
             io::Error::new(e.kind(), format!("accepted, but getpeername failed: {e}"))
         })?;
         Ok((tokio::net::TcpStream::from_std(stream)?, peer))
     }
 
-    fn set_cloexec(fd: libc::c_int) -> io::Result<()> {
-        // SAFETY: plain fcntl on a descriptor this function's caller owns.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+    /// `accept4` with both flags set atomically. Setting CLOEXEC afterwards
+    /// leaves a window in which an agent spawned on another thread inherits
+    /// the socket — and an agent lives far longer than a connection.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    fn accept_cloexec_nonblocking(listener: libc::c_int) -> io::Result<libc::c_int> {
+        // SAFETY: null address and length are allowed and ask for no address.
+        let fd = unsafe {
+            libc::accept4(
+                listener,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            // WouldBlock passes through here and `try_io` reads it as not ready.
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(fd)
+    }
+
+    /// macOS has no `accept4`, so the flags are set right after. The window
+    /// is still there; std's own `accept` has the same one on this platform.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    fn accept_cloexec_nonblocking(listener: libc::c_int) -> io::Result<libc::c_int> {
+        // SAFETY: null address and length are allowed and ask for no address.
+        let fd = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let set = |get: libc::c_int, set: libc::c_int, flag: libc::c_int| {
+            // SAFETY: plain fcntl on the descriptor `accept` just returned.
+            let flags = unsafe { libc::fcntl(fd, get) };
+            flags >= 0 && unsafe { libc::fcntl(fd, set, flags | flag) } >= 0
+        };
+        // BSDs inherit O_NONBLOCK from the listener and Linux does not;
+        // setting it is right everywhere.
+        if !set(libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC)
+            || !set(libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK)
+        {
+            let e = io::Error::last_os_error();
+            // SAFETY: closing the descriptor nobody else has seen yet.
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        Ok(fd)
     }
 }
 
@@ -160,8 +198,13 @@ mod tests {
             {
                 use std::os::fd::AsRawFd as _;
                 // CLOEXEC, so an agent spawned later does not inherit the socket.
+                // SAFETY: plain fcntl on a descriptor the stream owns.
                 let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
                 assert_ne!(flags & libc::FD_CLOEXEC, 0);
+                // Non-blocking, which tokio assumes and does not check.
+                // SAFETY: as above.
+                let status = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+                assert_ne!(status & libc::O_NONBLOCK, 0);
             }
             drop(client.await.unwrap());
         }

@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::agent::{self, on_path};
@@ -305,11 +305,6 @@ async fn photon(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
     Ok(())
 }
 
-// ---- web -----------------------------------------------------------------
-
-/// The chat page served from this machine. Nothing to validate live: no
-/// credential is involved, and a device is paired afterwards with
-/// `omatether web pair`, once the service is up to serve the page.
 // ---- WeChat ------------------------------------------------------------
 
 /// Optional, and asked rather than offered by default: it binds a bot to the
@@ -322,7 +317,10 @@ async fn weixin(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
         return Ok(());
     }
     if !prompter
-        .confirm("  Connect WeChat? You scan a code in WeChat on your phone.", false)
+        .confirm(
+            "  Connect WeChat? You scan a code in WeChat on your phone.",
+            false,
+        )
         .await?
     {
         println!("  (skipping WeChat)\n");
@@ -443,6 +441,11 @@ async fn weixin_login(
     bail!("nobody scanned the code in time; run `omatether weixin-setup` again")
 }
 
+// ---- web -----------------------------------------------------------------
+
+/// The chat page served from this machine. Nothing to validate live: no
+/// credential is involved, and a device is paired afterwards with
+/// `omatether web pair`, once the service is up to serve the page.
 async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
     println!("Web page served from this machine (optional):");
 
@@ -462,7 +465,7 @@ async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
 
     // Without Tailscale the tailnet half binds nothing, so the LAN is the
     // only way in and the default flips to match.
-    let tailscale = crate::channel::mcp::tailscale_installed();
+    let tailscale = crate::channel::tailnet::tailscale_installed();
     if !tailscale {
         println!("  · no Tailscale here, so only the LAN can reach the page");
     }
@@ -873,15 +876,13 @@ pub(crate) fn insert_path_dir(path: &str, dir: &str) -> Option<String> {
         return None;
     }
     let mut dirs: Vec<&str> = path.split(':').collect();
-    let at = if let Some(i) = dirs.iter().position(|entry| entry.ends_with("mise/shims")) {
-        i + 1
-    } else if let Some(i) = dirs
-        .iter()
-        .position(|entry| entry.trim_end_matches('/').ends_with("/.local/bin"))
-    {
-        i
-    } else {
-        0
+    // After mise's shims, else before ~/.local/bin, else first.
+    let at = match dirs.iter().position(|entry| entry.ends_with("mise/shims")) {
+        Some(i) => i + 1,
+        None => dirs
+            .iter()
+            .position(|entry| entry.trim_end_matches('/').ends_with("/.local/bin"))
+            .unwrap_or_default(),
     };
     dirs.insert(at, dir);
     Some(dirs.join(":"))

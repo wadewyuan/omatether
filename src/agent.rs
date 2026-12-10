@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
@@ -101,6 +101,15 @@ pub trait Agent: Send {
 
     /// True while a turn is in flight.
     fn is_busy(&self) -> bool;
+
+    /// True while the underlying session can still accept prompts.
+    ///
+    /// Long-lived adapters (`claude`, ACP) return `false` once their child
+    /// process exits so the core drops the dead handle and respawns (resuming
+    /// the saved session) instead of treating every follow-up as a busy error.
+    fn is_alive(&self) -> bool {
+        true
+    }
 
     /// True while a tool call reported by the agent has not reached a terminal
     /// state (`completed`, `failed`, `cancelled`). Used so an unsolicited
@@ -396,9 +405,7 @@ pub async fn probe_defaults(
 
 #[cfg(test)]
 pub async fn list_models(agent: &str, cwd: &Path) -> Result<Vec<String>> {
-    probe_models(agent, cwd, None, None)
-        .await
-        .map(|c| c.models)
+    probe_models(agent, cwd, None, None).await.map(|c| c.models)
 }
 
 /// Start an agent, whichever backend drives it.
@@ -490,7 +497,6 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
             .await?;
             Ok((Box::new(session), events))
         }
-
     }
 }
 
@@ -523,7 +529,10 @@ mod tests {
             assert!(backend_for(name).is_none());
             assert!(!available(name));
             let why = unavailable_reason(name).unwrap();
-            assert!(why.contains("unknown agent") && why.contains("claude"), "{why}");
+            assert!(
+                why.contains("unknown agent") && why.contains("claude"),
+                "{why}"
+            );
         }
     }
 

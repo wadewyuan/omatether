@@ -502,12 +502,13 @@ fn harvest_lines(text: &str, open_at_start: bool, finished: bool) -> (String, Ve
             continue;
         }
 
-        if readable && !open {
-            if let Some(request) = file_marker(body) {
-                found.push(request);
-                glue = kept.ends_with('\n') && line.ends_with('\n');
-                continue;
-            }
+        if readable
+            && !open
+            && let Some(request) = file_marker(body)
+        {
+            found.push(request);
+            glue = kept.ends_with('\n') && line.ends_with('\n');
+            continue;
         }
 
         if glue && line.starts_with('\n') && kept.ends_with('\n') {

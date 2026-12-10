@@ -21,11 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 
 /// Who the push services can contact about this sender. Apple rejects a JWT
@@ -248,8 +248,8 @@ fn derive(
 
 /// `payload` as one `aes128gcm` record, encrypted to the browser's key.
 pub fn encrypt(ua_public: &[u8], auth: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
-    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
-    use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
+    use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
 
     if payload.len() > 3800 {
         bail!("a push payload is at most about 4 KB");
@@ -324,8 +324,8 @@ pub fn plain_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
-    use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
+    use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
 
     /// Decrypt as a browser would, with the receiving side's private key.
     fn decrypt(
@@ -371,6 +371,31 @@ mod tests {
             decrypt(receiver, &ua_public, &auth, &body),
             b"turn finished"
         );
+    }
+
+    /// RFC 8291 Appendix A: the worked example's keys give its CEK and
+    /// nonce. The round trip above decrypts with this same `derive`, so only
+    /// a known answer catches a mistake in it.
+    #[test]
+    fn key_derivation_matches_rfc_8291() {
+        use base64::Engine as _;
+        let b64 = |s: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(s)
+                .unwrap()
+        };
+        let ecdh = b64("kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs");
+        let auth = b64("BTBZMqHH6r4Tts7J_aSIgg");
+        let ua_public = b64(
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        );
+        let as_public = b64(
+            "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+        );
+        let salt = b64("DGv6ra1nlYgDCS1FRnbzlw");
+        let (cek, nonce) = derive(&ecdh, &auth, &ua_public, &as_public, &salt).unwrap();
+        assert_eq!(cek.as_slice(), b64("oIhVW04MRdy2XN9CiKLxTg").as_slice());
+        assert_eq!(nonce.as_slice(), b64("4h_95klXJ5E_qnoN").as_slice());
     }
 
     #[test]
@@ -425,22 +450,5 @@ mod tests {
             plain_text("<b>Done</b> — see <code>a &lt; b</code>\n• next"),
             "Done — see a < b • next"
         );
-    }
-}
-
-#[cfg(test)]
-mod interop {
-    /// Prints a payload encrypted to `OMT_UA_PUB` / `OMT_AUTH`, so an
-    /// independent implementation (Node's crypto) can decrypt it:
-    /// `OMT_UA_PUB=… OMT_AUTH=… cargo test -- --ignored push_interop --nocapture`
-    #[test]
-    #[ignore]
-    fn push_interop() {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let ua = b64.decode(std::env::var("OMT_UA_PUB").unwrap()).unwrap();
-        let auth = b64.decode(std::env::var("OMT_AUTH").unwrap()).unwrap();
-        let body = super::encrypt(&ua, &auth, b"hello from omatether").unwrap();
-        println!("BODY={}", b64.encode(body));
     }
 }

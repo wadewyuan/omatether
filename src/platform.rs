@@ -170,10 +170,7 @@ pub fn open_private_truncate(path: &Path) -> io::Result<File> {
 
 /// Create or append to a file, `0600` on Unix.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
-    private_open_options()
-        .append(true)
-        .create(true)
-        .open(path)
+    private_open_options().append(true).create(true).open(path)
 }
 
 // ---- executable lookup and spawning -----------------------------------------
@@ -320,26 +317,21 @@ fn resolve_windows_invocation(program: &str) -> (PathBuf, Vec<std::ffi::OsString
     if !is_batch {
         return (resolved, Vec::new());
     }
-    if let Ok(content) = std::fs::read_to_string(&resolved) {
-        if let Some(script) = parse_npm_cmd_shim(&resolved, &content) {
-            if script.is_file() {
-                let node = resolved
-                    .parent()
-                    .map(|d| d.join("node.exe"))
-                    .filter(|p| p.is_file())
-                    .or_else(|| find_on_path("node"))
-                    .unwrap_or_else(|| PathBuf::from("node.exe"));
-                return (node, vec![script.into_os_string()]);
-            }
-        }
+    if let Ok(content) = std::fs::read_to_string(&resolved)
+        && let Some(script) = parse_npm_cmd_shim(&resolved, &content)
+        && script.is_file()
+    {
+        let node = resolved
+            .parent()
+            .map(|d| d.join("node.exe"))
+            .filter(|p| p.is_file())
+            .or_else(|| find_on_path("node"))
+            .unwrap_or_else(|| PathBuf::from("node.exe"));
+        return (node, vec![script.into_os_string()]);
     }
     (
         PathBuf::from("cmd.exe"),
-        vec![
-            "/D".into(),
-            "/C".into(),
-            resolved.into_os_string(),
-        ],
+        vec!["/D".into(), "/C".into(), resolved.into_os_string()],
     )
 }
 
@@ -359,39 +351,77 @@ fn build_windows_std_command(program: &str) -> std::process::Command {
     cmd
 }
 
-// ---- Windows Job Object for child process trees -----------------------------
+// ---- child process trees -----------------------------------------------------
 
-/// Keeps a spawned child's process tree bound to this handle on Windows so
-/// dropping it (on `/stop`, timeout, or service shutdown) terminates the whole
-/// tree instead of only the outer process. No-op on Unix.
+/// Keeps a spawned agent's whole process tree bound to this handle, so
+/// dropping it (on `/stop`, `/new`, a closed task, or shutdown) ends the tree
+/// and not only the outer process: the shells, builds and servers an agent
+/// started go with it.
+///
+/// On Windows that is a Job Object with `KILL_ON_JOB_CLOSE`. On Unix the child
+/// leads a process group of its own (see [`spawn_tree`]) and the group is sent
+/// `SIGKILL` on drop. Before this, Unix only ever killed the outer process and
+/// everything an agent had started outlived it.
+///
+/// A turn that ended on its own calls [`ProcessJob::release`] instead, so
+/// anything the agent deliberately left running in the background keeps
+/// running, as it always has.
 pub struct ProcessJob {
     #[cfg(windows)]
     handle: usize,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+}
+
+/// Spawn `command` as the root of a tree that a [`ProcessJob`] can end as a
+/// whole. Every long-lived or per-turn agent process goes through here.
+pub fn spawn_tree(
+    command: &mut tokio::process::Command,
+) -> io::Result<(tokio::process::Child, ProcessJob)> {
+    // Its own group, so a signal to the group reaches every descendant that
+    // did not deliberately leave it, and nothing of ours.
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn()?;
+    let job = ProcessJob::attach(&child);
+    Ok((child, job))
 }
 
 impl ProcessJob {
-    /// Attach `child` to a fresh kill-on-close Job Object on Windows. Best
-    /// effort: if Windows refuses (e.g., nested job restriction on an older
-    /// host), returns an empty guard and `kill_on_drop` still acts as backstop.
-    pub fn attach(child: &tokio::process::Child) -> Self {
-        #[cfg(not(windows))]
+    /// Bind `child`'s tree to a fresh handle. Best effort: if the platform
+    /// refuses (an older Windows host's nested-job restriction, a child that
+    /// is already gone), returns an empty guard and `kill_on_drop` is still
+    /// the backstop for the outer process.
+    fn attach(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
         {
-            let _ = child;
-            Self {}
+            // `spawn_tree` made the child its group's leader, so the group id
+            // is its pid.
+            let pgid = child
+                .id()
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .filter(|&pid| pid > 0);
+            if let Some(pgid) = pgid {
+                live_groups().insert(pgid);
+            }
+            Self { pgid }
         }
 
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
             use windows_sys::Win32::System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
             };
 
             let Some(raw_child) = child.raw_handle() else {
                 return Self { handle: 0 };
             };
+            // SAFETY: plain Win32 calls on a job handle created here and a
+            // process handle the `Child` keeps open; `info` is a zeroed POD
+            // struct of the size passed.
             unsafe {
                 let job: HANDLE = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if job.is_null() {
@@ -414,13 +444,42 @@ impl ProcessJob {
                 }
             }
         }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    /// Let the tree go without ending it: the outer process finished on its
+    /// own, and what it left running in the background was left on purpose.
+    pub fn release(mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            live_groups().remove(&pgid);
+        }
+        #[cfg(windows)]
+        {
+            // Closing the handle would kill the job; leaking it keeps the
+            // tree alive until this process exits, which is the closest
+            // Windows has to "detached".
+            self.handle = 0;
+        }
     }
 }
 
-#[cfg(windows)]
 impl Drop for ProcessJob {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            live_groups().remove(&pgid);
+            kill_group(pgid);
+        }
+        #[cfg(windows)]
         if self.handle != 0 {
+            // SAFETY: the handle was returned by `CreateJobObjectW` and is
+            // closed exactly once, here.
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(
                     self.handle as windows_sys::Win32::Foundation::HANDLE,
@@ -430,10 +489,79 @@ impl Drop for ProcessJob {
     }
 }
 
+/// Process groups owned by a live [`ProcessJob`], for [`end_trees_on_signal`].
+#[cfg(unix)]
+fn live_groups() -> std::sync::MutexGuard<'static, std::collections::HashSet<libc::pid_t>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<libc::pid_t>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(Default::default)
+        .lock()
+        // A panic elsewhere while holding it leaves a set of integers that is
+        // still perfectly usable.
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: libc::pid_t) {
+    // SAFETY: `kill` takes plain integers. A negative pid addresses the group.
+    // ESRCH (the whole group already exited) is the common, harmless case.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// End every agent tree when this process is told to stop, then stop the
+/// way the signal would have stopped it.
+///
+/// Agents lead their own process groups ([`spawn_tree`]), so a terminal's
+/// Ctrl-C or a service manager's SIGTERM aimed at our group no longer reaches
+/// them, and a process killed by a signal runs no destructors. systemd ends
+/// the whole cgroup regardless; launchd, Task Scheduler-less shells and the
+/// repl do not. No-op off Unix, where the Job Objects die with the process.
+pub fn end_trees_on_signal() {
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let watch = |kind: SignalKind| {
+            signal(kind)
+                .map_err(|e| tracing::warn!("cannot watch for signal {kind:?}: {e}"))
+                .ok()
+        };
+        let (Some(mut term), Some(mut int), Some(mut hup)) = (
+            watch(SignalKind::terminate()),
+            watch(SignalKind::interrupt()),
+            watch(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        let kind = tokio::select! {
+            _ = term.recv() => SignalKind::terminate(),
+            _ = int.recv() => SignalKind::interrupt(),
+            _ = hup.recv() => SignalKind::hangup(),
+        };
+        let groups: Vec<_> = live_groups().drain().collect();
+        for pgid in &groups {
+            kill_group(*pgid);
+        }
+        if !groups.is_empty() {
+            tracing::info!("ended {} agent process tree(s) on {kind:?}", groups.len());
+        }
+        let signo = kind.as_raw_value();
+        // SAFETY: restoring the default disposition and raising the same
+        // signal, so the exit status is the one the sender expects (systemd
+        // treats a SIGTERM death as a clean stop, and an exit code 143 not).
+        unsafe {
+            libc::signal(signo, libc::SIG_DFL);
+            libc::raise(signo);
+        }
+    });
+}
+
 /// Detach from any attached console window when running `serve` in the
 /// background on Windows. No-op on Unix.
 pub fn detach_console() {
     #[cfg(windows)]
+    // SAFETY: no arguments, and nothing here holds a console handle.
     unsafe {
         windows_sys::Win32::System::Console::FreeConsole();
     }
@@ -442,6 +570,72 @@ pub fn detach_console() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Start `sh` with a background `sleep` of its own, and return the shell,
+    /// its job, and the sleep's pid.
+    #[cfg(unix)]
+    async fn shell_with_a_grandchild() -> (tokio::process::Child, ProcessJob, libc::pid_t) {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let (mut child, job) = spawn_tree(&mut command).unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        (child, job, line.trim().parse().unwrap())
+    }
+
+    /// Whether `pid` is still running (and not merely an unreaped zombie).
+    #[cfg(unix)]
+    async fn alive_after_a_moment(pid: libc::pid_t) -> bool {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with('Z'),
+            // No /proc (macOS): ask the kernel instead.
+            Err(_) if !std::path::Path::new("/proc/self").exists() => {
+                // SAFETY: signal 0 only checks that the pid exists.
+                unsafe { libc::kill(pid, 0) == 0 }
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_job_ends_what_the_agent_started() {
+        let (child, job, grandchild) = shell_with_a_grandchild().await;
+        assert!(live_groups().contains(&job.pgid.unwrap()));
+        drop(job);
+        drop(child);
+        assert!(
+            !alive_after_a_moment(grandchild).await,
+            "sleep {grandchild} survived"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_released_job_leaves_the_background_alone() {
+        let (child, job, grandchild) = shell_with_a_grandchild().await;
+        let pgid = job.pgid.unwrap();
+        job.release();
+        assert!(!live_groups().contains(&pgid));
+        drop(child);
+        let survived = alive_after_a_moment(grandchild).await;
+        kill_group(pgid);
+        assert!(survived, "a released tree was killed");
+    }
 
     #[test]
     fn npm_cmd_shim_is_unwrapped_to_its_js_entry() {

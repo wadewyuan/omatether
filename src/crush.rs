@@ -30,16 +30,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 
 use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
 use crate::event::AgentEvent;
@@ -108,7 +107,10 @@ impl CrushSession {
     async fn brief_dir(&mut self) -> Option<PathBuf> {
         if self.brief_dir.is_none() {
             let brief = self.brief.clone()?;
-            match crush_dirs().await.and_then(|dirs| write_brief(&dirs.config, &brief)) {
+            match crush_dirs()
+                .await
+                .and_then(|dirs| write_brief(&dirs.config, &brief))
+            {
                 Ok(dir) => self.brief_dir = Some(dir),
                 Err(e) => {
                     tracing::warn!(target: "omatether::crush", "running without the brief: {e:#}");
@@ -131,7 +133,6 @@ impl Agent for CrushSession {
     fn gates_tools(&self) -> bool {
         false
     }
-
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
@@ -164,15 +165,14 @@ impl Agent for CrushSession {
         }
 
         // Same lesson as Codex: a failed spawn has no reader to clear busy.
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let (mut child, job) = match crate::platform::spawn_tree(&mut command) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 self.busy.store(false, Ordering::SeqCst);
                 return Err(e).context("spawning `crush` — is it on PATH?");
             }
         };
 
-        let job = crate::platform::ProcessJob::attach(&child);
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         *self.child.lock().await = Some((child, job));
@@ -265,7 +265,7 @@ async fn read_stdout(
     cancelled: Arc<AtomicBool>,
     child: Arc<Mutex<Option<(tokio::process::Child, crate::platform::ProcessJob)>>>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::lines::Lines::new(stdout);
     while let Ok(Some(line)) = lines.next_line().await {
         if cancelled.load(Ordering::SeqCst) {
             return;
@@ -290,10 +290,18 @@ async fn read_stdout(
         .and_then(Result::ok)
         .unwrap_or_default();
     let status = match child.lock().await.take() {
-        Some((mut child, _job)) => tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok),
+        Some((mut child, job)) => {
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            // Exited on its own: what it left in the background stays. Still
+            // running after the cap: `job` drops and ends the whole tree.
+            if status.is_some() {
+                job.release();
+            }
+            status
+        }
         None => None,
     };
     if cancelled.load(Ordering::SeqCst) {
@@ -314,15 +322,21 @@ async fn read_stderr(
     session_id: Arc<Mutex<Option<String>>>,
     model: Option<String>,
 ) -> Vec<String> {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::lines::Lines::new(stderr);
     let mut errors = Vec::new();
     while let Ok(Some(line)) = lines.next_line().await {
         match classify(&line) {
             Line::Session(id) => {
                 tracing::debug!(target: "omatether::crush", "{line}");
-                let changed = session_id.lock().await.as_deref() != Some(id.as_str());
+                let changed = {
+                    let mut current = session_id.lock().await;
+                    let changed = current.as_deref() != Some(id.as_str());
+                    if changed {
+                        *current = Some(id.clone());
+                    }
+                    changed
+                };
                 if changed {
-                    *session_id.lock().await = Some(id.clone());
                     let _ = tx
                         .send(AgentEvent::Ready {
                             session_id: id,
@@ -373,13 +387,12 @@ fn classify(line: &str) -> Line {
     if !level {
         return Line::Error(trimmed.to_string());
     }
-    if line.contains("session for non-interactive run") {
-        if let Some(id) = line
+    if line.contains("session for non-interactive run")
+        && let Some(id) = line
             .split_whitespace()
             .find_map(|word| word.strip_prefix("session_id="))
-        {
-            return Line::Session(id.to_string());
-        }
+    {
+        return Line::Session(id.to_string());
     }
     Line::Log
 }
@@ -482,7 +495,10 @@ fn write_brief(global_config: &Path, brief: &str) -> Result<PathBuf> {
     let dir = root.join(hex).join("crush");
     crate::platform::create_dir_private(&dir)?;
     // Chmod what is already there — see Storage in CLAUDE.md.
-    for step in dir.ancestors().take_while(|d| d.starts_with(&root) && *d != root) {
+    for step in dir
+        .ancestors()
+        .take_while(|d| d.starts_with(&root) && *d != root)
+    {
         crate::platform::tighten_dir(step)?;
     }
 
@@ -603,10 +619,10 @@ pub async fn probe_models(
     let mut models = filter_models(&String::from_utf8_lossy(&output.stdout), &providers);
     // A provider crush picked up from an API key in the environment is in
     // no config file; the model it runs should still be on the list.
-    if let Some(current) = &current {
-        if !models.contains(current) {
-            models.insert(0, current.clone());
-        }
+    if let Some(current) = &current
+        && !models.contains(current)
+    {
+        models.insert(0, current.clone());
     }
     Ok(ModelCatalog {
         current,
@@ -660,7 +676,9 @@ mod tests {
     #[test]
     fn stderr_yields_the_session_and_the_reason() {
         assert_eq!(
-            classify("INFO  Created session for non-interactive run session_id=c1e89c1c-ce34-47b6-912f-86c41f28911f"),
+            classify(
+                "INFO  Created session for non-interactive run session_id=c1e89c1c-ce34-47b6-912f-86c41f28911f"
+            ),
             Line::Session("c1e89c1c-ce34-47b6-912f-86c41f28911f".into())
         );
         assert_eq!(
@@ -693,13 +711,20 @@ mod tests {
     fn the_brief_is_added_to_the_operators_config_not_put_in_its_place() {
         let brief = Path::new("/state/BRIEF.md");
         let theirs = r#"{"options":{"context_paths":["~/notes.md"],"debug":true},"lsp":{"go":{}}}"#;
-        let merged: Value = serde_json::from_str(&config_with_brief(Some(theirs), brief).unwrap()).unwrap();
-        assert_eq!(merged["options"]["context_paths"], json!(["~/notes.md", "/state/BRIEF.md"]));
+        let merged: Value =
+            serde_json::from_str(&config_with_brief(Some(theirs), brief).unwrap()).unwrap();
+        assert_eq!(
+            merged["options"]["context_paths"],
+            json!(["~/notes.md", "/state/BRIEF.md"])
+        );
         assert_eq!(merged["options"]["debug"], json!(true));
         assert_eq!(merged["lsp"], json!({"go": {}}));
 
         let fresh: Value = serde_json::from_str(&config_with_brief(None, brief).unwrap()).unwrap();
-        assert_eq!(fresh, json!({"options": {"context_paths": ["/state/BRIEF.md"]}}));
+        assert_eq!(
+            fresh,
+            json!({"options": {"context_paths": ["/state/BRIEF.md"]}})
+        );
 
         // Not JSON we understand: leave it alone rather than lose it.
         assert!(config_with_brief(Some("{ // comment\n}"), brief).is_none());
@@ -707,7 +732,8 @@ mod tests {
 
     #[test]
     fn dirs_are_read_off_crush_dirs() {
-        let dirs = parse_dirs("/home/u/.config/crush\n/home/u/.local/share/crush\n/etc/crush\n").unwrap();
+        let dirs =
+            parse_dirs("/home/u/.config/crush\n/home/u/.local/share/crush\n/etc/crush\n").unwrap();
         assert_eq!(dirs.config, PathBuf::from("/home/u/.config/crush"));
         assert_eq!(dirs.data, PathBuf::from("/home/u/.local/share/crush"));
         assert!(parse_dirs("").is_err());
@@ -752,10 +778,18 @@ mod tests {
             }
         }
 
-        let (reply, ready) = turn(&mut session, &mut events, "Remember the codeword MANGO. Reply: noted").await;
+        let (reply, ready) = turn(
+            &mut session,
+            &mut events,
+            "Remember the codeword MANGO. Reply: noted",
+        )
+        .await;
         eprintln!("first: {reply:?} ready={ready:?}");
         assert!(ready.is_some(), "the session id comes off -v");
-        assert!(reply.contains("PINEAPPLE"), "the brief was not applied: {reply}");
+        assert!(
+            reply.contains("PINEAPPLE"),
+            "the brief was not applied: {reply}"
+        );
         let (reply, _) = turn(&mut session, &mut events, "What is the codeword? One word.").await;
         eprintln!("second: {reply:?}");
         assert!(reply.contains("MANGO"), "the resume forgot: {reply}");

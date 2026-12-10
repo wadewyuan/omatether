@@ -272,10 +272,7 @@ impl Store {
     }
 
     pub fn put(&self, state: &ThreadState) -> Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = jiff::Timestamp::now().as_second();
 
         self.conn.execute(
             "INSERT INTO threads
@@ -840,66 +837,7 @@ fn migrate(conn: &Connection) -> Result<()> {
              ON schedules (thread_key, status);",
     )?;
 
-    // Existing databases with `agent_sessions` created before effort support.
-    conn.execute("ALTER TABLE agent_sessions ADD COLUMN effort TEXT", [])
-        .ok();
-    conn.execute(
-        "ALTER TABLE agent_sessions ADD COLUMN requested_effort TEXT",
-        [],
-    )
-    .ok();
-
-    // `session_id` began as NOT NULL, back when omatether chose the id
-    // itself. Codex assigns its own on the first turn, so a thread now starts
-    // without one — and SQLite cannot drop a NOT NULL in place, which means a
-    // table rebuild rather than an ALTER. It runs last on purpose: it copies
-    // every column by name, so each `ADD COLUMN` above has to have happened
-    // before the SELECT can name it.
-    if !session_id_is_nullable(conn)? {
-        conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE threads_migrated (
-                 key              TEXT PRIMARY KEY,
-                 session_id       TEXT,
-                 cwd              TEXT NOT NULL,
-                 updated_at       INTEGER NOT NULL,
-                 agent            TEXT NOT NULL DEFAULT 'claude',
-                 auto             INTEGER NOT NULL DEFAULT 1,
-                 model            TEXT,
-                 requested_model  TEXT,
-                 effort           TEXT,
-                 requested_effort TEXT,
-                 title            TEXT
-             );
-             INSERT INTO threads_migrated
-                 (key, session_id, cwd, updated_at, agent, auto, model, requested_model, effort, requested_effort, title)
-                 SELECT key, NULLIF(session_id, ''), cwd, updated_at, agent, auto,
-                        model, requested_model, effort, requested_effort, title FROM threads;
-             DROP TABLE threads;
-             ALTER TABLE threads_migrated RENAME TO threads;
-             COMMIT;",
-        )
-        .context("migrating threads.session_id to nullable")?;
-
-        tracing::info!("migrated thread store: session_id is now optional");
-    }
-
     Ok(())
-}
-
-fn session_id_is_nullable(conn: &Connection) -> Result<bool> {
-    let mut statement = conn.prepare("PRAGMA table_info(threads)")?;
-    let mut rows = statement.query([])?;
-
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == "session_id" {
-            let not_null: i64 = row.get(3)?;
-            return Ok(not_null == 0);
-        }
-    }
-    // No such column: a fresh database, created correctly.
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -992,13 +930,13 @@ mod tests {
         assert!(!read.auto, "a thread that asked for the gate keeps it");
     }
 
-    /// The schema omatether shipped before agents chose their own session id.
+    /// The schema the first release (v0.0.1) created, with one thread in it.
     fn legacy_database() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE threads (
                  key        TEXT PRIMARY KEY,
-                 session_id TEXT NOT NULL,
+                 session_id TEXT,
                  cwd        TEXT NOT NULL,
                  updated_at INTEGER NOT NULL
              );
@@ -1010,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn an_old_database_accepts_a_thread_with_no_session_id() {
+    fn a_first_release_database_is_brought_up_to_date() {
         let store = Store::from_conn(legacy_database()).unwrap();
 
         // The row that was already there survives intact.
@@ -1029,8 +967,7 @@ mod tests {
         );
         assert_eq!(existing.title, None, "an old thread has no task name");
 
-        // And a new thread, which has no id until its agent assigns one, no
-        // longer trips a NOT NULL constraint.
+        // And a new thread, which has no id until its agent assigns one.
         let fresh = store
             .get_or_create("photon:any;-;+15551234567", "/home/wy/src", "claude")
             .unwrap();
@@ -1039,9 +976,8 @@ mod tests {
 
     #[test]
     fn a_database_from_the_last_release_gains_the_new_column() {
-        // The upgrade path an installed omatether actually takes: session_id is
-        // already nullable, so the rebuild is skipped and the bare ADD COLUMN
-        // is the only thing standing between a live database and a query that
+        // A database partway along: the columns it has keep their values, and
+        // the bare ADD COLUMNs are all that stand between it and a query that
         // names `requested_model`.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -1282,16 +1218,20 @@ mod tests {
 
         // Deleting a subtask cancels its active schedules.
         store.delete_thread("telegram:1#2").unwrap();
-        assert!(store
-            .list_active_schedules_for_chat("telegram:1")
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .list_active_schedules_for_chat("telegram:1")
+                .unwrap()
+                .is_empty()
+        );
 
         // Cancelling the last remaining schedule returns next time to None.
-        assert!(store
-            .cancel_schedule(b.id, "telegram:12")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .cancel_schedule(b.id, "telegram:12")
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             store
                 .next_active_schedule_time_for_channels(&["telegram"])

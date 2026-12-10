@@ -9,9 +9,9 @@
 //! All of this runs on the project credentials over HTTP Basic, so it needs no
 //! dashboard login.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const SPECTRUM_HOST: &str = "https://spectrum.photon.codes";
 
