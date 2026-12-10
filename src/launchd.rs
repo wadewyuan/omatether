@@ -333,7 +333,7 @@ async fn launchctl(args: &[&str]) -> Result<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

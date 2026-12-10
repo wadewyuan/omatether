@@ -85,7 +85,9 @@ mod tests {
 
     #[test]
     fn the_skill_names_itself_and_the_commands_it_teaches() {
-        assert!(SKILL.starts_with("---\nname: omatether\n"));
+        let mut lines = SKILL.lines();
+        assert_eq!(lines.next(), Some("---"));
+        assert_eq!(lines.next(), Some("name: omatether"));
         for command in [
             "task list",
             "task new",

@@ -6159,7 +6159,7 @@ mod tests {
         let mut core = Core::new(
             Store::in_memory().unwrap(),
             vec![channel],
-            PathBuf::from("/tmp"),
+            std::env::temp_dir(),
             "claude".into(),
             dir.to_path_buf(),
             dir.join("state"),
@@ -7276,10 +7276,10 @@ mod tests {
 
     /// The handoff file named in a handoff prompt.
     fn handoff_file(prompt: &str) -> PathBuf {
-        let start = prompt.find('/').unwrap();
-        let rest = &prompt[start..];
-        let end = rest.find(".md").unwrap() + 3;
-        PathBuf::from(&rest[..end])
+        let end = prompt.find(".md").unwrap() + 3;
+        let before = &prompt[..end];
+        let start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        PathBuf::from(&before[start..])
     }
 
     fn saved(name: &str, mime: &str, size: u64, path: &str) -> Attachment {
