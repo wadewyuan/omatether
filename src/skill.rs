@@ -99,6 +99,9 @@ mod tests {
             "effort",
             "handoff",
             "send",
+            "schedule add",
+            "schedule list",
+            "schedule cancel",
         ] {
             assert!(SKILL.contains(&format!("omatether {command}")), "{command}");
         }

@@ -1306,6 +1306,47 @@ are filtered). **Unverified:** a real turn on a taken-over codex TUI session
 (`exec resume` on a `source: "cli"` rollout) or pi session; `custom-title`'s
 field name (`customTitle` is a guess); the whole path from a real chat.
 
+## Scheduled jobs
+
+`src/schedule.rs`, the `schedules` table, `omatether schedule add|list|cancel`
+on the control socket and `/schedules` in chat. Started because an agent's
+own timer (agy's `schedule` tool) lives in its process and died with an
+08:22 restart, eight minutes before an 08:30 check. The fix is that omatether
+owns the table and fires a due job as a normal turn, so the session is resumed
+the way a chat message resumes it.
+
+**Time zones go through `jiff`, by IANA name.** The first version used
+`time`'s local offset, which on Unix refuses to answer once a second thread
+exists, and `serve` already has one from `adopt_login_path` (its reader
+thread may still be alive), so it could fall back to UTC without a word:
+`--at 08:30` would have been 16:30 here. It also stored a fixed offset, so
+`30 8 * * *` made in a New York winter ran at 09:30 after spring-forward.
+Now the row stores `Asia/Shanghai`-style names (or `+05:30` when that is all
+there is) and cron walks civil time in that zone; a skipped wall-clock time
+runs just after the jump, a repeated one runs once. `serve` logs the zone it
+read at startup.
+
+**The scheduler rides the 1.5s flush tick.** `next_schedule_at` is refreshed
+only when the table changes; each tick is one integer comparison against the
+wall clock, never SQLite, and it catches up after sleep because the wall clock
+moved while tokio's monotonic one did not.
+
+**A due job for a busy task is `queued` in the table, not only in memory.**
+Marking it done before it ran lost it whenever the service restarted during
+the turn it waited behind. The row advances (done, or a cron's next time)
+when the prompt is actually handed over; a restart turns `queued` back to
+`active`. A cancel reaches the queued copy, and `/stop` clearing the queue
+counts as the job's run. A crash in the instant between handing over and
+advancing runs it twice; that is the side chosen.
+
+`/new` and closing a subtask cancel that thread's jobs. Verified 2026-12-10
+on a scratch `serve` (MCP local, haiku): a job scheduled through the control
+socket, `serve` killed before it was due and started after, fired late with
+the note and the resumed session remembered the word from the earlier turn.
+Type-checked for macOS and Windows (stub C toolchain), DST cases unit tested
+against `America/New_York`. **Unverified:** a real Windows or macOS machine,
+a laptop waking from sleep, and a job from a real chat thread.
+
 ## Agents acting on their own chat (control socket)
 
 **An agent asks for a task or a handoff by running `omatether task …`.** Skills

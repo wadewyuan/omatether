@@ -74,6 +74,48 @@ pub struct Parked {
     pub seen: u64,
 }
 
+/// One persistent scheduled prompt stored in SQLite so it survives restarts
+/// of `omatether` and its agent subprocesses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledJob {
+    pub id: i64,
+    pub thread_key: String,
+    pub channel: String,
+    pub chat_id: String,
+    pub topic_id: Option<String>,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub spec: String,
+    /// Time zone the job is evaluated in; see [`crate::schedule::Zone`].
+    pub tz: String,
+    pub prompt: String,
+    pub remaining_runs: Option<u32>,
+    pub next_run_at: i64,
+    pub misfire_secs: i64,
+    pub status: String,
+    pub last_run_at: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Fields needed to insert a new [`ScheduledJob`].
+#[derive(Debug, Clone)]
+pub struct NewSchedule {
+    pub thread_key: String,
+    pub channel: String,
+    pub chat_id: String,
+    pub topic_id: Option<String>,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub spec: String,
+    /// Time zone the job is evaluated in; see [`crate::schedule::Zone`].
+    pub tz: String,
+    pub prompt: String,
+    pub remaining_runs: Option<u32>,
+    pub next_run_at: i64,
+    pub misfire_secs: i64,
+    pub created_at: i64,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -380,6 +422,11 @@ impl Store {
             .execute("DELETE FROM agent_sessions WHERE key = ?1", [key])?;
         self.conn
             .execute("DELETE FROM message_threads WHERE thread_key = ?1", [key])?;
+        self.conn.execute(
+            "UPDATE schedules SET status = 'cancelled'
+             WHERE thread_key = ?1 AND status IN ('active', 'queued')",
+            [key],
+        )?;
         self.conn
             .execute("DELETE FROM threads WHERE key = ?1", [key])?;
         Ok(())
@@ -444,6 +491,251 @@ impl Store {
         }
         Ok(keys)
     }
+
+    // ---- schedules ---------------------------------------------------------
+
+    /// Persist a new scheduled job and return the inserted row with its id.
+    pub fn add_schedule(&self, job: &NewSchedule) -> Result<ScheduledJob> {
+        self.conn.execute(
+            "INSERT INTO schedules (
+                 thread_key, channel, chat_id, topic_id, task_id,
+                 kind, spec, tz, prompt,
+                 remaining_runs, next_run_at, misfire_secs, status, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active', ?13)",
+            rusqlite::params![
+                job.thread_key,
+                job.channel,
+                job.chat_id,
+                job.topic_id,
+                job.task_id,
+                job.kind,
+                job.spec,
+                job.tz,
+                job.prompt,
+                job.remaining_runs.map(i64::from),
+                job.next_run_at,
+                job.misfire_secs,
+                job.created_at,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(ScheduledJob {
+            id,
+            thread_key: job.thread_key.clone(),
+            channel: job.channel.clone(),
+            chat_id: job.chat_id.clone(),
+            topic_id: job.topic_id.clone(),
+            task_id: job.task_id.clone(),
+            kind: job.kind.clone(),
+            spec: job.spec.clone(),
+            tz: job.tz.clone(),
+            prompt: job.prompt.clone(),
+            remaining_runs: job.remaining_runs,
+            next_run_at: job.next_run_at,
+            misfire_secs: job.misfire_secs,
+            status: "active".to_string(),
+            last_run_at: None,
+            created_at: job.created_at,
+        })
+    }
+
+    /// Earliest `next_run_at` across active schedules whose channel is in
+    /// `enabled_channels`. Returns `None` when empty so the scheduler stays
+    /// completely idle without waking up or spinning on disabled channels.
+    pub fn next_active_schedule_time_for_channels(
+        &self,
+        enabled_channels: &[&str],
+    ) -> Result<Option<i64>> {
+        if enabled_channels.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT channel, MIN(next_run_at)
+             FROM schedules
+             WHERE status = 'active'
+             GROUP BY channel",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut earliest: Option<i64> = None;
+        for row in rows {
+            let (channel, ts) = row?;
+            if enabled_channels.contains(&channel.as_str()) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(ts),
+                    None => ts,
+                });
+            }
+        }
+        Ok(earliest)
+    }
+
+    /// All active schedules whose `next_run_at <= now_utc`, ordered earliest first.
+    pub fn due_schedules(&self, now_utc: i64) -> Result<Vec<ScheduledJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_key, channel, chat_id, topic_id, task_id,
+                    kind, spec, tz, prompt,
+                    remaining_runs, next_run_at, misfire_secs, status, last_run_at, created_at
+             FROM schedules
+             WHERE status = 'active' AND next_run_at <= ?1
+             ORDER BY next_run_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([now_utc], row_to_schedule)?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            jobs.push(row?);
+        }
+        Ok(jobs)
+    }
+
+    /// Update a schedule after firing, skipping or expiring.
+    pub fn update_schedule_state(
+        &self,
+        id: i64,
+        last_run_at: Option<i64>,
+        next_run_at: i64,
+        remaining_runs: Option<u32>,
+        status: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedules
+             SET last_run_at = ?2, next_run_at = ?3, remaining_runs = ?4, status = ?5
+             WHERE id = ?1",
+            rusqlite::params![
+                id,
+                last_run_at,
+                next_run_at,
+                remaining_runs.map(i64::from),
+                status,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Live schedules (active, or queued behind a busy turn) belonging to one
+    /// chat — main thread and all subtasks — ordered by next fire time.
+    pub fn list_active_schedules_for_chat(&self, chat: &str) -> Result<Vec<ScheduledJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_key, channel, chat_id, topic_id, task_id,
+                    kind, spec, tz, prompt,
+                    remaining_runs, next_run_at, misfire_secs, status, last_run_at, created_at
+             FROM schedules
+             WHERE status IN ('active', 'queued')
+             ORDER BY next_run_at ASC, id ASC",
+        )?;
+        let prefix = format!("{chat}#");
+        let rows = stmt.query_map([], row_to_schedule)?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            let job = row?;
+            if job.thread_key == chat || job.thread_key.starts_with(&prefix) {
+                jobs.push(job);
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// Cancel one active schedule by id, scoped to `chat` so one chat cannot
+    /// touch another's schedules.
+    pub fn cancel_schedule(&self, id: i64, chat: &str) -> Result<Option<ScheduledJob>> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT id, thread_key, channel, chat_id, topic_id, task_id,
+                        kind, spec, tz, prompt,
+                        remaining_runs, next_run_at, misfire_secs, status, last_run_at, created_at
+                 FROM schedules
+                 WHERE id = ?1 AND status IN ('active', 'queued')",
+                [id],
+                row_to_schedule,
+            )
+            .optional()?;
+        let Some(job) = found else {
+            return Ok(None);
+        };
+        let prefix = format!("{chat}#");
+        if job.thread_key != chat && !job.thread_key.starts_with(&prefix) {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "UPDATE schedules SET status = 'cancelled' WHERE id = ?1",
+            [id],
+        )?;
+        Ok(Some(job))
+    }
+
+    /// One schedule by id, whatever its status.
+    pub fn schedule(&self, id: i64) -> Result<Option<ScheduledJob>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, thread_key, channel, chat_id, topic_id, task_id,
+                        kind, spec, tz, prompt,
+                        remaining_runs, next_run_at, misfire_secs, status, last_run_at, created_at
+                 FROM schedules WHERE id = ?1",
+                [id],
+                row_to_schedule,
+            )
+            .optional()?)
+    }
+
+    /// Mark a due schedule as waiting behind a busy turn. It leaves the due
+    /// set (so it is not fired twice) but stays listed and cancellable, and
+    /// [`Store::requeue_schedules`] brings it back after a restart.
+    pub fn mark_schedule_queued(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedules SET status = 'queued' WHERE id = ?1 AND status = 'active'",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// At startup: schedules that were waiting behind a turn when the last
+    /// process ended go back to active. Their time has passed, so they are
+    /// due at once, under the usual misfire window.
+    pub fn requeue_schedules(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE schedules SET status = 'active' WHERE status = 'queued'",
+            [],
+        )?)
+    }
+
+    /// Cancel every active schedule belonging to a chat (main + all subtasks).
+    pub fn cancel_schedules_for_chat(&self, chat: &str) -> Result<usize> {
+        let active = self.list_active_schedules_for_chat(chat)?;
+        let mut count = 0;
+        for job in active {
+            count += self.conn.execute(
+                "UPDATE schedules SET status = 'cancelled'
+                 WHERE id = ?1 AND status IN ('active', 'queued')",
+                [job.id],
+            )?;
+        }
+        Ok(count)
+    }
+}
+
+fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledJob> {
+    let remaining: Option<i64> = row.get(10)?;
+    Ok(ScheduledJob {
+        id: row.get(0)?,
+        thread_key: row.get(1)?,
+        channel: row.get(2)?,
+        chat_id: row.get(3)?,
+        topic_id: row.get(4)?,
+        task_id: row.get(5)?,
+        kind: row.get(6)?,
+        spec: row.get(7)?,
+        tz: row.get(8)?,
+        prompt: row.get(9)?,
+        remaining_runs: remaining.and_then(|v| u32::try_from(v).ok()),
+        next_run_at: row.get(11)?,
+        misfire_secs: row.get(12)?,
+        status: row.get(13)?,
+        last_run_at: row.get(14)?,
+        created_at: row.get(15)?,
+    })
 }
 
 /// Bring an existing database up to the current schema.
@@ -523,7 +815,29 @@ fn migrate(conn: &Connection) -> Result<()> {
              thread_key TEXT NOT NULL
          );
          CREATE UNIQUE INDEX IF NOT EXISTS idx_message_threads_lookup
-             ON message_threads (channel, message_id);",
+             ON message_threads (channel, message_id);
+         CREATE TABLE IF NOT EXISTS schedules (
+             id             INTEGER PRIMARY KEY AUTOINCREMENT,
+             thread_key     TEXT NOT NULL,
+             channel        TEXT NOT NULL,
+             chat_id        TEXT NOT NULL,
+             topic_id       TEXT,
+             task_id        TEXT,
+             kind           TEXT NOT NULL,
+             spec           TEXT NOT NULL,
+             tz             TEXT NOT NULL,
+             prompt         TEXT NOT NULL,
+             remaining_runs INTEGER,
+             next_run_at    INTEGER NOT NULL,
+             misfire_secs   INTEGER NOT NULL DEFAULT 1800,
+             status         TEXT NOT NULL DEFAULT 'active',
+             last_run_at    INTEGER,
+             created_at     INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_schedules_active_next
+             ON schedules (status, next_run_at);
+         CREATE INDEX IF NOT EXISTS idx_schedules_thread
+             ON schedules (thread_key, status);",
     )?;
 
     // Existing databases with `agent_sessions` created before effort support.
@@ -880,5 +1194,143 @@ mod tests {
         // Deleting the thread cleans up its message mappings.
         store.delete_thread("photon:any;-;+1555#t2").unwrap();
         assert_eq!(store.message_thread("photon", "spc-msg-1").unwrap(), None);
+    }
+
+    #[test]
+    fn schedules_persist_filter_by_channel_and_scope_cancellation_to_chat() {
+        let store = Store::in_memory().unwrap();
+        assert_eq!(
+            store
+                .next_active_schedule_time_for_channels(&["telegram"])
+                .unwrap(),
+            None
+        );
+
+        let a = store
+            .add_schedule(&NewSchedule {
+                thread_key: "telegram:1".into(),
+                channel: "telegram".into(),
+                chat_id: "1".into(),
+                topic_id: None,
+                task_id: None,
+                kind: "once".into(),
+                spec: "2026-12-10 08:30 +08:00".into(),
+                tz: "Asia/Shanghai".into(),
+                prompt: "check wifi".into(),
+                remaining_runs: Some(1),
+                next_run_at: 2000,
+                misfire_secs: 1800,
+                created_at: 1000,
+            })
+            .unwrap();
+        let b = store
+            .add_schedule(&NewSchedule {
+                thread_key: "telegram:12".into(),
+                channel: "telegram".into(),
+                chat_id: "12".into(),
+                topic_id: None,
+                task_id: None,
+                kind: "once".into(),
+                spec: "2026-12-10 09:00 +08:00".into(),
+                tz: "Asia/Shanghai".into(),
+                prompt: "other chat".into(),
+                remaining_runs: Some(1),
+                next_run_at: 1500,
+                misfire_secs: 1800,
+                created_at: 1000,
+            })
+            .unwrap();
+        let sub = store
+            .add_schedule(&NewSchedule {
+                thread_key: "telegram:1#2".into(),
+                channel: "telegram".into(),
+                chat_id: "1".into(),
+                topic_id: None,
+                task_id: Some("2".into()),
+                kind: "cron".into(),
+                spec: "30 8 * * *".into(),
+                tz: "Asia/Shanghai".into(),
+                prompt: "subtask check".into(),
+                remaining_runs: None,
+                next_run_at: 1800,
+                misfire_secs: 1800,
+                created_at: 1000,
+            })
+            .unwrap();
+
+        assert_eq!(
+            store
+                .next_active_schedule_time_for_channels(&["web"])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .next_active_schedule_time_for_channels(&["telegram"])
+                .unwrap(),
+            Some(1500)
+        );
+
+        // Chat `telegram:1` sees main + `#2`, never `telegram:12`.
+        let list = store.list_active_schedules_for_chat("telegram:1").unwrap();
+        let ids: Vec<i64> = list.iter().map(|j| j.id).collect();
+        assert_eq!(ids, vec![sub.id, a.id]);
+
+        // Chat `telegram:1` cannot cancel `telegram:12`'s schedule.
+        assert!(store.cancel_schedule(b.id, "telegram:1").unwrap().is_none());
+        assert!(store.cancel_schedule(a.id, "telegram:1").unwrap().is_some());
+
+        // Deleting a subtask cancels its active schedules.
+        store.delete_thread("telegram:1#2").unwrap();
+        assert!(store
+            .list_active_schedules_for_chat("telegram:1")
+            .unwrap()
+            .is_empty());
+
+        // Cancelling the last remaining schedule returns next time to None.
+        assert!(store
+            .cancel_schedule(b.id, "telegram:12")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            store
+                .next_active_schedule_time_for_channels(&["telegram"])
+                .unwrap(),
+            None
+        );
+
+        // A queued schedule leaves the due set, stays listed and cancellable,
+        // and a restart makes it active again.
+        let q = store
+            .add_schedule(&NewSchedule {
+                thread_key: "telegram:1".into(),
+                channel: "telegram".into(),
+                chat_id: "1".into(),
+                topic_id: None,
+                task_id: None,
+                kind: "once".into(),
+                spec: "x".into(),
+                tz: "UTC".into(),
+                prompt: "queued one".into(),
+                remaining_runs: Some(1),
+                next_run_at: 100,
+                misfire_secs: 1800,
+                created_at: 50,
+            })
+            .unwrap();
+        store.mark_schedule_queued(q.id).unwrap();
+        assert!(store.due_schedules(1000).unwrap().is_empty());
+        assert_eq!(
+            store
+                .list_active_schedules_for_chat("telegram:1")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.requeue_schedules().unwrap(), 1);
+        assert_eq!(store.due_schedules(1000).unwrap().len(), 1);
+        store.mark_schedule_queued(q.id).unwrap();
+        assert!(store.cancel_schedule(q.id, "telegram:1").unwrap().is_some());
+        assert_eq!(store.schedule(q.id).unwrap().unwrap().status, "cancelled");
     }
 }

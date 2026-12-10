@@ -114,6 +114,30 @@ pub enum Op {
         #[serde(default)]
         file: Option<String>,
     },
+    /// Persist a scheduled prompt owned by `omatether` so it survives service
+    /// and agent restarts (auto-resuming the session when due).
+    ScheduleAdd {
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        at: Option<String>,
+        #[serde(default)]
+        cron: Option<String>,
+        #[serde(default)]
+        max_runs: Option<u32>,
+        #[serde(default)]
+        misfire_secs: Option<i64>,
+        prompt: String,
+    },
+    /// List active scheduled jobs for this chat.
+    ScheduleList,
+    /// Cancel one or more active scheduled jobs by id, or all of this chat's.
+    ScheduleCancel {
+        #[serde(default)]
+        ids: Vec<i64>,
+        #[serde(default)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

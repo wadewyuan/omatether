@@ -24,8 +24,9 @@ use crate::event::{AgentEvent, Decision};
 use crate::journal::{self, Journal};
 use crate::outbox::{OutJob, Outbox};
 use crate::render::{self, TurnRenderer};
+use crate::schedule;
 use crate::sendfile;
-use crate::store::Store;
+use crate::store::{NewSchedule, ScheduledJob, Store};
 use crate::takeover;
 
 /// How often a streaming turn is pushed to the chat. Comfortably inside
@@ -163,6 +164,9 @@ struct PendingBusy {
 struct QueuedPrompt {
     prompt: String,
     record: String,
+    /// The scheduled job this is, if it is one. Its row is `queued` until
+    /// the prompt actually starts, so a restart in between does not lose it.
+    schedule: Option<i64>,
 }
 
 struct PendingPermission {
@@ -297,6 +301,11 @@ pub struct Core {
     /// seconds to list its sessions, come back here.
     resume_tx: mpsc::UnboundedSender<(ThreadKey, ResumeLookup, Vec<takeover::Found>)>,
     resume_rx: mpsc::UnboundedReceiver<(ThreadKey, ResumeLookup, Vec<takeover::Found>)>,
+    /// Earliest upcoming `next_run_at` (UTC seconds) across active schedules
+    /// for enabled channels, refreshed only when schedules change. The flush
+    /// tick compares it with the wall clock — one integer comparison, no
+    /// SQLite — and `None` skips even that.
+    next_schedule_at: Option<i64>,
 }
 
 impl Core {
@@ -314,12 +323,23 @@ impl Core {
         // Pay for the lookup now, not inside the first message that needs it.
         hostname();
         let journal = Journal::new(state_dir.join("journal"));
+        let channels: HashMap<&'static str, Arc<dyn Channel>> =
+            channels.into_iter().map(|c| (c.name(), c)).collect();
+        let enabled: Vec<&str> = channels.keys().copied().collect();
+        match store.requeue_schedules() {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("{n} scheduled job(s) were waiting behind a turn; due again"),
+            Err(e) => tracing::error!("requeueing scheduled jobs: {e:#}"),
+        }
+        let next_schedule_at = store
+            .next_active_schedule_time_for_channels(&enabled)
+            .unwrap_or(None);
         Self {
             store,
             spill_dir,
             state_dir,
             default_agent,
-            channels: channels.into_iter().map(|c| (c.name(), c)).collect(),
+            channels,
             outboxes: HashMap::new(),
             default_cwd,
             fresh_cwd: work_dir(),
@@ -349,6 +369,7 @@ impl Core {
             resume_sources: None,
             resume_tx,
             resume_rx,
+            next_schedule_at,
         }
     }
 
@@ -434,6 +455,18 @@ impl Core {
                 }
 
                 _ = ticker.tick() => {
+                    // Scheduled jobs ride the flush tick rather than a timer
+                    // of their own. The wall clock is read each time, so a
+                    // machine waking from sleep (when tokio's monotonic clock
+                    // stood still) notices within one tick.
+                    if self
+                        .next_schedule_at
+                        .is_some_and(|due| schedule::unix_now() >= due)
+                    {
+                        if let Err(e) = self.fire_due_schedules(schedule::unix_now()).await {
+                            tracing::error!("firing scheduled jobs: {e:#}");
+                        }
+                    }
                     self.flush_all();
                     // After the flush, so that the first text of a turn to
                     // reach the chat retires the indicator in the same tick.
@@ -849,6 +882,7 @@ impl Core {
             Command::Model(want) => self.on_model(key, want).await?,
             Command::Effort(want) => self.on_effort(key, want).await?,
             Command::Send(path) => self.on_send(key, &path).await?,
+            Command::Schedules(arg) => self.on_schedules(key, &arg)?,
             Command::Log => self.on_log(key)?,
             Command::Auto(want) => self.on_auto(key, want).await?,
             Command::Allow => self.decide(key, Decision::allow(), None).await?,
@@ -1017,6 +1051,8 @@ impl Core {
         // Something else begins: no agent's old conversation is resumed by a
         // later switch, and no handoff carries the last task's history.
         self.store.forget_parked(&chat)?;
+        let cancelled_schedules = self.store.cancel_schedules_for_chat(&chat)?;
+        self.refresh_next_schedule();
         self.journal.reset(&platform);
 
         let mut state = self.state(&platform)?;
@@ -1064,11 +1100,19 @@ impl Core {
             }
         }
 
-        let prefix = match closed_count {
+        let mut prefix = match closed_count {
             0 => String::new(),
             1 => "Closed 1 subtask. ".to_string(),
             n => format!("Closed {n} subtasks. "),
         };
+        if cancelled_schedules > 0 {
+            let noun = if cancelled_schedules == 1 {
+                "schedule"
+            } else {
+                "schedules"
+            };
+            prefix.push_str(&format!("Cancelled {cancelled_schedules} {noun}. "));
+        }
         self.say(
             &platform,
             &format!(
@@ -1145,7 +1189,13 @@ impl Core {
         // to start a turn half a second after being called off — the person
         // can see what they just sent, and the interrupt has to cover it.
         let dropped = self.held.remove(key).is_some();
-        let cleared_queue = self.queued.remove(key).map_or(0, |q| q.len());
+        let cleared = self.queued.remove(key).unwrap_or_default();
+        let cleared_queue = cleared.len();
+        // A scheduled job called off this way counts as its run: a one-shot
+        // is done, a cron waits for its next time.
+        for id in cleared.iter().filter_map(|q| q.schedule) {
+            self.consume_queued_schedule(id);
+        }
         // A switch the agent queued for the end of this turn goes with it:
         // stop means stop, not "stop, and then hand over".
         self.deferred.remove(key);
@@ -1215,6 +1265,14 @@ impl Core {
         let queued = self.queued.get(key).map_or(0, VecDeque::len);
         if queued > 0 {
             note.push_str(&format!("\nqueued   {queued}"));
+        }
+        let schedules = self
+            .store
+            .list_active_schedules_for_chat(&key.platform().to_string())
+            .map(|list| list.len())
+            .unwrap_or(0);
+        if schedules > 0 {
+            note.push_str(&format!("\nschedules {schedules}"));
         }
         if self.chat_is_labeled(key) {
             note.push_str(&format!(
@@ -1435,6 +1493,7 @@ impl Core {
         self.picks.remove(&chat);
         self.journal.reset(target);
         self.store.delete_thread(&target.to_string())?;
+        self.refresh_next_schedule();
 
         let many = self.store.thread_keys(&chat)?.len() > 1;
         self.labeled.insert(chat, many);
@@ -2681,6 +2740,7 @@ impl Core {
         queue.push_back(QueuedPrompt {
             prompt: pending.prompt.clone(),
             record: pending.prompt,
+            schedule: None,
         });
         let pos = queue.len();
         let note = if pos == 1 {
@@ -2788,13 +2848,30 @@ impl Core {
             None => None,
         };
         if let Some(next) = next {
+            // A scheduled job cancelled while it waited is skipped.
+            if let Some(id) = next.schedule {
+                if !self
+                    .store
+                    .schedule(id)?
+                    .is_some_and(|job| job.status == "queued")
+                {
+                    return Box::pin(self.drain_queued(key)).await;
+                }
+            }
             match self.start_turn(key, &next.prompt, &next.record).await {
-                Ok(true) => {}
+                Ok(true) => {
+                    if let Some(id) = next.schedule {
+                        self.consume_queued_schedule(id);
+                    }
+                }
                 Ok(false) => {
                     // Raced with an adapter that cleared its busy flag after TurnEnd.
                     self.queued.entry(key.clone()).or_default().push_front(next);
                 }
                 Err(e) => {
+                    if let Some(id) = next.schedule {
+                        self.consume_queued_schedule(id);
+                    }
                     self.say(key, &format!("Could not run queued message: {e:#}"))?;
                 }
             }
@@ -3972,6 +4049,490 @@ impl Core {
         }
     }
 
+    // ---- schedules -----------------------------------------------------
+
+    /// Recompute the earliest active schedule time across enabled channels.
+    ///
+    /// Called only when schedules change (startup, add, cancel, fire, task
+    /// close, `/new`) — never on a timer. When `None`, the event loop's
+    /// schedule branch awaits `std::future::pending()` with zero wakeups.
+    fn refresh_next_schedule(&mut self) {
+        let enabled: Vec<&str> = self.channels.keys().copied().collect();
+        self.next_schedule_at = self
+            .store
+            .next_active_schedule_time_for_channels(&enabled)
+            .unwrap_or(None);
+    }
+
+    /// `/schedules` [cancel <id ...|all>] from chat.
+    fn on_schedules(&mut self, key: &ThreadKey, arg: &str) -> Result<()> {
+        let platform = key.platform();
+        let arg = arg.trim();
+        if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+            let text = self.format_schedule_list(&platform, schedule::unix_now())?;
+            return self.say(key, &text);
+        }
+
+        let (sub, rest) = match arg.split_once(char::is_whitespace) {
+            Some((s, r)) => (s, r.trim()),
+            None => (arg, ""),
+        };
+        if matches!(
+            sub.to_ascii_lowercase().as_str(),
+            "cancel" | "del" | "delete" | "rm" | "remove"
+        ) {
+            if rest.is_empty() {
+                return self.say(
+                    key,
+                    "Say which schedule id to cancel, e.g. `/schedules cancel 1` or `/schedules cancel all`.",
+                );
+            }
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let all = tokens.iter().any(|t| t.eq_ignore_ascii_case("all"));
+            let mut ids = Vec::new();
+            if !all {
+                for tok in tokens {
+                    match tok.trim_start_matches('#').parse::<i64>() {
+                        Ok(id) => ids.push(id),
+                        Err(_) => {
+                            return self.say(
+                                key,
+                                &format!(
+                                    "'{tok}' is not a schedule id. Run `/schedules` to see active ids."
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            match self.schedule_cancel(&platform, &ids, all) {
+                Ok(text) => self.say(key, &text),
+                Err(e) => self.say(key, &format!("{e:#}")),
+            }
+        } else {
+            self.say(
+                key,
+                "Usage: `/schedules` to list, or `/schedules cancel <id|all>` to cancel.",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_add(
+        &mut self,
+        key: &ThreadKey,
+        after: Option<&str>,
+        at: Option<&str>,
+        cron: Option<&str>,
+        max_runs: Option<u32>,
+        misfire_secs: Option<i64>,
+        prompt: &str,
+        now_utc: i64,
+        zone: &schedule::Zone,
+    ) -> Result<String> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            anyhow::bail!("say what prompt should run when the schedule fires");
+        }
+        let chosen = after.is_some() as u8 + at.is_some() as u8 + cron.is_some() as u8;
+        if chosen != 1 {
+            anyhow::bail!("specify exactly one of --in, --at, or --cron");
+        }
+        if max_runs.is_some() && cron.is_none() {
+            anyhow::bail!("--max-runs only applies to --cron schedules");
+        }
+        let misfire = misfire_secs.unwrap_or(schedule::DEFAULT_MISFIRE_SECS);
+        if misfire < 0 {
+            anyhow::bail!("--misfire-secs must be >= 0");
+        }
+
+        let parsed = if let Some(delay) = after {
+            schedule::parse_in(delay, now_utc, zone)?
+        } else if let Some(when) = at {
+            schedule::parse_at(when, now_utc, zone)?
+        } else if let Some(expr) = cron {
+            schedule::parse_cron_spec(expr, now_utc, zone, max_runs)?
+        } else {
+            unreachable!()
+        };
+
+        let job = self.store.add_schedule(&NewSchedule {
+            thread_key: key.to_string(),
+            channel: key.channel.to_string(),
+            chat_id: key.chat_id.clone(),
+            topic_id: key.topic_id.clone(),
+            task_id: key.task_id.clone(),
+            kind: parsed.kind.as_str().to_string(),
+            spec: parsed.spec,
+            tz: parsed.tz,
+            prompt: prompt.to_string(),
+            remaining_runs: parsed.remaining_runs,
+            next_run_at: parsed.next_run_at,
+            misfire_secs: misfire,
+            created_at: now_utc,
+        })?;
+        self.refresh_next_schedule();
+
+        let when = schedule::format_timestamp(job.next_run_at, &schedule::Zone::named(&job.tz));
+        let delta = schedule::format_duration(job.next_run_at.saturating_sub(now_utc));
+        let kind_note = match parsed.kind {
+            schedule::Kind::Once => "one-shot".to_string(),
+            schedule::Kind::Cron => match job.remaining_runs {
+                Some(1) => format!("cron `{}` (1 run)", job.spec),
+                Some(n) => format!("cron `{}` ({n} runs)", job.spec),
+                None => format!("cron `{}` (recurring)", job.spec),
+            },
+        };
+        Ok(format!(
+            "Scheduled #{id} ({kind_note}) for {when} (in {delta}).",
+            id = job.id
+        ))
+    }
+
+    fn schedule_cancel(
+        &mut self,
+        platform: &ThreadKey,
+        ids: &[i64],
+        all: bool,
+    ) -> Result<String> {
+        let chat = platform.to_string();
+        if all {
+            let count = self.store.cancel_schedules_for_chat(&chat)?;
+            self.refresh_next_schedule();
+            self.prune_queued_schedules();
+            return if count == 0 {
+                Ok("No active schedules to cancel.".to_string())
+            } else if count == 1 {
+                Ok("Cancelled 1 schedule.".to_string())
+            } else {
+                Ok(format!("Cancelled {count} schedules."))
+            };
+        }
+        if ids.is_empty() {
+            anyhow::bail!("say which schedule id to cancel (or 'all')");
+        }
+        let mut cancelled = Vec::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            if self.store.cancel_schedule(id, &chat)?.is_some() {
+                cancelled.push(format!("#{id}"));
+            } else {
+                missing.push(format!("#{id}"));
+            }
+        }
+        self.refresh_next_schedule();
+        self.prune_queued_schedules();
+        if cancelled.is_empty() {
+            anyhow::bail!(
+                "no active schedule {} in this chat",
+                missing.join(", ")
+            );
+        }
+        let mut msg = format!("Cancelled {}.", cancelled.join(", "));
+        if !missing.is_empty() {
+            msg.push_str(&format!(" Not found: {}.", missing.join(", ")));
+        }
+        Ok(msg)
+    }
+
+    fn format_schedule_list(&mut self, platform: &ThreadKey, now_utc: i64) -> Result<String> {
+        let chat = platform.to_string();
+        let jobs = self.store.list_active_schedules_for_chat(&chat)?;
+        if jobs.is_empty() {
+            return Ok("No active schedules in this chat.".to_string());
+        }
+        let many_tasks = self.store.thread_keys(&chat)?.len() > 1;
+        let mut lines = Vec::with_capacity(jobs.len() + 1);
+        for job in &jobs {
+            let when = schedule::format_timestamp(job.next_run_at, &schedule::Zone::named(&job.tz));
+            let rel = if job.status == "queued" {
+                "queued behind a turn".to_string()
+            } else if job.next_run_at > now_utc {
+                format!("in {}", schedule::format_duration(job.next_run_at - now_utc))
+            } else {
+                "due now".to_string()
+            };
+            let kind = if job.kind == "cron" {
+                match job.remaining_runs {
+                    Some(n) => format!("cron `{}` ({n} left)", job.spec),
+                    None => format!("cron `{}`", job.spec),
+                }
+            } else {
+                "once".to_string()
+            };
+            let task_tag = if many_tasks {
+                let target = ThreadKey {
+                    channel: platform.channel,
+                    chat_id: job.chat_id.clone(),
+                    topic_id: job.topic_id.clone(),
+                    task_id: job.task_id.clone(),
+                };
+                format!(" [{}] {}", task_number(&target), self.task_title(&target))
+            } else {
+                String::new()
+            };
+            let preview = task_title_from(&job.prompt, &[]);
+            lines.push(format!(
+                "#{id}{task_tag} · {when} ({rel}) · {kind} — {preview}",
+                id = job.id
+            ));
+        }
+        lines.push("Cancel with `/schedules cancel <id|all>`.".to_string());
+        Ok(lines.join("\n"))
+    }
+
+    /// Fire every due scheduled job whose channel is enabled in this process.
+    ///
+    /// Persists the schedule's next state *before* invoking the agent so a
+    /// crash mid-turn never causes an infinite replay loop. If the target task
+    /// has no live session (e.g. after a service restart), [`Self::start_turn`]
+    /// spawns and resumes it automatically; if the task is busy, the prompt is
+    /// queued behind the active turn.
+    async fn fire_due_schedules(&mut self, now_utc: i64) -> Result<()> {
+        let due = self.store.due_schedules(now_utc)?;
+        for job in due {
+            let Some(&channel) = self
+                .channels
+                .keys()
+                .find(|&&name| name == job.channel.as_str())
+            else {
+                // Channel not enabled in this `serve` run; keep the row intact.
+                continue;
+            };
+
+            let key = ThreadKey {
+                channel,
+                chat_id: job.chat_id.clone(),
+                topic_id: job.topic_id.clone(),
+                task_id: job.task_id.clone(),
+            };
+
+            // If this job targeted a subtask that was deleted, retire it quietly.
+            if key.task_id.is_some() && self.store.get(&job.thread_key)?.is_none() {
+                self.store.update_schedule_state(
+                    job.id,
+                    job.last_run_at,
+                    job.next_run_at,
+                    job.remaining_runs,
+                    "cancelled",
+                )?;
+                continue;
+            }
+
+            let kind = schedule::Kind::parse(&job.kind).unwrap_or(schedule::Kind::Once);
+            let late_secs = now_utc.saturating_sub(job.next_run_at);
+
+            if job.misfire_secs > 0 && late_secs > job.misfire_secs {
+                self.handle_misfired_schedule(&key, &job, kind, now_utc, late_secs)?;
+                continue;
+            }
+
+            let zone = schedule::Zone::named(&job.tz);
+            let prompt = if late_secs >= 60 {
+                format!(
+                    "[Scheduled job #{} — scheduled for {}, running {} late after restart/sleep]\n{}",
+                    job.id,
+                    schedule::format_timestamp(job.next_run_at, &zone),
+                    schedule::format_duration(late_secs),
+                    job.prompt
+                )
+            } else {
+                format!("[Scheduled job #{}]\n{}", job.id, job.prompt)
+            };
+            let record = format!("[scheduled #{}] {}", job.id, job.prompt);
+
+            let busy = self.is_busy(&key)
+                || self
+                    .threads
+                    .get(&key)
+                    .is_some_and(|t| t.session.is_busy() || t.pending.is_some());
+            if busy {
+                tracing::info!(
+                    thread = %key,
+                    schedule_id = job.id,
+                    "task busy; queueing due scheduled job"
+                );
+                self.queue_schedule(&key, job.id, prompt, record)?;
+                continue;
+            }
+
+            tracing::info!(thread = %key, schedule_id = job.id, "firing scheduled job");
+            // The row advances as soon as the prompt is handed over, not
+            // before: a job that could not start yet stays recoverable, and a
+            // crash later in the turn does not run it again.
+            match self.start_turn(&key, &prompt, &record).await {
+                Ok(true) => self.advance_fired_schedule(&job, kind, schedule::unix_now())?,
+                Ok(false) => self.queue_schedule(&key, job.id, prompt, record)?,
+                Err(e) => {
+                    self.advance_fired_schedule(&job, kind, schedule::unix_now())?;
+                    tracing::error!(
+                        thread = %key,
+                        schedule_id = job.id,
+                        "starting scheduled job: {e:#}"
+                    );
+                    let _ = self.say(
+                        &key,
+                        &format!("Scheduled job #{} failed to start: {e:#}", job.id),
+                    );
+                }
+            }
+        }
+
+        self.refresh_next_schedule();
+        Ok(())
+    }
+
+    /// Park a due job behind the task's running turn: its row becomes
+    /// `queued`, so it is neither fired twice nor lost by a restart.
+    fn queue_schedule(
+        &mut self,
+        key: &ThreadKey,
+        id: i64,
+        prompt: String,
+        record: String,
+    ) -> Result<()> {
+        self.store.mark_schedule_queued(id)?;
+        self.queued
+            .entry(key.clone())
+            .or_default()
+            .push_back(QueuedPrompt {
+                prompt,
+                record,
+                schedule: Some(id),
+            });
+        Ok(())
+    }
+
+    /// A queued job has run, failed to start or been stopped: its row moves
+    /// on (done, or a cron's next time) and the scheduler is re-armed.
+    fn consume_queued_schedule(&mut self, id: i64) {
+        let result = self.store.schedule(id).and_then(|job| match job {
+            Some(job) if job.status == "queued" => {
+                let kind = schedule::Kind::parse(&job.kind).unwrap_or(schedule::Kind::Once);
+                self.advance_fired_schedule(&job, kind, schedule::unix_now())
+            }
+            _ => Ok(()),
+        });
+        if let Err(e) = result {
+            tracing::error!(schedule_id = id, "advancing a queued scheduled job: {e:#}");
+        }
+        self.refresh_next_schedule();
+    }
+
+    /// Drop queued prompts whose scheduled job is no longer waiting
+    /// (cancelled), so a cancel also reaches one already in the queue.
+    fn prune_queued_schedules(&mut self) {
+        let store = &self.store;
+        for queue in self.queued.values_mut() {
+            queue.retain(|item| match item.schedule {
+                None => true,
+                Some(id) => store
+                    .schedule(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|job| job.status == "queued"),
+            });
+        }
+        self.queued.retain(|_, queue| !queue.is_empty());
+    }
+
+    fn advance_fired_schedule(
+        &self,
+        job: &ScheduledJob,
+        kind: schedule::Kind,
+        now_utc: i64,
+    ) -> Result<()> {
+        if kind == schedule::Kind::Once || job.remaining_runs == Some(1) {
+            self.store
+                .update_schedule_state(job.id, Some(now_utc), job.next_run_at, Some(0), "done")?;
+            return Ok(());
+        }
+
+        let next_rem = job.remaining_runs.map(|n| n.saturating_sub(1));
+        let next_ts = schedule::CronExpr::parse(&job.spec)
+            .ok()
+            .and_then(|c| c.next_after(now_utc, &schedule::Zone::named(&job.tz)));
+        match next_ts {
+            Some(ts) => {
+                self.store
+                    .update_schedule_state(job.id, Some(now_utc), ts, next_rem, "active")?;
+            }
+            None => {
+                self.store.update_schedule_state(
+                    job.id,
+                    Some(now_utc),
+                    job.next_run_at,
+                    next_rem,
+                    "done",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_misfired_schedule(
+        &mut self,
+        key: &ThreadKey,
+        job: &ScheduledJob,
+        kind: schedule::Kind,
+        now_utc: i64,
+        late_secs: i64,
+    ) -> Result<()> {
+        if kind == schedule::Kind::Once || job.remaining_runs == Some(1) {
+            self.store.update_schedule_state(
+                job.id,
+                job.last_run_at,
+                job.next_run_at,
+                job.remaining_runs,
+                "expired",
+            )?;
+            let preview = task_title_from(&job.prompt, &[]);
+            let _ = self.say(
+                key,
+                &format!(
+                    "Scheduled job #{} expired (missed by {} while offline): {}",
+                    job.id,
+                    schedule::format_duration(late_secs),
+                    preview
+                ),
+            );
+            return Ok(());
+        }
+
+        // Recurring cron: skip missed ticks and jump straight to the next future run.
+        let next_ts = schedule::CronExpr::parse(&job.spec)
+            .ok()
+            .and_then(|c| c.next_after(now_utc, &schedule::Zone::named(&job.tz)));
+        match next_ts {
+            Some(ts) => {
+                self.store.update_schedule_state(
+                    job.id,
+                    job.last_run_at,
+                    ts,
+                    job.remaining_runs,
+                    "active",
+                )?;
+                tracing::info!(
+                    thread = %key,
+                    schedule_id = job.id,
+                    late_secs,
+                    next_run_at = ts,
+                    "skipped missed cron run(s) beyond misfire window"
+                );
+            }
+            None => {
+                self.store.update_schedule_state(
+                    job.id,
+                    job.last_run_at,
+                    job.next_run_at,
+                    job.remaining_runs,
+                    "done",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     // ---- control -------------------------------------------------------
 
     /// One `omatether task …` from an agent this core spawned.
@@ -4217,6 +4778,38 @@ impl Core {
                     },
                 );
                 Ok(Reply::ok(format!("Sending {}.", path.display())))
+            }
+
+            Op::ScheduleAdd {
+                after,
+                at,
+                cron,
+                max_runs,
+                misfire_secs,
+                prompt,
+            } => {
+                let text = self.schedule_add(
+                    key,
+                    after.as_deref(),
+                    at.as_deref(),
+                    cron.as_deref(),
+                    max_runs,
+                    misfire_secs,
+                    &prompt,
+                    schedule::unix_now(),
+                    &schedule::Zone::system(),
+                )?;
+                Ok(Reply::ok(text))
+            }
+
+            Op::ScheduleList => {
+                let text = self.format_schedule_list(&platform, schedule::unix_now())?;
+                Ok(Reply::ok(text))
+            }
+
+            Op::ScheduleCancel { ids, all } => {
+                let text = self.schedule_cancel(&platform, &ids, all)?;
+                Ok(Reply::ok(text))
             }
 
             Op::Agent { ref name }
@@ -8959,6 +9552,7 @@ mod tests {
             .push_back(QueuedPrompt {
                 prompt: "queued".into(),
                 record: "queued".into(),
+                schedule: None,
             });
 
         // Running `/new` while focused on a subtask resets the whole chat.
@@ -9099,6 +9693,7 @@ mod tests {
             .push_back(QueuedPrompt {
                 prompt: "second".into(),
                 record: "second".into(),
+                schedule: None,
             });
         core.on_stop(&key).await.unwrap();
         settle().await;
@@ -9478,6 +10073,445 @@ mod tests {
         let after = core.state(&key).unwrap();
         assert_eq!(after.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(after.effort.as_deref(), Some("high"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn schedule_is_idle_when_empty_fires_when_due_and_disarms_after() {
+        let dir = std::env::temp_dir().join(format!("sb-sched-idle-{}", std::process::id()));
+        let channel = CountingChannel::write_only();
+        let key = ThreadKey {
+            channel: "fake",
+            chat_id: "1".into(),
+            topic_id: None,
+            task_id: None,
+        };
+
+        let mut core = Core::new(
+            Store::in_memory().unwrap(),
+            vec![channel.clone()],
+            PathBuf::from("/tmp"),
+            "claude".into(),
+            dir.clone(),
+            dir.join("state"),
+        );
+        // Zero-poll guarantee: no active schedules -> None.
+        assert_eq!(core.next_schedule_at, None);
+
+        let agent = StubAgent::idle();
+        let prompts = agent.prompts.clone();
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(agent),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: false,
+                limited: false,
+            },
+        );
+        core.spawned.insert(key.to_string(), key.clone());
+
+        let base = 1_796_860_800; // 2026-12-10 00:00:00 UTC
+        let reply = core
+            .schedule_add(
+                &key,
+                Some("10m"),
+                None,
+                None,
+                None,
+                None,
+                "re-test wifi",
+                base,
+                &schedule::Zone::utc(),
+            )
+            .unwrap();
+        assert!(reply.contains("Scheduled #1"), "{reply}");
+        assert_eq!(core.next_schedule_at, Some(base + 600));
+
+        // Before due time: nothing fires.
+        core.fire_due_schedules(base + 599).await.unwrap();
+        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(core.next_schedule_at, Some(base + 600));
+
+        // At due time: fires, delivers prompt, marks done, and disarms back to None.
+        core.fire_due_schedules(base + 600).await.unwrap();
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("re-test wifi"), "{}", sent[0]);
+        assert_eq!(core.next_schedule_at, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn scheduled_job_queues_when_task_is_busy_and_runs_after_turn_end() {
+        let dir = std::env::temp_dir().join(format!("sb-sched-busy-{}", std::process::id()));
+        let channel = CountingChannel::write_only();
+        let key = ThreadKey {
+            channel: "fake",
+            chat_id: "1".into(),
+            topic_id: None,
+            task_id: None,
+        };
+
+        let mut core = Core::new(
+            Store::in_memory().unwrap(),
+            vec![channel.clone()],
+            PathBuf::from("/tmp"),
+            "claude".into(),
+            dir.clone(),
+            dir.join("state"),
+        );
+
+        let agent = StubAgent::idle();
+        let prompts = agent.prompts.clone();
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(agent),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: true,
+                limited: false,
+            },
+        );
+
+        let base = 1_796_860_800;
+        core.schedule_add(
+            &key,
+            Some("5m"),
+            None,
+            None,
+            None,
+            None,
+            "morning wifi check",
+            base,
+            &schedule::Zone::utc(),
+        )
+        .unwrap();
+
+        // Due while a turn is running -> queued, not dropped.
+        core.fire_due_schedules(base + 300).await.unwrap();
+        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(core.queued.get(&key).map(VecDeque::len), Some(1));
+        assert_eq!(core.next_schedule_at, None);
+
+        // Once the active turn ends, draining the queue runs the scheduled job.
+        core.on_agent_event(
+            &key,
+            AgentEvent::TurnEnd {
+                ok: true,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("morning wifi check"), "{}", sent[0]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A job queued behind a busy turn used to be marked done and held only
+    /// in memory, so a restart before the turn ended lost it. Its row is now
+    /// `queued`, and the next process runs it.
+    #[tokio::test]
+    async fn a_job_queued_behind_a_turn_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("sb-sched-qrestart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let channel = CountingChannel::write_only();
+        let key = ThreadKey {
+            channel: "fake",
+            chat_id: "1".into(),
+            topic_id: None,
+            task_id: None,
+        };
+        let base = 1_796_860_800;
+        let busy_thread = |agent: StubAgent, running: bool| Thread {
+            session: Box::new(agent),
+            renderer: TurnRenderer::new(),
+            pending: None,
+            auto: true,
+            turn_running: running,
+            limited: false,
+        };
+
+        {
+            let mut core = Core::new(
+                Store::open(&db_path).unwrap(),
+                vec![channel.clone()],
+                PathBuf::from("/tmp"),
+                "claude".into(),
+                dir.clone(),
+                dir.join("state"),
+            );
+            core.threads
+                .insert(key.clone(), busy_thread(StubAgent::idle(), true));
+            core.schedule_add(
+                &key, Some("5m"), None, None, None, None, "night check", base,
+                &schedule::Zone::utc(),
+            )
+            .unwrap();
+            core.fire_due_schedules(base + 300).await.unwrap();
+            assert_eq!(core.queued.get(&key).map(VecDeque::len), Some(1));
+            assert_eq!(core.store.schedule(1).unwrap().unwrap().status, "queued");
+            // The process ends here, the turn still running.
+        }
+
+        let mut core = Core::new(
+            Store::open(&db_path).unwrap(),
+            vec![channel.clone()],
+            PathBuf::from("/tmp"),
+            "claude".into(),
+            dir.clone(),
+            dir.join("state"),
+        );
+        assert_eq!(core.next_schedule_at, Some(base + 300));
+        let agent = StubAgent::idle();
+        let prompts = agent.prompts.clone();
+        core.threads.insert(key.clone(), busy_thread(agent, false));
+        core.fire_due_schedules(base + 400).await.unwrap();
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("night check"), "{}", sent[0]);
+        assert_eq!(core.store.schedule(1).unwrap().unwrap().status, "done");
+        assert_eq!(core.next_schedule_at, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Cancelling a job reaches the copy already waiting in the queue, and
+    /// `/stop` clearing the queue counts as the job's run.
+    #[tokio::test]
+    async fn cancel_and_stop_reach_a_queued_job() {
+        let dir = std::env::temp_dir().join(format!("sb-sched-qcancel-{}", std::process::id()));
+        let channel = CountingChannel::write_only();
+        let key = ThreadKey {
+            channel: "fake",
+            chat_id: "1".into(),
+            topic_id: None,
+            task_id: None,
+        };
+        let mut core = Core::new(
+            Store::in_memory().unwrap(),
+            vec![channel.clone()],
+            PathBuf::from("/tmp"),
+            "claude".into(),
+            dir.clone(),
+            dir.join("state"),
+        );
+        let agent = StubAgent::idle();
+        let prompts = agent.prompts.clone();
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(agent),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: true,
+                limited: false,
+            },
+        );
+        let base = 1_796_860_800;
+        let zone = schedule::Zone::utc();
+        core.schedule_add(&key, Some("5m"), None, None, None, None, "a", base, &zone)
+            .unwrap();
+        core.schedule_add(&key, None, None, Some("*/10 * * * *"), None, None, "b", base, &zone)
+            .unwrap();
+        core.fire_due_schedules(base + 600).await.unwrap();
+        assert_eq!(core.queued.get(&key).map(VecDeque::len), Some(2));
+
+        // Cancel #1: gone from the queue as well as the table.
+        core.schedule_cancel(&key, &[1], false).unwrap();
+        assert_eq!(core.queued.get(&key).map(VecDeque::len), Some(1));
+
+        // /stop clears #2 from the queue; the cron moves to its next time
+        // instead of being stuck as queued.
+        core.on_stop(&key).await.unwrap();
+        assert!(!core.queued.contains_key(&key));
+        let cron = core.store.schedule(2).unwrap().unwrap();
+        assert_eq!(cron.status, "active");
+        assert!(cron.next_run_at > base + 600);
+        assert_eq!(core.next_schedule_at, Some(cron.next_run_at));
+        assert!(prompts.lock().unwrap().is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn scheduled_job_survives_restart_and_misfire_policy_works() {
+        let dir = std::env::temp_dir().join(format!("sb-sched-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("state.db");
+        let channel = CountingChannel::write_only();
+        let key = ThreadKey {
+            channel: "fake",
+            chat_id: "1".into(),
+            topic_id: None,
+            task_id: None,
+        };
+        let base = 1_796_860_800; // 2026-12-10 00:00:00 UTC
+
+        // Process 1: create one-shot (due +600s), late-expire one-shot (+600s, misfire 300s),
+        // and recurring cron (0 2 * * *, misfire 300s), then drop Core ("restart").
+        {
+            let mut core = Core::new(
+                Store::open(&db_path).unwrap(),
+                vec![channel.clone()],
+                PathBuf::from("/tmp"),
+                "claude".into(),
+                dir.clone(),
+                dir.join("state"),
+            );
+            core.schedule_add(
+                &key,
+                Some("10m"),
+                None,
+                None,
+                None,
+                Some(1800),
+                "grace-window job",
+                base,
+                &schedule::Zone::utc(),
+            )
+            .unwrap();
+            core.schedule_add(
+                &key,
+                Some("10m"),
+                None,
+                None,
+                None,
+                Some(300),
+                "too-late job",
+                base,
+                &schedule::Zone::utc(),
+            )
+            .unwrap();
+            core.schedule_add(
+                &key,
+                None,
+                None,
+                Some("0 1 * * *"),
+                None,
+                Some(300),
+                "daily cron",
+                base,
+                &schedule::Zone::utc(),
+            )
+            .unwrap();
+        }
+
+        // Process 2: fresh Core on the same SQLite database loads next_schedule_at automatically.
+        let mut core = Core::new(
+            Store::open(&db_path).unwrap(),
+            vec![channel.clone()],
+            PathBuf::from("/tmp"),
+            "claude".into(),
+            dir.clone(),
+            dir.join("state"),
+        );
+        assert_eq!(core.next_schedule_at, Some(base + 600));
+
+        let agent = StubAgent::idle();
+        let prompts = agent.prompts.clone();
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(agent),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: false,
+                limited: false,
+            },
+        );
+
+        // Simulate coming back 10 minutes late (base + 1200):
+        // - #1 (misfire 1800s) is within grace window -> fires with delay note.
+        // - #2 (misfire 300s) exceeded grace window -> expires and notifies chat.
+        core.fire_due_schedules(base + 1200).await.unwrap();
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("grace-window job"), "{}", sent[0]);
+        assert!(sent[0].contains("late after restart/sleep"), "{}", sent[0]);
+
+        // Next armed time should now be the daily cron at 01:00 UTC (base + 3600).
+        assert_eq!(core.next_schedule_at, Some(base + 3600));
+
+        // Simulate jumping way past the daily cron (base + 5000, >300s late):
+        // cron skips missed run and advances to next day without bursting.
+        core.fire_due_schedules(base + 5000).await.unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        assert_eq!(core.next_schedule_at, Some(base + 3600 + 86_400));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn closing_subtask_and_new_cancel_schedules_and_disarm_loop() {
+        let dir = std::env::temp_dir().join(format!("sb-sched-clean-{}", std::process::id()));
+        let channel = CountingChannel::write_only();
+        let main_key = ThreadKey {
+            channel: "fake",
+            chat_id: "1".into(),
+            topic_id: None,
+            task_id: None,
+        };
+        let sub_key = main_key.with_task(Some("2".into()));
+
+        let mut core = Core::new(
+            Store::in_memory().unwrap(),
+            vec![channel.clone()],
+            PathBuf::from("/tmp"),
+            "claude".into(),
+            dir.clone(),
+            dir.join("state"),
+        );
+        core.state(&main_key).unwrap();
+        core.state(&sub_key).unwrap();
+
+        let base = 1_796_860_800;
+        core.schedule_add(
+            &main_key,
+            Some("2h"),
+            None,
+            None,
+            None,
+            None,
+            "main job",
+            base,
+            &schedule::Zone::utc(),
+        )
+        .unwrap();
+        core.schedule_add(
+            &sub_key,
+            Some("1h"),
+            None,
+            None,
+            None,
+            None,
+            "subtask job",
+            base,
+            &schedule::Zone::utc(),
+        )
+        .unwrap();
+        assert_eq!(core.next_schedule_at, Some(base + 3600));
+
+        // Closing subtask #2 cancels only subtask's schedule; main's stays armed.
+        core.remove_task(&sub_key).await.unwrap();
+        assert_eq!(core.next_schedule_at, Some(base + 7200));
+
+        // `/new` cancels remaining schedules in the chat and disarms the loop.
+        core.on_new(&main_key).await.unwrap();
+        assert_eq!(core.next_schedule_at, None);
 
         std::fs::remove_dir_all(&dir).ok();
     }

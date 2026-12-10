@@ -39,6 +39,8 @@ pub enum Command {
     Effort(EffortRequest),
     /// Hand a file on this machine to the chat.
     Send(String),
+    /// List or cancel persistent scheduled jobs for this chat.
+    Schedules(String),
     /// Report agent, directory, session and whether a turn is running.
     Status,
     /// Show the last finished turn in full, tool calls and all.
@@ -130,6 +132,7 @@ pub fn parse(text: &str) -> Command {
             _ => EffortRequest::Set(rest.to_string()),
         }),
         "/send" => Command::Send(rest.to_string()),
+        "/schedules" => Command::Schedules(rest.to_string()),
         "/log" => Command::Log,
         "/auto" | "/yolo" => Command::Auto(match rest.to_ascii_lowercase().as_str() {
             "" => None,
@@ -166,6 +169,8 @@ omatether — your coding agent, over chat
 /model [name]  which model the agent runs (/model default to undo)
 /effort [lvl]  reasoning effort level (/effort default to undo)
 /send <path>   have the bridge send you a file it made
+/schedules [cancel <id|all>]
+               list or cancel scheduled jobs that survive restarts
 /status        agent, model, directory, session, whether a turn is running
 /log           the last turn in full, every tool call included
 /allow         approve a pending tool call
@@ -363,5 +368,18 @@ mod tests {
     #[test]
     fn cd_without_an_argument_is_still_cd() {
         assert_eq!(parse("/cd"), Command::Cd(String::new()));
+    }
+
+    #[test]
+    fn schedules_command_is_parsed_with_and_without_args() {
+        assert_eq!(parse("/schedules"), Command::Schedules(String::new()));
+        assert_eq!(
+            parse("/schedules cancel 2"),
+            Command::Schedules("cancel 2".into())
+        );
+        assert_eq!(
+            parse("/schedules cancel all"),
+            Command::Schedules("cancel all".into())
+        );
     }
 }
