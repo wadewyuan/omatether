@@ -502,7 +502,7 @@ fn lan_addresses() -> Vec<String> {
 }
 
 fn tailnet_addresses() -> Vec<String> {
-    crate::channel::mcp::tailscale_std()
+    crate::channel::tailnet::tailscale_std()
         .args(["ip", "-4"])
         .output()
         .ok()
@@ -591,7 +591,7 @@ async fn web_config(inbox_dir: PathBuf, state_dir: &Path) -> Result<Option<web::
 async fn magic_dns_name() -> Option<String> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        crate::channel::mcp::tailscale()
+        crate::channel::tailnet::tailscale()
             .args(["status", "--json", "--self", "--peers=false"])
             .output(),
     )

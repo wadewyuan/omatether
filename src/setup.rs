@@ -465,7 +465,7 @@ async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
 
     // Without Tailscale the tailnet half binds nothing, so the LAN is the
     // only way in and the default flips to match.
-    let tailscale = crate::channel::mcp::tailscale_installed();
+    let tailscale = crate::channel::tailnet::tailscale_installed();
     if !tailscale {
         println!("  · no Tailscale here, so only the LAN can reach the page");
     }

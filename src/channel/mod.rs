@@ -8,12 +8,14 @@
 //! there has to arrive whole. [`Channel::can_edit`] is how the core learns
 //! which world it is in without knowing which channel it is talking to.
 
+mod http;
 pub mod inbox;
 mod listen;
 mod markup;
 pub mod mcp;
 pub mod photon;
 pub mod photon_setup;
+pub mod tailnet;
 pub mod telegram;
 pub mod telegram_setup;
 pub mod web;

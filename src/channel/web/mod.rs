@@ -50,6 +50,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
+use hyper::header::HeaderValue;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,7 +58,9 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{inbox, Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey};
+use super::{
+    http, inbox, tailnet, Attachment, Channel, Inbound, InboundKind, MessageId, TaskPick, ThreadKey,
+};
 
 const NAME: &str = "web";
 
@@ -357,10 +360,11 @@ impl Web {
             return;
         }
         if self.modes.local {
-            self.clone().spawn_bind_loop(port, "local", bind_loopback);
+            self.clone()
+                .spawn_bind_loop(port, "local", http::bind_loopback);
         }
         if self.modes.tailnet {
-            self.spawn_bind_loop(port, "tailnet", super::mcp::bind);
+            self.spawn_bind_loop(port, "tailnet", tailnet::bind);
         }
     }
 
@@ -369,38 +373,19 @@ impl Web {
         F: Fn(u16) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Vec<tokio::net::TcpListener>>> + Send,
     {
-        tokio::spawn(async move {
-            let mut warned = false;
-            loop {
-                match bind(port).await {
-                    Ok(listeners) => {
-                        for listener in listeners {
-                            tracing::info!(
-                                "web ({label}) listening on https://{}",
-                                listener
-                                    .local_addr()
-                                    .map(|a| a.to_string())
-                                    .unwrap_or_default()
-                            );
-                            tokio::spawn(self.clone().accept(listener));
-                        }
-                        return;
-                    }
-                    Err(e) => {
-                        if !warned {
-                            tracing::warn!("web ({label}) not serving yet, retrying: {e:#}");
-                            warned = true;
-                        }
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                    }
-                }
-            }
-        });
+        http::spawn_bind_loop(
+            NAME,
+            label,
+            port,
+            |addr| format!("https://{addr}"),
+            bind,
+            move |listener| self.clone().accept(listener),
+        );
     }
 
     fn peer_allowed(&self, ip: IpAddr) -> bool {
-        let ip = tls::canonical(ip);
-        (self.modes.tailnet && super::mcp::in_tailnet(ip))
+        let ip = ip.to_canonical();
+        (self.modes.tailnet && tailnet::in_tailnet(ip))
             || (self.modes.lan && is_lan(ip))
             || (self.modes.local && ip.is_loopback())
     }
@@ -410,73 +395,50 @@ impl Web {
     /// it can already read the config and the store. The Origin check in
     /// [`Web::handle`] is what keeps a page elsewhere from riding along.
     fn pairing_free(&self, peer: IpAddr) -> bool {
-        self.modes.local && tls::canonical(peer).is_loopback()
+        self.modes.local && peer.to_canonical().is_loopback()
     }
 
     async fn accept(self: Arc<Self>, listener: tokio::net::TcpListener) {
-        let listener = match super::listen::Listener::new(listener) {
-            Ok(listener) => listener,
+        let allowed = self.clone();
+        http::accept(
+            NAME,
+            listener,
+            move |ip| allowed.peer_allowed(ip),
+            move |stream, peer| self.clone().serve_connection(stream, peer),
+        )
+        .await;
+    }
+
+    /// TLS, then HTTP/1 with upgrades for the WebSocket.
+    async fn serve_connection(self: Arc<Self>, stream: tokio::net::TcpStream, peer: SocketAddr) {
+        let local = match stream.local_addr() {
+            Ok(addr) => addr.ip(),
+            Err(_) => return,
+        };
+        let config = match self.tls.config_for(local) {
+            Ok(config) => config,
             Err(e) => {
-                tracing::warn!("web: cannot accept on this listener: {e}");
+                tracing::warn!("web: no certificate for {local}: {e:#}");
                 return;
             }
         };
-        loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!("web accept: {e}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            };
-            if !self.peer_allowed(peer.ip()) {
-                tracing::warn!(
-                    %peer,
-                    "web: refused a connection from outside {}",
-                    self.modes.label()
-                );
-                continue;
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+            Ok(Ok(tls)) => tls,
+            // Expected once per phone before the CA is installed: the
+            // browser hangs up on a certificate it does not trust yet.
+            Ok(Err(e)) => {
+                tracing::debug!(%peer, "web: TLS handshake: {e}");
+                return;
             }
-            let this = self.clone();
-            tokio::spawn(async move {
-                let local = match stream.local_addr() {
-                    Ok(addr) => addr.ip(),
-                    Err(_) => return,
-                };
-                let config = match this.tls.config_for(local) {
-                    Ok(config) => config,
-                    Err(e) => {
-                        tracing::warn!("web: no certificate for {local}: {e:#}");
-                        return;
-                    }
-                };
-                let acceptor = tokio_rustls::TlsAcceptor::from(config);
-                let tls =
-                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                        Ok(Ok(tls)) => tls,
-                        // Expected once per phone before the CA is installed: the
-                        // browser hangs up on a certificate it does not trust yet.
-                        Ok(Err(e)) => {
-                            tracing::debug!(%peer, "web: TLS handshake: {e}");
-                            return;
-                        }
-                        Err(_) => return,
-                    };
-                let service = hyper::service::service_fn(move |request| {
-                    let this = this.clone();
-                    async move { Ok::<_, std::convert::Infallible>(this.handle(request, peer).await) }
-                });
-                let io = hyper_util::rt::TokioIo::new(tls);
-                if let Err(e) = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, service)
-                    .with_upgrades()
-                    .await
-                {
-                    tracing::debug!(%peer, "web connection: {e}");
-                }
-            });
-        }
+            Err(_) => return,
+        };
+        let this = self;
+        http::serve_http1(NAME, peer, tls, true, move |request| {
+            let this = this.clone();
+            async move { with_security_headers(this.handle(request, peer).await) }
+        })
+        .await;
     }
 
     async fn handle(
@@ -497,7 +459,7 @@ impl Web {
                     .and_then(|h| h.to_str().ok())
                     .unwrap_or_default();
                 if origin.to_str().ok() != Some(&format!("https://{host}")) {
-                    return plain(StatusCode::FORBIDDEN, "cross-origin requests are refused");
+                    return http::plain(StatusCode::FORBIDDEN, "cross-origin requests are refused");
                 }
             }
         }
@@ -505,55 +467,60 @@ impl Web {
         match (method, path.as_str()) {
             (Method::GET, "/ws") => self.upgrade(request, peer),
             (Method::GET, "/ca.crt") => {
-                let mut response = bytes_response(
+                let mut response = http::response(
                     StatusCode::OK,
                     "application/x-x509-ca-cert",
                     Bytes::copy_from_slice(self.tls.ca_der()),
                 );
                 response.headers_mut().insert(
                     hyper::header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"omatether-ca.crt\"".parse().unwrap(),
+                    hyper::header::HeaderValue::from_static(
+                        "attachment; filename=\"omatether-ca.crt\"",
+                    ),
                 );
                 response
             }
             (Method::POST, "/api/pair") => self.pair(request, peer).await,
             (Method::GET, "/api/push/key") => match &self.push {
-                Some(push) => json_response(StatusCode::OK, &json!({ "key": push.public_key() })),
-                None => plain(StatusCode::NOT_FOUND, "notifications are not set up here"),
+                Some(push) => http::json(StatusCode::OK, &json!({ "key": push.public_key() })),
+                None => http::plain(StatusCode::NOT_FOUND, "notifications are not set up here"),
             },
             (Method::POST, "/api/push/subscribe" | "/api/push/unsubscribe") => {
                 match self.authenticate(request.headers(), peer.ip()) {
                     Ok(device) => self.subscription(request, &device, &path).await,
-                    Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
+                    Err(e) => http::plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
                 }
             }
             (Method::POST, "/api/upload") => {
                 match self.authenticate(request.headers(), peer.ip()) {
                     Ok(device) => self.upload(request, &device).await,
-                    Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
+                    Err(e) => http::plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
                 }
             }
             (Method::GET, p) if p.starts_with("/api/file/") => {
                 match self.authenticate(request.headers(), peer.ip()) {
                     Ok(_) => self.file(&p["/api/file/".len()..]).await,
-                    Err(e) => plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
+                    Err(e) => http::plain(StatusCode::UNAUTHORIZED, &format!("{e:#}")),
                 }
             }
             (Method::GET, p) => match page::asset(p) {
                 Some((mime, body)) => {
                     let mut response =
-                        bytes_response(StatusCode::OK, mime, Bytes::from_static(body));
+                        http::response(StatusCode::OK, mime, Bytes::from_static(body));
                     let headers = response.headers_mut();
-                    headers.insert(hyper::header::CACHE_CONTROL, "no-cache".parse().unwrap());
+                    headers.insert(
+                        hyper::header::CACHE_CONTROL,
+                        hyper::header::HeaderValue::from_static("no-cache"),
+                    );
                     headers.insert(
                         hyper::header::CONTENT_SECURITY_POLICY,
-                        page::CSP.parse().unwrap(),
+                        hyper::header::HeaderValue::from_static(page::CSP),
                     );
                     response
                 }
-                None => plain(StatusCode::NOT_FOUND, "not found"),
+                None => http::plain(StatusCode::NOT_FOUND, "not found"),
             },
-            _ => plain(StatusCode::METHOD_NOT_ALLOWED, "not allowed"),
+            _ => http::plain(StatusCode::METHOD_NOT_ALLOWED, "not allowed"),
         }
     }
 
@@ -594,7 +561,7 @@ impl Web {
                 failures.pop_front();
             }
             if failures.len() >= PAIR_FAILURES {
-                return plain(
+                return http::plain(
                     StatusCode::TOO_MANY_REQUESTS,
                     "too many wrong codes; wait ten minutes",
                 );
@@ -602,7 +569,7 @@ impl Web {
         }
         let body = match Limited::new(request.into_body(), 4096).collect().await {
             Ok(body) => body.to_bytes(),
-            Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large"),
+            Err(_) => return http::plain(StatusCode::PAYLOAD_TOO_LARGE, "too large"),
         };
         let code = serde_json::from_slice::<Value>(&body)
             .ok()
@@ -618,23 +585,24 @@ impl Web {
             Ok(Some((name, key))) => {
                 tracing::info!(%peer, device = %name, "web: device paired");
                 let mut response =
-                    json_response(StatusCode::OK, &json!({ "key": key, "device": name }));
-                response
-                    .headers_mut()
-                    .insert(hyper::header::CACHE_CONTROL, "no-store".parse().unwrap());
+                    http::json(StatusCode::OK, &json!({ "key": key, "device": name }));
+                response.headers_mut().insert(
+                    hyper::header::CACHE_CONTROL,
+                    hyper::header::HeaderValue::from_static("no-store"),
+                );
                 response
             }
             Ok(None) => {
                 self.failures.lock().unwrap().push_back(Instant::now());
                 tracing::warn!(%peer, "web: pairing with a code nobody offered");
-                plain(
+                http::plain(
                     StatusCode::NOT_FOUND,
                     "that code is not valid or has expired; run `omatether web pair <name>` again",
                 )
             }
             Err(e) => {
                 tracing::error!("web: pairing: {e:#}");
-                plain(StatusCode::INTERNAL_SERVER_ERROR, "could not pair")
+                http::plain(StatusCode::INTERNAL_SERVER_ERROR, "could not pair")
             }
         }
     }
@@ -655,14 +623,14 @@ impl Web {
             .and_then(|v| v.to_str().ok())
             .filter(|m| !m.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| super::mcp::mime_for(&name).to_string());
+            .unwrap_or_else(|| http::mime_for(&name).to_string());
         let body = match Limited::new(request.into_body(), inbox::MAX_BYTES as usize)
             .collect()
             .await
         {
             Ok(body) => body.to_bytes(),
             Err(_) => {
-                return plain(
+                return http::plain(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &format!("over the {} limit", inbox::human(inbox::MAX_BYTES)),
                 )
@@ -682,7 +650,7 @@ impl Web {
                 saved,
             },
         );
-        json_response(StatusCode::OK, &json!({ "id": id }))
+        http::json(StatusCode::OK, &json!({ "id": id }))
     }
 
     /// A page turning notifications on or off for itself.
@@ -693,11 +661,11 @@ impl Web {
         path: &str,
     ) -> Response<Full<Bytes>> {
         let Some(push) = &self.push else {
-            return plain(StatusCode::NOT_FOUND, "notifications are not set up here");
+            return http::plain(StatusCode::NOT_FOUND, "notifications are not set up here");
         };
         let body = match Limited::new(request.into_body(), 8192).collect().await {
             Ok(body) => body.to_bytes(),
-            Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large"),
+            Err(_) => return http::plain(StatusCode::PAYLOAD_TOO_LARGE, "too large"),
         };
         let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let field = |pointer: &str| {
@@ -720,9 +688,9 @@ impl Web {
         match result {
             Ok(()) => {
                 tracing::info!(%device, "web: notifications {}", if path.ends_with("/unsubscribe") { "off" } else { "on" });
-                json_response(StatusCode::OK, &json!({ "ok": true }))
+                http::json(StatusCode::OK, &json!({ "ok": true }))
             }
-            Err(e) => plain(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+            Err(e) => http::plain(StatusCode::BAD_REQUEST, &format!("{e:#}")),
         }
     }
 
@@ -794,18 +762,18 @@ impl Web {
 
     async fn file(&self, id: &str) -> Response<Full<Bytes>> {
         let Some((path, mime)) = self.state.lock().unwrap().files.get(id).cloned() else {
-            return plain(StatusCode::NOT_FOUND, "no such file");
+            return http::plain(StatusCode::NOT_FOUND, "no such file");
         };
         match tokio::fs::read(&path).await {
             Ok(bytes) => {
-                let mut response = bytes_response(StatusCode::OK, &mime, Bytes::from(bytes));
+                let mut response = http::response(StatusCode::OK, &mime, Bytes::from(bytes));
                 response.headers_mut().insert(
                     hyper::header::CACHE_CONTROL,
-                    "private, max-age=86400".parse().unwrap(),
+                    hyper::header::HeaderValue::from_static("private, max-age=86400"),
                 );
                 response
             }
-            Err(e) => plain(StatusCode::GONE, &format!("the file is gone: {e}")),
+            Err(e) => http::plain(StatusCode::GONE, &format!("the file is gone: {e}")),
         }
     }
 
@@ -820,10 +788,10 @@ impl Web {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
         let Some(key) = request.headers().get("sec-websocket-key").cloned() else {
-            return plain(StatusCode::BAD_REQUEST, "a WebSocket upgrade is expected");
+            return http::plain(StatusCode::BAD_REQUEST, "a WebSocket upgrade is expected");
         };
         if !upgrade {
-            return plain(StatusCode::BAD_REQUEST, "a WebSocket upgrade is expected");
+            return http::plain(StatusCode::BAD_REQUEST, "a WebSocket upgrade is expected");
         }
         let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
         let upgrading = hyper::upgrade::on(&mut request);
@@ -847,8 +815,14 @@ impl Web {
         let mut response = Response::new(Full::new(Bytes::new()));
         *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
         let headers = response.headers_mut();
-        headers.insert(hyper::header::UPGRADE, "websocket".parse().unwrap());
-        headers.insert(hyper::header::CONNECTION, "Upgrade".parse().unwrap());
+        headers.insert(
+            hyper::header::UPGRADE,
+            hyper::header::HeaderValue::from_static("websocket"),
+        );
+        headers.insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("Upgrade"),
+        );
         headers.insert("sec-websocket-accept", accept.parse().unwrap());
         response
     }
@@ -1277,7 +1251,7 @@ impl Channel for Web {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_string());
-        let mime = super::mcp::mime_for(&name).to_string();
+        let mime = http::mime_for(&name).to_string();
         let file = uuid::Uuid::new_v4().simple().to_string();
         self.state
             .lock()
@@ -1355,8 +1329,8 @@ fn is_one_shot_choices(choices: &[Choice]) -> bool {
 /// A private or link-local LAN address — excluding loopback (which belongs
 /// to `local` mode) and Tailscale's ULA range (which belongs to `tailnet`).
 fn is_lan(ip: IpAddr) -> bool {
-    let ip = tls::canonical(ip);
-    if super::mcp::in_tailnet(ip) {
+    let ip = ip.to_canonical();
+    if tailnet::in_tailnet(ip) {
         return false;
     }
     match ip {
@@ -1384,36 +1358,6 @@ async fn bind_wildcard(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
         .await
         .with_context(|| format!("binding port {port}"))?]),
     }
-}
-
-/// Listeners on this machine's own loopback, for the `local` mode. Both
-/// families are tried: a host with IPv6 off refuses `[::1]` and still has
-/// `127.0.0.1`, and the reverse is rare but not the failure worth stopping
-/// for. An address that will not bind is skipped, not fatal — the mode is
-/// up as long as one family answered.
-pub(super) async fn bind_loopback(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
-    let mut listeners = Vec::new();
-    let mut last_error = None;
-    for ip in [
-        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-    ] {
-        let addr = SocketAddr::new(ip, port);
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => listeners.push(listener),
-            Err(e) => {
-                tracing::debug!("not listening on {addr}: {e}");
-                last_error = Some(e);
-            }
-        }
-    }
-    if listeners.is_empty() {
-        match last_error {
-            Some(e) => bail!("binding loopback port {port}: {e}"),
-            None => bail!("no loopback address to bind on port {port}"),
-        }
-    }
-    Ok(listeners)
 }
 
 // ---- pairing codes ------------------------------------------------------------
@@ -1461,33 +1405,21 @@ pub fn offer_pairing(devices: &Path, name: &str, minutes: u64) -> Result<String>
 
 // ---- http helpers ---------------------------------------------------------------
 
-fn bytes_response(status: StatusCode, mime: &str, body: Bytes) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body));
-    *response.status_mut() = status;
+/// What every answer from this server carries: it is a page of its own, never
+/// framed, sniffed or referred from.
+fn with_security_headers(mut response: http::HttpResponse) -> http::HttpResponse {
     let headers = response.headers_mut();
-    if let Ok(mime) = mime.parse() {
-        headers.insert(hyper::header::CONTENT_TYPE, mime);
-    }
-    headers.insert("x-content-type-options", "nosniff".parse().unwrap());
-    headers.insert("referrer-policy", "no-referrer".parse().unwrap());
-    headers.insert("x-frame-options", "DENY".parse().unwrap());
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     headers.insert(
         hyper::header::STRICT_TRANSPORT_SECURITY,
-        "max-age=31536000".parse().unwrap(),
+        HeaderValue::from_static("max-age=31536000"),
     );
     response
-}
-
-fn plain(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
-    bytes_response(
-        status,
-        "text/plain; charset=utf-8",
-        Bytes::from(format!("{text}\n")),
-    )
-}
-
-fn json_response(status: StatusCode, value: &Value) -> Response<Full<Bytes>> {
-    bytes_response(status, "application/json", Bytes::from(value.to_string()))
 }
 
 /// `encodeURIComponent`, undone. Bytes that do not decode are kept as typed.

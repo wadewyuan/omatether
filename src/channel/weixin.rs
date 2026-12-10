@@ -515,7 +515,7 @@ impl Weixin {
                 }
                 Err(e) => {
                     tracing::warn!(thread = %thread, "weixin: fetching {}: {e:#}", want.name);
-                    let mime = super::mcp::mime_for(&want.name).to_string();
+                    let mime = super::http::mime_for(&want.name).to_string();
                     (want.name.clone(), mime, want.size, Err(format!("{e:#}")))
                 }
             };
@@ -577,7 +577,7 @@ impl Weixin {
             }
             _ => (
                 want.name.clone(),
-                super::mcp::mime_for(&want.name).to_string(),
+                super::http::mime_for(&want.name).to_string(),
             ),
         };
         let path = inbox::save(&self.inbox_dir, thread, &name, &plain)

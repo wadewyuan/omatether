@@ -51,7 +51,9 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
-use super::{inbox, Attachment, Audience, Channel, Inbound, InboundKind, MessageId, ThreadKey};
+use super::{
+    http, inbox, tailnet, Attachment, Audience, Channel, Inbound, InboundKind, MessageId, ThreadKey,
+};
 
 /// The name this channel puts in a [`ThreadKey`].
 const NAME: &str = "mcp";
@@ -244,18 +246,15 @@ impl Mcp {
     }
 
     /// Bind and serve, retrying in the background until the addresses exist.
-    /// Returns at once.
-    ///
-    /// At boot this service can start before tailscaled has an address, and
-    /// failing the whole bridge for that would take Telegram down with it. The
-    /// loopback binds on its own loop, so a slow Tailscale never holds it up.
+    /// Returns at once. The loopback binds on its own loop, so a slow
+    /// Tailscale never holds it up.
     pub fn serve(self: Arc<Self>, port: u16) {
         if self.modes.local {
             self.clone()
-                .spawn_bind_loop(port, "local", super::web::bind_loopback);
+                .spawn_bind_loop(port, "local", http::bind_loopback);
         }
         if self.modes.tailnet {
-            self.spawn_bind_loop(port, "tailnet", bind);
+            self.spawn_bind_loop(port, "tailnet", tailnet::bind);
         }
     }
 
@@ -264,95 +263,56 @@ impl Mcp {
         F: Fn(u16) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Vec<tokio::net::TcpListener>>> + Send,
     {
-        tokio::spawn(async move {
-            let mut warned = false;
-            loop {
-                match bind(port).await {
-                    Ok(listeners) => {
-                        for listener in listeners {
-                            tracing::info!(
-                                "mcp ({label}) listening on http://{}/mcp",
-                                listener
-                                    .local_addr()
-                                    .map(|a| a.to_string())
-                                    .unwrap_or_default()
-                            );
-                            tokio::spawn(self.clone().accept(listener));
-                        }
-                        return;
-                    }
-                    Err(e) => {
-                        if !warned {
-                            tracing::warn!("mcp ({label}) not serving yet, retrying: {e:#}");
-                            warned = true;
-                        }
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                    }
-                }
-            }
-        });
+        http::spawn_bind_loop(
+            NAME,
+            label,
+            port,
+            |addr| format!("http://{addr}/mcp"),
+            bind,
+            move |listener| self.clone().accept(listener),
+        );
     }
 
     /// Whether a connection from `ip` is one of the enabled modes'.
     fn peer_allowed(&self, ip: IpAddr) -> bool {
-        let ip = canonical(ip);
-        (self.modes.tailnet && in_tailnet(ip)) || (self.modes.local && ip.is_loopback())
+        let ip = ip.to_canonical();
+        (self.modes.tailnet && tailnet::in_tailnet(ip)) || (self.modes.local && ip.is_loopback())
     }
 
     async fn accept(self: Arc<Self>, listener: tokio::net::TcpListener) {
-        let listener = match super::listen::Listener::new(listener) {
-            Ok(listener) => listener,
-            Err(e) => {
-                tracing::warn!("mcp: cannot accept on this listener: {e}");
-                return;
-            }
-        };
-        loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!("mcp accept: {e}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            };
-            if !self.peer_allowed(peer.ip()) {
-                tracing::warn!(%peer, "mcp: refused a connection from outside the enabled modes");
-                continue;
-            }
-            let this = self.clone();
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |request| {
+        let allowed = self.clone();
+        http::accept(
+            NAME,
+            listener,
+            move |ip| allowed.peer_allowed(ip),
+            move |stream, peer| {
+                let this = self.clone();
+                http::serve_http1(NAME, peer, stream, false, move |request| {
                     let this = this.clone();
-                    async move { Ok::<_, std::convert::Infallible>(this.handle(request, peer).await) }
-                });
-                let io = hyper_util::rt::TokioIo::new(stream);
-                if let Err(e) = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, service)
-                    .await
-                {
-                    tracing::debug!(%peer, "mcp connection: {e}");
-                }
-            });
-        }
+                    async move { this.handle(request, peer).await }
+                })
+            },
+        )
+        .await;
     }
 
     async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<Full<Bytes>> {
         let path = request.uri().path().to_string();
         if path != "/mcp" && path != "/claim" {
-            return plain(StatusCode::NOT_FOUND, "not found; the endpoint is /mcp");
+            return http::plain(StatusCode::NOT_FOUND, "not found; the endpoint is /mcp");
         }
         // A browser sends Origin; an agent's MCP client does not. Refusing it
         // is what stops a web page open on a tailnet device from reaching in
         // by DNS rebinding, which the spec asks every HTTP server to prevent.
         if request.headers().contains_key(hyper::header::ORIGIN) {
-            return plain(StatusCode::FORBIDDEN, "browser requests are not accepted");
+            return http::plain(StatusCode::FORBIDDEN, "browser requests are not accepted");
         }
         if request.method() != Method::POST {
-            let mut response = plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
-            response
-                .headers_mut()
-                .insert(hyper::header::ALLOW, "POST".parse().unwrap());
+            let mut response = http::plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
+            response.headers_mut().insert(
+                hyper::header::ALLOW,
+                hyper::header::HeaderValue::from_static("POST"),
+            );
             return response;
         }
 
@@ -360,7 +320,7 @@ impl Mcp {
             Ok(caller) => caller,
             Err(e) => {
                 tracing::warn!(%peer, "mcp: refused: {e:#}");
-                return plain(StatusCode::FORBIDDEN, &format!("{e:#}"));
+                return http::plain(StatusCode::FORBIDDEN, &format!("{e:#}"));
             }
         };
         if path == "/claim" {
@@ -372,7 +332,7 @@ impl Mcp {
                 tracing::warn!(%peer, node = %caller.node, "mcp: refused: {e:#}");
                 // No WWW-Authenticate: that header sends MCP clients off on
                 // OAuth discovery, and there is no OAuth here to find.
-                return plain(StatusCode::UNAUTHORIZED, &format!("{e:#}"));
+                return http::plain(StatusCode::UNAUTHORIZED, &format!("{e:#}"));
             }
         }
 
@@ -381,12 +341,12 @@ impl Mcp {
             .await
         {
             Ok(body) => body.to_bytes(),
-            Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
+            Err(_) => return http::plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
         };
         let message: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(e) => {
-                return json_response(
+                return http::json(
                     StatusCode::BAD_REQUEST,
                     &rpc_error(Value::Null, -32700, &format!("parse error: {e}")),
                 )
@@ -414,8 +374,8 @@ impl Mcp {
                 *response.status_mut() = StatusCode::ACCEPTED;
                 response
             }
-            1 if !body.starts_with(b"[") => json_response(StatusCode::OK, &replies[0]),
-            _ => json_response(StatusCode::OK, &Value::Array(replies)),
+            1 if !body.starts_with(b"[") => http::json(StatusCode::OK, &replies[0]),
+            _ => http::json(StatusCode::OK, &Value::Array(replies)),
         }
     }
 
@@ -565,7 +525,7 @@ impl Mcp {
             let mime = file
                 .get("mime_type")
                 .and_then(Value::as_str)
-                .unwrap_or_else(|| mime_for(&name))
+                .unwrap_or_else(|| http::mime_for(&name))
                 .to_string();
             let size = bytes.as_ref().map_or(0, |b| b.len() as u64);
             let saved = bytes.and_then(|bytes| {
@@ -779,15 +739,16 @@ impl Mcp {
         match claimed {
             Ok(Some((name, key))) => {
                 tracing::info!(%peer, node = %caller.node, key = %name, "mcp: key claimed");
-                let mut response = plain(StatusCode::OK, &format!("{key}\n"));
-                response
-                    .headers_mut()
-                    .insert(hyper::header::CACHE_CONTROL, "no-store".parse().unwrap());
+                let mut response = http::plain(StatusCode::OK, &format!("{key}\n"));
+                response.headers_mut().insert(
+                    hyper::header::CACHE_CONTROL,
+                    hyper::header::HeaderValue::from_static("no-store"),
+                );
                 response
             }
             Ok(None) => {
                 tracing::warn!(%peer, node = %caller.node, "mcp: claim with no key waiting");
-                plain(
+                http::plain(
                     StatusCode::NOT_FOUND,
                     &format!(
                         "no key is waiting for {}. Ask the owner to offer one \
@@ -798,7 +759,7 @@ impl Mcp {
             }
             Err(e) => {
                 tracing::error!("mcp: claim: {e:#}");
-                plain(StatusCode::INTERNAL_SERVER_ERROR, "could not issue the key")
+                http::plain(StatusCode::INTERNAL_SERVER_ERROR, "could not issue the key")
             }
         }
     }
@@ -833,7 +794,7 @@ impl Mcp {
     /// A loopback caller in `local` mode is this machine, and is not looked
     /// up; the allowlist names tailnet devices and does not apply to it.
     async fn identify(&self, ip: IpAddr) -> Result<Caller> {
-        if self.modes.local && canonical(ip).is_loopback() {
+        if self.modes.local && ip.to_canonical().is_loopback() {
             return Ok(Caller {
                 key: String::new(),
                 node: LOCAL_NODE.to_string(),
@@ -944,7 +905,7 @@ impl Channel for Mcp {
         Ok(self.push(
             thread,
             Item::File {
-                mime: mime_for(&name).to_string(),
+                mime: http::mime_for(&name).to_string(),
                 name,
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
                 caption: caption.to_string(),
@@ -1000,108 +961,11 @@ fn offer_is_for(offer: &crate::mcp_keys::Offer, caller: &Caller) -> bool {
     }
 }
 
-/// An IPv4-mapped IPv6 address as the IPv4 one it is.
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
-}
-
 // ---- tailnet ----------------------------------------------------------------
-
-/// Whether an address is one Tailscale hands out: 100.64.0.0/10, or its
-/// IPv6 range fd7a:115c:a1e0::/48.
-pub(super) fn in_tailnet(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 100 && (64..128).contains(&b)
-        }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => in_tailnet(IpAddr::V4(v4)),
-            None => {
-                let s = v6.segments();
-                s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
-            }
-        },
-    }
-}
-
-/// The Tailscale CLI. On Linux and with Homebrew's `tailscale` it is on
-/// `PATH`. The macOS apps keep it inside the bundle, and the Windows installer
-/// puts it under `Program Files\Tailscale\tailscale.exe`.
-pub(crate) fn tailscale() -> tokio::process::Command {
-    crate::platform::tokio_command(tailscale_program(
-        crate::agent::on_path("tailscale"),
-        Path::new(APP_CLI).is_file(),
-    ))
-}
-
-pub(crate) fn tailscale_std() -> std::process::Command {
-    crate::platform::std_command(tailscale_program(
-        crate::agent::on_path("tailscale"),
-        Path::new(APP_CLI).is_file(),
-    ))
-}
-
-#[cfg(not(windows))]
-const APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
-#[cfg(windows)]
-const APP_CLI: &str = r"C:\Program Files\Tailscale\tailscale.exe";
-
-/// Whether this machine has a Tailscale CLI at all, on `PATH` or in the app.
-pub(crate) fn tailscale_installed() -> bool {
-    crate::agent::on_path("tailscale") || Path::new(APP_CLI).is_file()
-}
-
-fn tailscale_program(on_path: bool, app_cli: bool) -> &'static str {
-    if !on_path && app_cli {
-        APP_CLI
-    } else {
-        "tailscale"
-    }
-}
-
-/// Listen on every Tailscale address this machine has.
-pub(super) async fn bind(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
-    let mut addresses = Vec::new();
-    for family in ["-4", "-6"] {
-        let output = tailscale()
-            .args(["ip", family])
-            .output()
-            .await
-            .context("running `tailscale ip`")?;
-        if output.status.success() {
-            addresses.extend(
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| line.trim().parse::<IpAddr>().ok())
-                    .filter(|ip| in_tailnet(*ip)),
-            );
-        }
-    }
-    if addresses.is_empty() {
-        bail!("Tailscale has no address yet — is it up?");
-    }
-
-    let mut listeners = Vec::new();
-    let mut last_error = None;
-    for ip in addresses {
-        match tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await {
-            Ok(listener) => listeners.push(listener),
-            Err(e) => last_error = Some(anyhow::anyhow!("binding {ip}:{port}: {e}")),
-        }
-    }
-    match (listeners.is_empty(), last_error) {
-        (true, Some(e)) => Err(e),
-        _ => Ok(listeners),
-    }
-}
 
 /// Ask tailscaled who is at `ip`. Fails for anything not on the tailnet.
 async fn whois(ip: IpAddr) -> Result<Caller> {
-    let output = tailscale()
+    let output = tailnet::tailscale()
         .args(["whois", "--json", &ip.to_string()])
         .output()
         .await
@@ -1296,58 +1160,9 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn json_response(status: StatusCode, value: &Value) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        hyper::header::CONTENT_TYPE,
-        "application/json".parse().unwrap(),
-    );
-    response
-}
-
-fn plain(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(text.to_string())));
-    *response.status_mut() = status;
-    response
-}
-
-pub(super) fn mime_for(name: &str) -> &'static str {
-    let ext = name
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "json" => "application/json",
-        "txt" | "log" | "md" | "csv" | "rs" | "py" | "sh" | "toml" | "yaml" | "yml" => "text/plain",
-        "html" => "text/html",
-        "zip" => "application/zip",
-        "mp4" => "video/mp4",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        _ => "application/octet-stream",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_macos_app_cli_is_used_only_when_nothing_is_on_path() {
-        assert_eq!(tailscale_program(true, true), "tailscale");
-        assert_eq!(tailscale_program(true, false), "tailscale");
-        assert_eq!(tailscale_program(false, true), APP_CLI);
-        // Neither: the spawn fails naming `tailscale`, which is the thing to install.
-        assert_eq!(tailscale_program(false, false), "tailscale");
-    }
 
     fn test_config() -> Config {
         Config {
@@ -1601,30 +1416,6 @@ mod tests {
         assert!(!offer_is_for(&offer("local"), &named_local));
         assert!(offer_is_for(&offer("macbook-air"), &caller()));
         assert!(offer_is_for(&offer("MacBook-Air"), &caller()));
-    }
-
-    #[test]
-    fn only_tailscale_addresses_are_in_the_tailnet() {
-        for ok in [
-            "100.64.0.1",
-            "100.89.169.35",
-            "100.127.255.254",
-            "fd7a:115c:a1e0::1",
-            "::ffff:100.90.1.1",
-        ] {
-            assert!(in_tailnet(ok.parse().unwrap()), "{ok}");
-        }
-        for no in [
-            "100.63.255.255",
-            "100.128.0.1",
-            "192.168.1.10",
-            "127.0.0.1",
-            "10.0.0.1",
-            "::1",
-            "fd7a:115c:a1e1::1",
-        ] {
-            assert!(!in_tailnet(no.parse().unwrap()), "{no}");
-        }
     }
 
     #[test]
