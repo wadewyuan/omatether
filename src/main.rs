@@ -894,7 +894,7 @@ async fn serve(
         channels.push(photon);
     }
 
-    if let Some(weixin) = start_weixin(&state_dir).await? {
+    if let Some(weixin) = start_weixin(&state_dir, inbox_dir.clone()).await? {
         merge(weixin.clone().start_polling(), inbound_tx.clone());
         channels.push(weixin);
     }
@@ -1021,7 +1021,7 @@ async fn start_photon(
 
 /// WeChat is configured when a bot token is present: `omatether
 /// weixin-setup` writes it, with the bot's id and the one person it answers.
-async fn start_weixin(state_dir: &Path) -> Result<Option<Arc<weixin::Weixin>>> {
+async fn start_weixin(state_dir: &Path, inbox_dir: PathBuf) -> Result<Option<Arc<weixin::Weixin>>> {
     let token = match std::env::var("OMATETHER_WEIXIN_TOKEN") {
         Ok(token) if !token.trim().is_empty() => token,
         _ => return Ok(None),
@@ -1043,6 +1043,7 @@ async fn start_weixin(state_dir: &Path) -> Result<Option<Arc<weixin::Weixin>>> {
         base_url,
         allowed_users: allowed.clone(),
         state_dir: state_dir.to_path_buf(),
+        inbox_dir,
     })?);
     channel.notify_start().await;
     tracing::info!(

@@ -491,8 +491,15 @@ end to end on 2026-12-10.
 - **-14 is an expired session**: the poller logs it and sleeps an hour; the
   fix is `omatether weixin-setup` and a restart.
 - `message_type` 2 is our own echo and is dropped; group messages and
-  senders off the allowlist are dropped too. Pictures, files and video are
-  not handled yet (the CDN uses AES-128-ECB) — a later phase.
+  senders off the allowlist are dropped too.
+- **Pictures, files and videos** travel through WeChat's CDN
+  (`src/channel/weixin_media.rs`), AES-128-ECB with PKCS#7 padding (`aes` +
+  `md-5`). Inbound items are fetched only after the allowlist check and saved
+  to the inbox (voice stays WeChat's own transcript because its audio is SILK).
+  Outbound files request an upload URL via `ilink/bot/getuploadurl`, POST the
+  ciphertext to the CDN (`x-encrypted-param`), and send the media item with
+  `aes_key` encoded as base64 of the 32-char hex key (captions go first as a
+  separate text message).
 - `X-WECHAT-UIN` is a fresh random u32 per request, as the reference does.
 
 ## Telegram

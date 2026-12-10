@@ -24,9 +24,10 @@
 //! * **Direct messages only.** The bot identity cannot really join ordinary
 //!   groups, and group events are not delivered to it.
 //!
-//! Text only for now: pictures and files travel through an AES-encrypted CDN
-//! and are a later step. One that arrives is named in the prompt so the
-//! agent can say it did not get it.
+//! Pictures, files and videos travel through an AES-encrypted CDN
+//! (`weixin_media.rs`): inbound ones are fetched into the inbox like any other
+//! channel's, outbound ones are encrypted and uploaded. Voice stays words —
+//! WeChat's own transcript — because its audio is SILK, which no agent reads.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -40,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::{Channel, Inbound, InboundKind, MessageId, ThreadKey};
+use super::weixin_media::{self as media, Kind};
+use super::{inbox, Attachment, Channel, Inbound, InboundKind, MessageId, ThreadKey};
 
 pub const CHANNEL: &str = "weixin";
 
@@ -100,6 +102,9 @@ const TICKET_TTL: Duration = Duration::from_secs(10 * 60);
 /// told otherwise, so it is re-sent no more often than this.
 const TYPING_EVERY: Duration = Duration::from_secs(8);
 
+/// The longest a CDN transfer may take, either way.
+const CDN_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// How many inbound message ids are remembered to drop a redelivery.
 const SEEN: usize = 512;
 
@@ -119,6 +124,8 @@ pub struct Config {
     pub allowed_users: Vec<String>,
     /// Where the cursor and the context tokens are kept.
     pub state_dir: PathBuf,
+    /// Where received files land.
+    pub inbox_dir: PathBuf,
 }
 
 pub struct Weixin {
@@ -128,6 +135,7 @@ pub struct Weixin {
     base_url: String,
     allowed_users: Vec<String>,
     state_path: PathBuf,
+    inbox_dir: PathBuf,
     state: Mutex<State>,
     typing: Mutex<HashMap<String, Typing>>,
 }
@@ -209,6 +217,7 @@ impl Weixin {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             allowed_users: config.allowed_users,
             state_path,
+            inbox_dir: config.inbox_dir,
             state: Mutex::new(state),
             typing: Mutex::new(HashMap::new()),
         })
@@ -307,9 +316,17 @@ impl Weixin {
                             continue;
                         }
                     }
-                    let Some(parsed) = self.parse_message(message) else {
+                    let Some(mut parsed) = self.parse_message(message) else {
                         continue;
                     };
+                    // Fetched only now, after the allowlist: a stranger's file
+                    // is never downloaded.
+                    if !parsed.media.is_empty() {
+                        let fetched = self.fetch_all(&parsed.inbound.thread, &parsed.media).await;
+                        if let InboundKind::Text { files, .. } = &mut parsed.inbound.kind {
+                            *files = fetched;
+                        }
+                    }
                     if let Some(token) = parsed.context_token {
                         let mut state = self.state.lock().unwrap();
                         let slot = state.context_tokens.entry(parsed.from.clone()).or_default();
@@ -367,7 +384,7 @@ impl Weixin {
             tracing::info!("weixin: ignoring a group message");
             return None;
         }
-        if !self.allowed_users.iter().any(|u| *u == from) {
+        if !self.allowed_users.contains(&from) {
             tracing::info!("weixin: ignoring a message from {from}, who is not allowed");
             return None;
         }
@@ -376,8 +393,9 @@ impl Weixin {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let kind = inbound_kind(&items)?;
+        let (kind, media) = inbound_kind(&items)?;
         Some(Parsed {
+            media,
             context_token: text_field(message, "context_token"),
             inbound: Inbound {
                 thread: ThreadKey {
@@ -414,6 +432,13 @@ impl Weixin {
 
     /// One message of at most [`MAX_TEXT`] characters.
     async fn send_part(&self, to: &str, text: &str) -> Result<MessageId> {
+        self.send_item(to, json!({"type": ITEM_TEXT, "text_item": {"text": text}}))
+            .await
+    }
+
+    /// One message carrying one item, with the context-token and rate-limit
+    /// retries every send needs.
+    async fn send_item(&self, to: &str, item: Value) -> Result<MessageId> {
         // One id for every attempt, so a retry of a send that did land is the
         // same message, not a second one.
         let client_id = format!("omatether-{}", uuid::Uuid::new_v4().simple());
@@ -426,7 +451,7 @@ impl Weixin {
                 "client_id": client_id,
                 "message_type": FROM_BOT,
                 "message_state": 2,
-                "item_list": [{"type": ITEM_TEXT, "text_item": {"text": text}}],
+                "item_list": [item.clone()],
             });
             if let Some(token) = &context_token {
                 msg["context_token"] = json!(token);
@@ -464,6 +489,202 @@ impl Weixin {
         }
     }
 
+    /// Bring down one message's files. A failure is an attachment carrying
+    /// the reason, never a dropped file: the reply has to say "I could not
+    /// open the picture you sent", not answer as though none was attached.
+    async fn fetch_all(&self, thread: &ThreadKey, wanted: &[Wanted]) -> Vec<Attachment> {
+        let mut files = Vec::with_capacity(wanted.len());
+        for want in wanted {
+            let fetched = self.fetch_one(thread, want).await;
+            let (name, mime, size, saved) = match fetched {
+                Ok((name, mime, size, path)) => {
+                    tracing::info!(thread = %thread, "received {name} -> {}", path.display());
+                    (name, mime, size, Ok(path))
+                }
+                Err(e) => {
+                    tracing::warn!(thread = %thread, "weixin: fetching {}: {e:#}", want.name);
+                    let mime = super::mcp::mime_for(&want.name).to_string();
+                    (want.name.clone(), mime, want.size, Err(format!("{e:#}")))
+                }
+            };
+            files.push(Attachment {
+                name,
+                mime,
+                size,
+                saved,
+            });
+        }
+        inbox::prune(&self.inbox_dir);
+        files
+    }
+
+    async fn fetch_one(
+        &self,
+        thread: &ThreadKey,
+        want: &Wanted,
+    ) -> Result<(String, String, u64, PathBuf)> {
+        if want.size > inbox::MAX_BYTES {
+            bail!(
+                "it is {}, over the {} limit",
+                inbox::human(want.size),
+                inbox::human(inbox::MAX_BYTES)
+            );
+        }
+        let source = media::source(media::CDN_BASE_URL, &want.payload)?;
+        let response = self
+            .http
+            .get(&source.url)
+            .timeout(CDN_TIMEOUT)
+            .send()
+            .await
+            .context("downloading from WeChat's CDN")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("WeChat's CDN answered HTTP {status}");
+        }
+        // The ciphertext is at most a block longer than the file.
+        let ceiling = inbox::MAX_BYTES + 16;
+        if response.content_length().is_some_and(|len| len > ceiling) {
+            bail!("it is over the {} limit", inbox::human(inbox::MAX_BYTES));
+        }
+        let bytes = response.bytes().await.context("downloading from WeChat's CDN")?;
+        if bytes.len() as u64 > ceiling {
+            bail!("it is over the {} limit", inbox::human(inbox::MAX_BYTES));
+        }
+        let plain = match &source.key {
+            Some(key) => media::decrypt(&bytes, key)?,
+            None => bytes.to_vec(),
+        };
+        let (name, mime) = match want.kind {
+            Kind::Picture => {
+                let (name, mime) = media::picture_name(&plain);
+                (name.to_string(), mime.to_string())
+            }
+            _ => (
+                want.name.clone(),
+                super::mcp::mime_for(&want.name).to_string(),
+            ),
+        };
+        let path = inbox::save(&self.inbox_dir, thread, &name, &plain)
+            .context("saving it to the inbox")?;
+        Ok((name, mime, plain.len() as u64, path))
+    }
+
+    /// Encrypt and upload a file for `to`, and return the item that carries
+    /// it in a message.
+    async fn upload(&self, to: &str, name: &str, plain: &[u8]) -> Result<Value> {
+        let kind = media::kind_of(name);
+        let mut random = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+            .map_err(|_| anyhow::anyhow!("no randomness for the file key"))?;
+        let key: media::Key = random[..16].try_into().expect("16 bytes");
+        let filekey = media::hex(&random[16..]);
+        let md5 = media::md5_hex(plain);
+
+        let resp = self
+            .post(
+                "ilink/bot/getuploadurl",
+                json!({
+                    "filekey": filekey,
+                    "media_type": match kind {
+                        Kind::Picture => media::UPLOAD_IMAGE,
+                        Kind::Video => media::UPLOAD_VIDEO,
+                        Kind::File => media::UPLOAD_FILE,
+                    },
+                    "to_user_id": to,
+                    "rawsize": plain.len(),
+                    "rawfilemd5": md5,
+                    "filesize": media::padded_len(plain.len()),
+                    "no_need_thumb": true,
+                    "aeskey": media::hex(&key),
+                }),
+                API_TIMEOUT,
+            )
+            .await?;
+        if let Some((_, why)) = refusal(&resp) {
+            bail!("WeChat would not take the upload: {why}");
+        }
+        let url = match (
+            text_field(&resp, "upload_full_url"),
+            text_field(&resp, "upload_param"),
+        ) {
+            (Some(full), _) => full,
+            (None, Some(param)) => reqwest::Url::parse_with_params(
+                &format!("{}/upload", media::CDN_BASE_URL),
+                [("encrypted_query_param", param.as_str()), ("filekey", filekey.as_str())],
+            )
+            .context("building the upload URL")?
+            .to_string(),
+            (None, None) => bail!("WeChat gave no upload address"),
+        };
+
+        let sealed = media::encrypt(plain, &key);
+        let sealed_len = sealed.len();
+        let reference = self.put_on_cdn(&url, sealed).await?;
+        let block = json!({
+            "encrypt_query_param": reference,
+            "aes_key": media::key_for_message(&key),
+            "encrypt_type": 1,
+        });
+        Ok(match kind {
+            Kind::Picture => json!({"type": ITEM_IMAGE, "image_item": {
+                "media": block, "mid_size": sealed_len,
+            }}),
+            Kind::Video => json!({"type": ITEM_VIDEO, "video_item": {
+                "media": block, "video_size": sealed_len, "play_length": 0, "video_md5": md5,
+            }}),
+            Kind::File => json!({"type": ITEM_FILE, "file_item": {
+                "media": block, "file_name": name, "len": plain.len().to_string(),
+            }}),
+        })
+    }
+
+    /// POST the ciphertext; the CDN's answer is the reference for the message.
+    /// Retried on the network and on 5xx, not on 4xx, which will not change.
+    async fn put_on_cdn(&self, url: &str, sealed: Vec<u8>) -> Result<String> {
+        let mut last = None;
+        for attempt in 1..=3u64 {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_secs(attempt)).await;
+            }
+            let response = match self
+                .http
+                .post(url)
+                .timeout(CDN_TIMEOUT)
+                .header("Content-Type", "application/octet-stream")
+                .body(sealed.clone())
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => {
+                    tracing::warn!("weixin: CDN upload (attempt {attempt}): {e}");
+                    last = Some(anyhow::Error::new(e.without_url()));
+                    continue;
+                }
+            };
+            let status = response.status();
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            if status.is_success() {
+                return header("x-encrypted-param")
+                    .filter(|p| !p.is_empty())
+                    .context("WeChat's CDN took the file but gave no reference for it");
+            }
+            let why = header("x-error-message").unwrap_or_default();
+            if status.is_client_error() {
+                bail!("WeChat's CDN refused the file: HTTP {status} {why}");
+            }
+            last = Some(anyhow::anyhow!("WeChat's CDN answered HTTP {status} {why}"));
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("uploading to WeChat's CDN")))
+    }
+
     /// A `typing_ticket` for this peer, from `getconfig` when the cached one
     /// is old.
     async fn typing_ticket(&self, peer: &str) -> Option<String> {
@@ -499,20 +720,36 @@ impl Weixin {
 
 struct Parsed {
     from: String,
+    /// Files to fetch before the message is handed on.
+    media: Vec<Wanted>,
     context_token: Option<String>,
     inbound: Inbound,
 }
 
-/// What the person sent, as a prompt. `None` for nothing at all.
+/// A picture, file or video named in a message, still on the CDN.
+#[derive(Debug, Clone)]
+struct Wanted {
+    kind: Kind,
+    /// The sender's file name; pictures and videos have none.
+    name: String,
+    /// Bytes as the message states them, or zero.
+    size: u64,
+    /// The item's `image_item`/`file_item`/`video_item`, for its `media` block.
+    payload: Value,
+}
+
+/// What the person sent, as a prompt, and the files to fetch for it. `None`
+/// for nothing at all.
 ///
 /// A quote ("reply to" a message) is carried as a line above the words, so
 /// the agent sees what was pointed at. A voice message is WeChat's own
-/// transcript where there is one, said to be one. Pictures, files and videos
-/// are not fetched yet; they are named, so the agent can say so.
-fn inbound_kind(items: &[Value]) -> Option<InboundKind> {
+/// transcript where there is one, said to be one.
+fn inbound_kind(items: &[Value]) -> Option<(InboundKind, Vec<Wanted>)> {
     let mut words: Vec<String> = Vec::new();
-    let mut unfetched: Vec<&str> = Vec::new();
+    let mut wanted: Vec<Wanted> = Vec::new();
+    let mut untranscribed = false;
     for item in items {
+        let payload = |key: &str| item.get(key).cloned().unwrap_or(Value::Null);
         match item.get("type").and_then(Value::as_i64) {
             Some(ITEM_TEXT) => {
                 let Some(text) = item
@@ -535,35 +772,62 @@ fn inbound_kind(items: &[Value]) -> Option<InboundKind> {
                 .filter(|t| !t.is_empty())
             {
                 Some(text) => words.push(format!("[voice message, transcribed by WeChat]\n{text}")),
-                None => unfetched.push("a voice message"),
+                None => untranscribed = true,
             },
-            Some(ITEM_IMAGE) => unfetched.push("a picture"),
-            Some(ITEM_FILE) => unfetched.push("a file"),
-            Some(ITEM_VIDEO) => unfetched.push("a video"),
+            Some(ITEM_IMAGE) => wanted.push(Wanted {
+                kind: Kind::Picture,
+                name: "picture.jpg".into(),
+                size: 0,
+                payload: payload("image_item"),
+            }),
+            Some(ITEM_VIDEO) => {
+                let payload = payload("video_item");
+                wanted.push(Wanted {
+                    kind: Kind::Video,
+                    name: "video.mp4".into(),
+                    size: 0,
+                    payload,
+                })
+            }
+            Some(ITEM_FILE) => {
+                let payload = payload("file_item");
+                wanted.push(Wanted {
+                    kind: Kind::File,
+                    name: text_field(&payload, "file_name").unwrap_or_else(|| "file".into()),
+                    // A string on the wire.
+                    size: match payload.get("len") {
+                        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+                        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+                        _ => 0,
+                    },
+                    payload,
+                })
+            }
             _ => {}
         }
     }
-    if words.is_empty() && unfetched.is_empty() {
-        return None;
+    if words.is_empty() && wanted.is_empty() {
+        return untranscribed.then(|| {
+            (
+                InboundKind::Unsupported(
+                    "WeChat did not transcribe that voice message, so it did not reach \
+                     me. Try again, or type it."
+                        .to_string(),
+                ),
+                Vec::new(),
+            )
+        });
     }
-    if words.is_empty() {
-        return Some(InboundKind::Unsupported(format!(
-            "WeChat sent {}, and only words get through from WeChat so far. Say \
-             it in words, or send it another way.",
-            unfetched.join(" and ")
-        )));
+    if untranscribed {
+        words.push("[They also sent a voice message WeChat did not transcribe.]".to_string());
     }
-    let mut text = words.join("\n\n");
-    if !unfetched.is_empty() {
-        text.push_str(&format!(
-            "\n\n[They also sent {} over WeChat, which does not reach you yet.]",
-            unfetched.join(" and ")
-        ));
-    }
-    Some(InboundKind::Text {
-        text,
-        files: Vec::new(),
-    })
+    Some((
+        InboundKind::Text {
+            text: words.join("\n\n"),
+            files: Vec::new(),
+        },
+        wanted,
+    ))
 }
 
 /// The quoted message's words, or what kind of thing it was, on one line.
@@ -776,6 +1040,33 @@ impl Channel for Weixin {
         false
     }
 
+    fn can_send_files(&self) -> bool {
+        true
+    }
+
+    /// A picture or video shows inline; anything else arrives as a file to
+    /// save. The caption goes first, as its own message: WeChat has no
+    /// caption field.
+    async fn send_file(&self, thread: &ThreadKey, path: &Path, caption: &str) -> Result<MessageId> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let plain = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("reading {}", path.display()))?;
+        if plain.is_empty() {
+            bail!("{name} is empty");
+        }
+        let item = self.upload(&thread.chat_id, &name, &plain).await?;
+        if !caption.trim().is_empty() {
+            self.send(thread, caption).await?;
+            tokio::time::sleep(BETWEEN_PARTS).await;
+        }
+        self.send_item(&thread.chat_id, item).await
+    }
+
     async fn send(&self, thread: &ThreadKey, text: &str) -> Result<MessageId> {
         let parts = crate::render::split(text, MAX_TEXT);
         let mut last = None;
@@ -843,6 +1134,7 @@ mod tests {
             base_url: DEFAULT_BASE_URL.into(),
             allowed_users: vec!["me@im.wechat".into()],
             state_dir: dir.to_path_buf(),
+            inbox_dir: dir.join("in"),
         })
         .unwrap()
     }
@@ -911,33 +1203,72 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn words(items: &[Value]) -> String {
+        match inbound_kind(items).unwrap().0 {
+            InboundKind::Text { text, .. } => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
-    fn quotes_voice_and_attachments_read_as_words() {
+    fn quotes_and_voice_read_as_words() {
         let quoted_reply = json!({"type": ITEM_TEXT, "text_item": {"text": "yes, that one"},
             "ref_msg": {"title": "", "message_item": text("Deploy   the\nbuild?")}});
-        match inbound_kind(&[quoted_reply]).unwrap() {
-            InboundKind::Text { text, .. } => {
-                assert_eq!(text, "> Deploy the build?\n\nyes, that one")
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(words(&[quoted_reply]), "> Deploy the build?\n\nyes, that one");
 
         let voice = json!({"type": ITEM_VOICE, "voice_item": {"text": "打开浏览器"}});
-        match inbound_kind(&[voice]).unwrap() {
-            InboundKind::Text { text, .. } => assert!(text.ends_with("打开浏览器"), "{text}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(words(&[voice]).ends_with("打开浏览器"));
 
-        let picture = json!({"type": ITEM_IMAGE, "image_item": {}});
+        let silent = json!({"type": ITEM_VOICE, "voice_item": {}});
         assert!(matches!(
-            inbound_kind(&[picture.clone()]),
-            Some(InboundKind::Unsupported(_))
+            inbound_kind(std::slice::from_ref(&silent)),
+            Some((InboundKind::Unsupported(_), _))
         ));
-        match inbound_kind(&[text("what is this"), picture]).unwrap() {
-            InboundKind::Text { text, .. } => assert!(text.contains("a picture"), "{text}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(words(&[text("listen"), silent]).contains("did not transcribe"));
         assert!(inbound_kind(&[]).is_none());
+    }
+
+    #[test]
+    fn pictures_files_and_videos_are_fetched_words_or_not() {
+        let picture = json!({"type": ITEM_IMAGE, "image_item": {"media": {"encrypt_query_param": "p"}}});
+        let file = json!({"type": ITEM_FILE, "file_item": {"file_name": "report.pdf", "len": "2048"}});
+        let video = json!({"type": ITEM_VIDEO, "video_item": {}});
+
+        let (kind, wanted) = inbound_kind(std::slice::from_ref(&picture)).unwrap();
+        assert!(matches!(kind, InboundKind::Text { ref text, .. } if text.is_empty()));
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].kind, Kind::Picture);
+        assert_eq!(wanted[0].payload["media"]["encrypt_query_param"], "p");
+
+        let (kind, wanted) = inbound_kind(&[text("what is in these"), file, video]).unwrap();
+        assert!(matches!(kind, InboundKind::Text { ref text, .. } if text == "what is in these"));
+        assert_eq!(
+            wanted.iter().map(|w| (w.kind, w.name.as_str(), w.size)).collect::<Vec<_>>(),
+            [(Kind::File, "report.pdf", 2048), (Kind::Video, "video.mp4", 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_too_big_is_said_not_fetched() {
+        let dir = scratch("big");
+        let wx = channel(&dir);
+        let thread = ThreadKey {
+            channel: CHANNEL,
+            chat_id: "me@im.wechat".into(),
+            topic_id: None,
+            task_id: None,
+        };
+        let want = Wanted {
+            kind: Kind::File,
+            name: "huge.iso".into(),
+            size: inbox::MAX_BYTES + 1,
+            payload: json!({"media": {"encrypt_query_param": "p"}}),
+        };
+        let files = wx.fetch_all(&thread, &[want]).await;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "huge.iso");
+        assert!(files[0].saved.as_ref().unwrap_err().contains("limit"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

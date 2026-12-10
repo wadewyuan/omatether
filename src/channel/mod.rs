@@ -18,6 +18,7 @@ pub mod telegram;
 pub mod telegram_setup;
 pub mod web;
 pub mod weixin;
+pub mod weixin_media;
 pub mod weixin_setup;
 
 use std::path::{Path, PathBuf};

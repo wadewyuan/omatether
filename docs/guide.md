@@ -75,9 +75,9 @@ you to message the bot once, and takes your user id from that message.
 ClawBot plugin. Setup prints a QR code in the terminal; scan it with WeChat
 on your phone and confirm. If WeChat shows a number, type it into setup. The
 code lasts about two minutes and setup fetches a new one when it runs out.
-Only the account that scanned can talk to the bot. Direct messages only, and
-text and voice (WeChat's own transcript) for now; pictures and files are not
-handled yet. If the bot stops answering, its login has expired: run
+Only the account that scanned can talk to the bot. Direct messages only;
+text, voice (WeChat's own transcript), pictures, videos and files work in both
+directions. If the bot stops answering, its login has expired: run
 `omatether weixin-setup` to scan again (`--svg <file>` also writes the code
 as an image, handy when the terminal is not in front of you), then restart
 the service. A bot login used by another program (Hermes, OpenClaw) can't be
