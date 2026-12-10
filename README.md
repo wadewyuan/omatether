@@ -25,8 +25,8 @@ a terminal doesn't show up there, but the agent works on the same files.
 
 ### What you can do with it
 
-- **Chat from anywhere.** Use Telegram, iMessage, or omatether's own private
-  chat page in your phone's browser. On Telegram and the chat page, replies
+- **Chat from anywhere.** Use Telegram, WeChat, iMessage, or omatether's own
+  private chat page in your phone's browser. On Telegram and the chat page, replies
   show up as the agent writes them.
 - **Just say what you want.** No commands to learn. Tell the agent "switch
   to sonnet", "think harder", "hand this to codex" or "start this as a
@@ -51,8 +51,8 @@ a terminal doesn't show up there, but the agent works on the same files.
 
 ### Is it safe?
 
-- **Only you can use it.** It answers only your Telegram account, your phone
-  number or devices you've paired, and ignores everyone else.
+- **Only you can use it.** It answers only your Telegram account, the WeChat
+  account that scanned its login code, your phone number or devices you've paired, and ignores everyone else.
 - **It opens no ports by default.** The chat page and the AI-agent access
   stay off until you turn them on, and even then only your home network or
   your Tailscale network can reach them.
@@ -73,8 +73,8 @@ omatether setup
 
 On a Mac you can use Homebrew instead: `brew install wadewyuan/tap/omatether`.
 
-`omatether setup` walks you through connecting Telegram (or iMessage, or the
-chat page) and starts omatether in the background. Then send your bot a
+`omatether setup` walks you through connecting Telegram (or WeChat, iMessage,
+or the chat page) and starts omatether in the background. Then send your bot a
 message. On Windows, see the [WSL note](docs/guide.md#install).
 
 ### Handy commands
@@ -117,7 +117,7 @@ Facts for an agent reading this repository. Details are in
 [docs/internals.md](docs/internals.md) and [CLAUDE.md](CLAUDE.md).
 
 **What it is.** A Rust daemon (`omatether serve`) that bridges chat channels
-(Telegram, iMessage via Photon, a built-in HTTPS web page, MCP over
+(Telegram, WeChat via Tencent's iLink bot API, iMessage via Photon, a built-in HTTPS web page, MCP over
 Tailscale) to agent CLIs on the same machine: `claude`, `codex`, `pi`,
 `crush`, `opencode`, `grok`, `copilot`, `agy`. Each chat thread is a session
 with its own agent, working directory and conversation. It runs as a systemd
@@ -178,7 +178,7 @@ this one over localhost):
 
 **Rules.**
 
-- Never print, paste or send a Telegram token, Photon secret, MCP key or
+- Never print, paste or send a Telegram token, WeChat bot token, Photon secret, MCP key or
   pairing code into a chat or log. Prefer `mcp-key offer` + `/claim` over
   `mcp-key add`, which prints the key.
 - Auto mode is on by default: tool calls run without asking. Don't turn on

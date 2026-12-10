@@ -71,6 +71,18 @@ and paste its token. Don't reuse a bot another program uses: only one program
 can read a bot's messages, and two would steal each other's. Setup then asks
 you to message the bot once, and takes your user id from that message.
 
+**WeChat (optional).** Uses Tencent's iLink bot API, the one behind WeChat's
+ClawBot plugin. Setup prints a QR code in the terminal; scan it with WeChat
+on your phone and confirm. If WeChat shows a number, type it into setup. The
+code lasts about two minutes and setup fetches a new one when it runs out.
+Only the account that scanned can talk to the bot. Direct messages only, and
+text and voice (WeChat's own transcript) for now; pictures and files are not
+handled yet. If the bot stops answering, its login has expired: run
+`omatether weixin-setup` to scan again (`--svg <file>` also writes the code
+as an image, handy when the terminal is not in front of you), then restart
+the service. A bot login used by another program (Hermes, OpenClaw) can't be
+shared; this makes a new one.
+
 **iMessage (optional).** Uses [Photon](https://app.photon.codes/), a hosted
 service, so no Mac is needed. Create a project there, and give setup its id,
 its secret and your phone number. Setup registers your number and prints the
@@ -83,7 +95,7 @@ turn it on, and whether to listen on the LAN (the default when Tailscale is
 not installed). You can skip Telegram and iMessage and use only this. Pair
 the phone afterwards with `omatether web pair phone`.
 
-Only the Telegram user and phone number you give setup can use the bridge. A
+Only the Telegram user, the WeChat account that scanned, and the phone number you give setup can use the bridge. A
 message from anyone else is ignored and never answered.
 
 **MCP** is not part of `omatether setup`; it is off until you turn it on. See

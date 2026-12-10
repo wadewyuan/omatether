@@ -40,6 +40,7 @@ use crate::channel::mcp::{self, Mcp};
 use crate::channel::photon::{self, Photon};
 use crate::channel::telegram::Telegram;
 use crate::channel::web::{self, Web};
+use crate::channel::weixin;
 use crate::channel::{Channel, Inbound};
 use crate::core::Core;
 use crate::event::{AgentEvent, Decision};
@@ -81,6 +82,15 @@ enum Mode {
         /// Your phone number, E.164 (e.g. +15551234567).
         #[arg(long)]
         phone: String,
+    },
+
+    /// Connect WeChat: show a login code to scan in WeChat, and save the bot
+    /// it binds. Run again to log in afresh when the login expires.
+    WeixinSetup {
+        /// Also write the code as an SVG here, to scan from a phone's album
+        /// when the terminal is not in front of you.
+        #[arg(long)]
+        svg: Option<PathBuf>,
     },
 
     /// Manage the API keys agents use to call the MCP channel.
@@ -715,6 +725,7 @@ async fn run(args: Args) -> Result<()> {
                 .context("OMATETHER_PHOTON_PROJECT_SECRET is not set")?;
             crate::channel::photon_setup::run(&project_id, &project_secret, &phone).await
         }
+        Mode::WeixinSetup { svg } => setup::weixin_setup(svg).await,
 
         Mode::Repl {
             dir,
@@ -883,6 +894,11 @@ async fn serve(
         channels.push(photon);
     }
 
+    if let Some(weixin) = start_weixin(&state_dir).await? {
+        merge(weixin.clone().start_polling(), inbound_tx.clone());
+        channels.push(weixin);
+    }
+
     if let Some(config) = mcp_config(inbox_dir.clone())? {
         let (mcp, inbound) = Mcp::new(&config);
         mcp.clone().serve(config.port);
@@ -901,7 +917,8 @@ async fn serve(
         bail!(
             "no channels configured. Set OMATETHER_TELEGRAM_TOKEN (with \
              OMATETHER_TELEGRAM_ALLOWED_USERS), or OMATETHER_PHOTON_PROJECT_ID \
-             (with _SECRET and OMATETHER_PHOTON_ALLOWED_USERS), or OMATETHER_MCP=on, \
+             (with _SECRET and OMATETHER_PHOTON_ALLOWED_USERS), or \
+             OMATETHER_WEIXIN_TOKEN (`omatether weixin-setup`), or OMATETHER_MCP=on, \
              or OMATETHER_WEB (tailnet, lan or local)."
         );
     }
@@ -1000,6 +1017,40 @@ async fn start_photon(
 
     tracing::info!("photon ready, allowed: {}", allowed.join(", "));
     Ok(Some(photon))
+}
+
+/// WeChat is configured when a bot token is present: `omatether
+/// weixin-setup` writes it, with the bot's id and the one person it answers.
+async fn start_weixin(state_dir: &Path) -> Result<Option<Arc<weixin::Weixin>>> {
+    let token = match std::env::var("OMATETHER_WEIXIN_TOKEN") {
+        Ok(token) if !token.trim().is_empty() => token,
+        _ => return Ok(None),
+    };
+    let account_id = std::env::var("OMATETHER_WEIXIN_ACCOUNT_ID")
+        .context("OMATETHER_WEIXIN_ACCOUNT_ID is not set — run `omatether weixin-setup`")?;
+    let allowed = allowlist("OMATETHER_WEIXIN_ALLOWED_USERS").context(
+        "OMATETHER_WEIXIN_ALLOWED_USERS is not set — list the WeChat user ids \
+         (`…@im.wechat`) allowed to use the bot; `omatether weixin-setup` sets \
+         it to whoever scans the code.",
+    )?;
+    let base_url = std::env::var("OMATETHER_WEIXIN_BASE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| weixin::DEFAULT_BASE_URL.to_string());
+    let channel = Arc::new(weixin::Weixin::new(weixin::Config {
+        token,
+        account_id,
+        base_url,
+        allowed_users: allowed.clone(),
+        state_dir: state_dir.to_path_buf(),
+    })?);
+    channel.notify_start().await;
+    tracing::info!(
+        "weixin bot {}, allowed: {}",
+        channel.account_id(),
+        allowed.join(", ")
+    );
+    Ok(Some(channel))
 }
 
 /// The MCP channel is on when `OMATETHER_MCP` says so. Off by default: it is

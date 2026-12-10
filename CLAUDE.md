@@ -16,7 +16,7 @@ at startup (`src/config.rs`; the environment wins) — launchd has no
 `EnvironmentFile`, see "macOS". Both channels are live and
 working end to end. First-time setup on a fresh machine is `omatether setup`
 (`src/setup.rs` asks the questions; the Bot API and Spectrum calls behind
-them are `src/channel/{telegram,photon}_setup.rs`) — interactive, idempotent, validates credentials live,
+them are `src/channel/{telegram,photon,weixin}_setup.rs`) — interactive, idempotent, validates credentials live,
 detects the Telegram user id off the first message the bot receives, writes
 the env file, and starts the service. On a packaged install it uses the
 package's unit and offers to move aside a `~/.config/systemd/user` copy that
@@ -468,6 +468,32 @@ writes empty objects is enough (`CC_aarch64_apple_darwin=<stub>
 AR_aarch64_apple_darwin=ar cargo check --target aarch64-apple-darwin`). It
 must be *named* `clang`, or cc-rs falls back to MSVC flags and writes with
 `-Fo`.
+
+## WeChat
+
+`src/channel/weixin.rs` speaks Tencent's iLink bot API
+(`ilinkai.weixin.qq.com`), the protocol of the ClawBot plugin; the reference
+client is `@tencent-weixin/openclaw-weixin` 2.4.10, whose version we send as
+`channel_version`. There is no other official API for a personal account
+(Official Accounts and WeCom are different products). Login is a QR code
+(`weixin_setup.rs`): `get_bot_qrcode?bot_type=3`, then poll
+`get_qrcode_status` until `confirmed`, which carries the bot token, bot id,
+base URL and the scanner's user id — that user id becomes the allowlist.
+Codes last ~2 minutes; setup refreshes up to `MAX_REFRESHES`. Verified live
+end to end on 2026-12-10.
+
+- **No edits**, so it uses whole-turn delivery like Photon; parts are 2000
+  chars, 1.2s apart.
+- **Every reply needs the peer's latest `context_token`**, persisted with the
+  `getupdates` cursor in `state/weixin/<account>.json` (0600, atomic). A -2
+  saying "prepare failed"/"unknown error" means the token went stale: retry
+  once without it. Any other -2 is a rate limit.
+- **-14 is an expired session**: the poller logs it and sleeps an hour; the
+  fix is `omatether weixin-setup` and a restart.
+- `message_type` 2 is our own echo and is dropped; group messages and
+  senders off the allowlist are dropped too. Pictures, files and video are
+  not handled yet (the CDN uses AES-128-ECB) — a later phase.
+- `X-WECHAT-UIN` is a fresh random u32 per request, as the reference does.
 
 ## Telegram
 

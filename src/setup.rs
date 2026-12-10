@@ -43,6 +43,8 @@ pub async fn run() -> Result<()> {
     env.save()?;
     photon(&mut env, &mut prompter).await?;
     env.save()?;
+    weixin(&mut env, &mut prompter).await?;
+    env.save()?;
     web(&mut env, &mut prompter).await?;
     env.save()?;
 
@@ -72,6 +74,9 @@ pub async fn run() -> Result<()> {
     }
     if env.photon().is_some() {
         println!("  iMessage: your Photon line (`omatether photon-setup --phone …` shows it)");
+    }
+    if let Some((_, bot, _)) = env.weixin() {
+        println!("  WeChat: the bot contact {bot} (in your chats since the scan)");
     }
     let web = env.web_modes();
     if web.is_on() {
@@ -303,6 +308,139 @@ async fn photon(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
 /// The chat page served from this machine. Nothing to validate live: no
 /// credential is involved, and a device is paired afterwards with
 /// `omatether web pair`, once the service is up to serve the page.
+// ---- WeChat ------------------------------------------------------------
+
+/// Optional, and asked rather than offered by default: it binds a bot to the
+/// WeChat account that scans, and most setups have no use for it.
+async fn weixin(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
+    println!("WeChat (optional):");
+    if let Some((_, bot, allowed)) = env.weixin() {
+        println!("  ✓ already configured: bot {bot}, answering {allowed}");
+        println!("    (`omatether weixin-setup` logs in again if it stops answering)\n");
+        return Ok(());
+    }
+    if !prompter
+        .confirm("  Connect WeChat? You scan a code in WeChat on your phone.", false)
+        .await?
+    {
+        println!("  (skipping WeChat)\n");
+        return Ok(());
+    }
+    weixin_login(env, prompter, None).await?;
+    println!();
+    Ok(())
+}
+
+/// `omatether weixin-setup`: log in, whether or not a bot is saved already —
+/// the reason to run it is usually that the saved login stopped working.
+pub async fn weixin_setup(svg: Option<PathBuf>) -> Result<()> {
+    let mut env = EnvFile::load(&config::env_path())?;
+    let mut prompter = Prompter::new();
+    println!("WeChat login\n");
+    if let Some((_, bot, _)) = env.weixin() {
+        println!("  Replacing the saved login for {bot}.");
+    }
+    if weixin_login(&mut env, &mut prompter, svg.as_deref()).await? {
+        env.save()?;
+        println!(
+            "\nSaved to {}. Restart the service to use it: {}",
+            env.path.display(),
+            restart_command()
+        );
+    }
+    Ok(())
+}
+
+/// Show a code, wait for the scan, and on success put the bot in `env`.
+/// `Ok(false)`: nothing new to save.
+async fn weixin_login(
+    env: &mut EnvFile,
+    prompter: &mut Prompter,
+    svg: Option<&Path>,
+) -> Result<bool> {
+    use crate::channel::weixin_setup::{self, Status};
+
+    let client = weixin_setup::Client::new()?;
+    let show = |code: &weixin_setup::Code| -> Result<()> {
+        println!("  Scan this in WeChat (Scan, or long-press it in a chat):\n");
+        if let Some(art) = weixin_setup::terminal_qr(&code.url) {
+            println!("{art}");
+        }
+        println!("  If it will not scan: {}", code.url);
+        if let Some(path) = svg {
+            std::fs::write(path, weixin_setup::svg_qr(&code.url)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("  Also written to {}", path.display());
+        }
+        Ok(())
+    };
+
+    let mut code = client.code(&[]).await?;
+    show(&code)?;
+    let mut base = crate::channel::weixin::DEFAULT_BASE_URL.to_string();
+    let mut verify: Option<String> = None;
+    let mut refreshes = 0;
+    let mut said_scanned = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8 * 60);
+    while std::time::Instant::now() < deadline {
+        match client.status(&base, &code, verify.as_deref()).await {
+            Status::Waiting => {}
+            Status::Scanned => {
+                verify = None;
+                if !said_scanned {
+                    println!("  Scanned — confirm on the phone.");
+                    said_scanned = true;
+                }
+            }
+            Status::NeedsCode => {
+                let prompt = if verify.is_some() {
+                    "  That number did not match. The number WeChat shows"
+                } else {
+                    "  The number WeChat shows on the phone"
+                };
+                verify = Some(prompter.ask(prompt).await?);
+                continue;
+            }
+            Status::Expired | Status::CodeBlocked => {
+                refreshes += 1;
+                if refreshes > weixin_setup::MAX_REFRESHES {
+                    bail!("the code expired {refreshes} times; run `omatether weixin-setup` again");
+                }
+                println!("\n  That code expired. A new one:");
+                code = client.code(&[]).await?;
+                show(&code)?;
+                base = crate::channel::weixin::DEFAULT_BASE_URL.to_string();
+                verify = None;
+                said_scanned = false;
+            }
+            Status::Redirect(host) => base = host,
+            Status::AlreadyBound => {
+                println!("  ✓ that bot is already connected here; nothing changed.");
+                return Ok(false);
+            }
+            Status::Confirmed(login) => {
+                if login.user_id.is_empty() {
+                    bail!(
+                        "WeChat confirmed the login but did not say who scanned, so there is \
+                         no one to allow. Run `omatether weixin-setup` again."
+                    );
+                }
+                env.set("OMATETHER_WEIXIN_TOKEN", &login.token);
+                env.set("OMATETHER_WEIXIN_ACCOUNT_ID", &login.account_id);
+                env.set("OMATETHER_WEIXIN_BASE_URL", &login.base_url);
+                env.set("OMATETHER_WEIXIN_ALLOWED_USERS", &login.user_id);
+                println!(
+                    "  ✓ connected: the bot is {}, and it answers you ({}) only.",
+                    login.account_id, login.user_id
+                );
+                return Ok(true);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    bail!("nobody scanned the code in time; run `omatether weixin-setup` again")
+}
+
 async fn web(env: &mut EnvFile, prompter: &mut Prompter) -> Result<()> {
     println!("Web page served from this machine (optional):");
 
@@ -410,6 +548,15 @@ impl EnvFile {
         ))
     }
 
+    /// WeChat: the bot's token and id, and who it answers.
+    fn weixin(&self) -> Option<(String, String, String)> {
+        Some((
+            self.get("OMATETHER_WEIXIN_TOKEN")?.to_string(),
+            self.get("OMATETHER_WEIXIN_ACCOUNT_ID")?.to_string(),
+            self.get("OMATETHER_WEIXIN_ALLOWED_USERS")?.to_string(),
+        ))
+    }
+
     /// Which MCP modes `OMATETHER_MCP` asks for. An unparseable value counts
     /// as off here; `serve` is the one that refuses a garbled value.
     fn mcp_modes(&self) -> crate::channel::mcp::Modes {
@@ -430,6 +577,7 @@ impl EnvFile {
     fn any_channel(&self) -> bool {
         self.telegram().is_some()
             || self.photon().is_some()
+            || self.weixin().is_some()
             || self.web_modes().is_on()
             || self.mcp_modes().is_on()
     }
@@ -487,6 +635,18 @@ pub(crate) fn log_command() -> String {
         format!("tail -f {}", crate::launchd::log_path(&home).display())
     } else {
         "journalctl --user -fu omatether".to_string()
+    }
+}
+
+/// How to restart the service on this platform, so it reads the env file again.
+fn restart_command() -> String {
+    if cfg!(target_os = "macos") {
+        format!(
+            "launchctl kickstart -k gui/$(id -u)/{}",
+            crate::launchd::LABEL
+        )
+    } else {
+        "systemctl --user restart omatether".to_string()
     }
 }
 
