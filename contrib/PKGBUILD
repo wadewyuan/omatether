@@ -4,7 +4,7 @@
 # `omatether setup` — it writes the credentials file and starts the user
 # service.
 pkgname=omatether
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc="Your coding agent, over chat — Telegram and iMessage bridged to the agent on this machine"
 arch=('x86_64')
