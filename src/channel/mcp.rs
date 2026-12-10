@@ -20,8 +20,16 @@
 //! address arrived over another interface. And every request's peer is put
 //! through `tailscale whois`, which only answers for a node on this tailnet
 //! (or shared into it) — that is also where the caller's name comes from. An
-//! optional allowlist narrows it further. There is no token: a tailnet node is
-//! already an authenticated device, and that is the trust boundary asked for.
+//! optional allowlist narrows it further, and every request needs an API key
+//! (see [`crate::mcp_keys`]).
+//!
+//! **Or this machine, still with a key.** `local` mode adds a listener on the
+//! loopback. A caller there is node [`LOCAL_NODE`], and claims an offer made
+//! for that name. The key is not waived the way the web page's pairing is:
+//! the callers here are programs, and the agents this service starts are
+//! among them. A keyless port would let one in a `/auto off` thread open a
+//! session of its own with auto on, around the gate the control socket keeps
+//! from it.
 //!
 //! **Approvals.** Threads here start in auto mode like every other channel's.
 //! `/auto off` through `session_command` turns the gate on, and a question then
@@ -83,13 +91,77 @@ const WHOIS_TTL: Duration = Duration::from_secs(600);
 /// that differs between them.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// The node name a caller on this machine's loopback gets, and the
+/// `--node` an offer for one is made with. A tailnet device of the same name
+/// cannot claim such an offer, nor can a local caller claim a device's.
+pub const LOCAL_NODE: &str = "local";
+
+/// Where the endpoint may be reached from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modes {
+    /// This machine's Tailscale addresses.
+    pub tailnet: bool,
+    /// The loopback, for an agent running on this machine.
+    pub local: bool,
+}
+
+impl Modes {
+    pub fn is_on(&self) -> bool {
+        self.tailnet || self.local
+    }
+
+    /// `OMATETHER_MCP`: off, on (the tailnet, as it always meant), or a
+    /// comma-separated list of `tailnet` and `local`. An unknown word is
+    /// refused by name rather than guessed at.
+    pub fn parse(value: &str) -> Result<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" | "0" | "off" | "false" | "no" => return Ok(Self::default()),
+            "1" | "on" | "true" | "yes" => {
+                return Ok(Self {
+                    tailnet: true,
+                    local: false,
+                })
+            }
+            _ => {}
+        }
+        let mut modes = Self::default();
+        for part in value.split(',').map(str::trim) {
+            match part {
+                "tailnet" => modes.tailnet = true,
+                "local" => modes.local = true,
+                "" => {}
+                other => bail!(
+                    "unknown MCP mode '{other}' — OMATETHER_MCP takes on, off, or a \
+                     comma-separated list of tailnet, local"
+                ),
+            }
+        }
+        Ok(modes)
+    }
+
+    /// The modes by name, for the log.
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.tailnet {
+            parts.push("tailnet");
+        }
+        if self.local {
+            parts.push("local");
+        }
+        parts.join(", ")
+    }
+}
+
 pub struct Config {
     pub port: u16,
+    pub modes: Modes,
     /// Where files callers send are saved: the same inbox the chats use.
     pub inbox_dir: std::path::PathBuf,
     /// The API key file; see [`crate::mcp_keys`].
     pub keys_file: std::path::PathBuf,
     /// Node names or login names allowed to call. `None` is the whole tailnet.
+    /// Narrows the tailnet only: `local` mode is its own opt-in.
     pub allowed: Option<Vec<String>>,
 }
 
@@ -138,9 +210,12 @@ struct Caller {
     node: String,
     /// The owning user's login, or `tagged-devices`.
     login: String,
+    /// On this machine's loopback rather than the tailnet.
+    local: bool,
 }
 
 pub struct Mcp {
+    modes: Modes,
     sessions: Mutex<HashMap<String, Session>>,
     inbound: mpsc::Sender<Inbound>,
     allowed: Option<Vec<String>>,
@@ -156,6 +231,7 @@ impl Mcp {
     pub fn new(config: &Config) -> (Arc<Self>, mpsc::Receiver<Inbound>) {
         let (tx, rx) = mpsc::channel(64);
         let mcp = Arc::new(Self {
+            modes: config.modes,
             sessions: Mutex::new(HashMap::new()),
             inbound: tx,
             allowed: config.allowed.clone(),
@@ -167,12 +243,27 @@ impl Mcp {
         (mcp, rx)
     }
 
-    /// Bind to this machine's Tailscale addresses and serve, retrying in the
-    /// background until Tailscale is up. Returns at once.
+    /// Bind and serve, retrying in the background until the addresses exist.
+    /// Returns at once.
     ///
     /// At boot this service can start before tailscaled has an address, and
-    /// failing the whole bridge for that would take Telegram down with it.
+    /// failing the whole bridge for that would take Telegram down with it. The
+    /// loopback binds on its own loop, so a slow Tailscale never holds it up.
     pub fn serve(self: Arc<Self>, port: u16) {
+        if self.modes.local {
+            self.clone()
+                .spawn_bind_loop(port, "local", super::web::bind_loopback);
+        }
+        if self.modes.tailnet {
+            self.spawn_bind_loop(port, "tailnet", bind);
+        }
+    }
+
+    fn spawn_bind_loop<F, Fut>(self: Arc<Self>, port: u16, label: &'static str, bind: F)
+    where
+        F: Fn(u16) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Vec<tokio::net::TcpListener>>> + Send,
+    {
         tokio::spawn(async move {
             let mut warned = false;
             loop {
@@ -180,7 +271,7 @@ impl Mcp {
                     Ok(listeners) => {
                         for listener in listeners {
                             tracing::info!(
-                                "mcp listening on http://{}/mcp",
+                                "mcp ({label}) listening on http://{}/mcp",
                                 listener
                                     .local_addr()
                                     .map(|a| a.to_string())
@@ -192,7 +283,7 @@ impl Mcp {
                     }
                     Err(e) => {
                         if !warned {
-                            tracing::warn!("mcp not serving yet, retrying: {e:#}");
+                            tracing::warn!("mcp ({label}) not serving yet, retrying: {e:#}");
                             warned = true;
                         }
                         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -200,6 +291,12 @@ impl Mcp {
                 }
             }
         });
+    }
+
+    /// Whether a connection from `ip` is one of the enabled modes'.
+    fn peer_allowed(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        (self.modes.tailnet && in_tailnet(ip)) || (self.modes.local && ip.is_loopback())
     }
 
     async fn accept(self: Arc<Self>, listener: tokio::net::TcpListener) {
@@ -219,8 +316,8 @@ impl Mcp {
                     continue;
                 }
             };
-            if !in_tailnet(peer.ip()) {
-                tracing::warn!(%peer, "mcp: refused a connection from outside the tailnet");
+            if !self.peer_allowed(peer.ip()) {
+                tracing::warn!(%peer, "mcp: refused a connection from outside the enabled modes");
                 continue;
             }
             let this = self.clone();
@@ -672,8 +769,14 @@ impl Mcp {
     /// is to *be* the device the offer names, which `tailscale whois` has
     /// already established from the connection, not from anything the request
     /// says. The key is made here and appears only in this response.
+    ///
+    /// An offer for [`LOCAL_NODE`] is for the loopback alone: a tailnet
+    /// device named `local` does not get it, and a local caller gets nothing
+    /// else.
     fn claim(&self, caller: &Caller, peer: SocketAddr) -> Response<Full<Bytes>> {
-        match crate::mcp_keys::claim(&self.keys_file, &caller.node) {
+        let claimed =
+            crate::mcp_keys::claim_matching(&self.keys_file, |offer| offer_is_for(offer, caller));
+        match claimed {
             Ok(Some((name, key))) => {
                 tracing::info!(%peer, node = %caller.node, key = %name, "mcp: key claimed");
                 let mut response = plain(StatusCode::OK, &format!("{key}\n"));
@@ -727,7 +830,17 @@ impl Mcp {
     }
 
     /// Who is at `ip`, according to the tailnet — or why they may not call.
+    /// A loopback caller in `local` mode is this machine, and is not looked
+    /// up; the allowlist names tailnet devices and does not apply to it.
     async fn identify(&self, ip: IpAddr) -> Result<Caller> {
+        if self.modes.local && canonical(ip).is_loopback() {
+            return Ok(Caller {
+                key: String::new(),
+                node: LOCAL_NODE.to_string(),
+                login: std::env::var("USER").unwrap_or_else(|_| "local".to_string()),
+                local: true,
+            });
+        }
         let cached = self
             .whois
             .lock()
@@ -877,6 +990,24 @@ impl Channel for Mcp {
     }
 }
 
+/// Whether an open offer may be claimed by `caller`.
+fn offer_is_for(offer: &crate::mcp_keys::Offer, caller: &Caller) -> bool {
+    let for_local = offer.node.eq_ignore_ascii_case(LOCAL_NODE);
+    if caller.local {
+        for_local
+    } else {
+        !for_local && offer.node.eq_ignore_ascii_case(&caller.node)
+    }
+}
+
+/// An IPv4-mapped IPv6 address as the IPv4 one it is.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
 // ---- tailnet ----------------------------------------------------------------
 
 /// Whether an address is one Tailscale hands out: 100.64.0.0/10, or its
@@ -992,6 +1123,7 @@ fn parse_whois(info: &Value) -> Option<Caller> {
         key: String::new(),
         node,
         login,
+        local: false,
     })
 }
 
@@ -1212,6 +1344,10 @@ mod tests {
     fn test_config() -> Config {
         Config {
             port: 0,
+            modes: Modes {
+                tailnet: true,
+                local: true,
+            },
             allowed: None,
             inbox_dir: std::env::temp_dir().join(format!("omt-mcp-inbox-{}", std::process::id())),
             keys_file: std::env::temp_dir().join(format!("omt-mcp-keys-{}", std::process::id())),
@@ -1378,7 +1514,85 @@ mod tests {
             key: "macbook-agent".into(),
             node: "macbook-air".into(),
             login: "someone@".into(),
+            local: false,
         }
+    }
+
+    #[test]
+    fn modes_parse_on_as_the_tailnet_and_take_a_list() {
+        let parse = |v: &str| Modes::parse(v).unwrap();
+        let modes = |tailnet, local| Modes { tailnet, local };
+        assert!(!parse("").is_on());
+        assert!(!parse("off").is_on());
+        assert_eq!(parse("on"), modes(true, false));
+        assert_eq!(parse("1"), modes(true, false));
+        assert_eq!(parse("local"), modes(false, true));
+        assert_eq!(parse(" Tailnet , local, "), modes(true, true));
+        assert!(Modes::parse("lan").is_err());
+    }
+
+    #[test]
+    fn only_enabled_modes_may_connect() {
+        let only = |tailnet, local| {
+            let mut config = test_config();
+            config.modes = Modes { tailnet, local };
+            Mcp::new(&config).0
+        };
+        let ts: IpAddr = "100.100.1.2".parse().unwrap();
+        let lo4: IpAddr = "127.0.0.1".parse().unwrap();
+        let lo6: IpAddr = "::1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.5".parse().unwrap();
+
+        let tailnet = only(true, false);
+        assert!(tailnet.peer_allowed(ts));
+        assert!(!tailnet.peer_allowed(lo4));
+
+        let local = only(false, true);
+        assert!(!local.peer_allowed(ts));
+        for ip in [lo4, lo6, mapped] {
+            assert!(local.peer_allowed(ip), "{ip}");
+        }
+        assert!(!local.peer_allowed(lan));
+        assert!(!only(true, true).peer_allowed(lan));
+    }
+
+    /// A loopback caller is this machine, without asking Tailscale, and is
+    /// not narrowed by the tailnet allowlist. Its key is checked apart from
+    /// who it is, the same as anyone's.
+    #[tokio::test]
+    async fn a_loopback_caller_is_the_local_node() {
+        let mut config = test_config();
+        config.allowed = Some(vec!["macbook-air".into()]);
+        let (mcp, _rx) = Mcp::new(&config);
+        let caller = mcp.identify("127.0.0.1".parse().unwrap()).await.unwrap();
+        assert!(caller.local);
+        assert_eq!(caller.node, LOCAL_NODE);
+        assert!(caller.key.is_empty());
+    }
+
+    #[test]
+    fn a_local_offer_is_claimed_only_over_the_loopback() {
+        let offer = |node: &str| crate::mcp_keys::Offer {
+            name: "agent".into(),
+            node: node.into(),
+            expires: u64::MAX,
+        };
+        let local = Caller {
+            key: String::new(),
+            node: LOCAL_NODE.into(),
+            login: "me".into(),
+            local: true,
+        };
+        let named_local = Caller {
+            node: "local".into(),
+            ..caller()
+        };
+        assert!(offer_is_for(&offer("local"), &local));
+        assert!(!offer_is_for(&offer("macbook-air"), &local));
+        assert!(!offer_is_for(&offer("local"), &named_local));
+        assert!(offer_is_for(&offer("macbook-air"), &caller()));
+        assert!(offer_is_for(&offer("MacBook-Air"), &caller()));
     }
 
     #[test]

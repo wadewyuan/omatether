@@ -410,15 +410,11 @@ impl EnvFile {
         ))
     }
 
-    /// An on/off value, spelt as `serve` reads it. Anything not plainly on
-    /// is off here; `serve` is the one that refuses a garbled value.
-    fn switch(&self, key: &str) -> bool {
-        matches!(
-            self.get(key)
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("1" | "on" | "true" | "yes")
-        )
+    /// Which MCP modes `OMATETHER_MCP` asks for. An unparseable value counts
+    /// as off here; `serve` is the one that refuses a garbled value.
+    fn mcp_modes(&self) -> crate::channel::mcp::Modes {
+        crate::channel::mcp::Modes::parse(self.get("OMATETHER_MCP").unwrap_or_default())
+            .unwrap_or_default()
     }
 
     /// Which web modes `OMATETHER_WEB` asks for. Unset or unparseable values
@@ -435,7 +431,7 @@ impl EnvFile {
         self.telegram().is_some()
             || self.photon().is_some()
             || self.web_modes().is_on()
-            || self.switch("OMATETHER_MCP")
+            || self.mcp_modes().is_on()
     }
 
     /// Written with 600 from the first byte — the contents are a shell on
@@ -887,6 +883,10 @@ mod tests {
         let mut mcp = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();
         mcp.set("OMATETHER_MCP", "1");
         assert!(mcp.any_channel());
+        mcp.set("OMATETHER_MCP", "local");
+        assert!(mcp.any_channel());
+        mcp.set("OMATETHER_MCP", "off");
+        assert!(!mcp.any_channel());
 
         // Half a Telegram setup is not one: serve would refuse it.
         let mut half = EnvFile::load(Path::new("/nonexistent/omatether/env")).unwrap();

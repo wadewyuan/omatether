@@ -1383,7 +1383,7 @@ async fn bind_wildcard(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
 /// `127.0.0.1`, and the reverse is rare but not the failure worth stopping
 /// for. An address that will not bind is skipped, not fatal — the mode is
 /// up as long as one family answered.
-async fn bind_loopback(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
+pub(super) async fn bind_loopback(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
     let mut listeners = Vec::new();
     let mut last_error = None;
     for ip in [
@@ -1394,7 +1394,7 @@ async fn bind_loopback(port: u16) -> Result<Vec<tokio::net::TcpListener>> {
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
-                tracing::debug!("web: not listening on {addr}: {e}");
+                tracing::debug!("not listening on {addr}: {e}");
                 last_error = Some(e);
             }
         }

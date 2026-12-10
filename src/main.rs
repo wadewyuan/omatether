@@ -25,6 +25,7 @@ mod sendfile;
 mod setup;
 mod skill;
 mod store;
+mod takeover;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -152,6 +153,20 @@ enum Mode {
         thread: Option<String>,
     },
 
+    /// Take over a session the person started outside this service (claude,
+    /// codex, pi, opencode, copilot, grok, agy), in its own directory, when
+    /// the running turn ends. No argument (or `list`) lists the recent ones,
+    /// an agent's name alone lists only its; `last`, a number from the list,
+    /// or the start of an id picks one, after the agent's name if the list
+    /// was kept to one.
+    Resume {
+        #[arg(num_args = 0..=2)]
+        session: Vec<String>,
+        /// The thread to act on, instead of $OMATETHER_THREAD.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+
     /// Switch this task to another agent, when the running turn ends.
     /// `omatether agent list` (or no name) lists the agents instead.
     Agent {
@@ -261,7 +276,9 @@ enum KeyAction {
     Offer {
         /// A name for the agent it is for, e.g. grokbot.
         name: String,
-        /// The device, by its tailnet name as `tailscale status` shows it.
+        /// The device, by its tailnet name as `tailscale status` shows it, or
+        /// `local` for a program on this machine (OMATETHER_MCP must include
+        /// local). A `local` offer is claimed over the loopback only.
         #[arg(long)]
         node: String,
         /// Minutes the offer stays open.
@@ -549,14 +566,25 @@ fn mcp_key(action: KeyAction) -> Result<()> {
             minutes,
         } => {
             let offer = mcp_keys::offer(&path, &name, &node, minutes)?;
+            let local = offer.node.eq_ignore_ascii_case(mcp::LOCAL_NODE);
+            let host = if local {
+                "127.0.0.1".to_string()
+            } else {
+                crate::core::hostname()
+            };
             println!(
-                "Key '{}' is waiting for {} for {} minutes. On that device:\n  \
+                "Key '{}' is waiting for {} for {} minutes. {}:\n  \
                  curl -sS -X POST http://{}:{}/claim\n\
                  It works once; the key is made then and shown only there.",
                 offer.name,
                 offer.node,
                 minutes.clamp(1, 24 * 60),
-                crate::core::hostname(),
+                if local {
+                    "From the agent, on this machine"
+                } else {
+                    "On that device"
+                },
+                host,
                 std::env::var("OMATETHER_MCP_PORT")
                     .unwrap_or_else(|_| mcp::DEFAULT_PORT.to_string())
             );
@@ -731,6 +759,25 @@ async fn run(args: Args) -> Result<()> {
             };
             tokio::task::spawn_blocking(move || control_call(thread, op)).await?
         }
+        Mode::Resume { session, thread } => {
+            let words: Vec<&str> = session
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("list"))
+                .collect();
+            let listing = session.iter().any(|s| s.trim().eq_ignore_ascii_case("list"));
+            let (agent, which) = takeover::parse_request(&words.join(" "));
+            let op = if listing || which.is_empty() {
+                control::Op::ResumeList {
+                    agent: agent.unwrap_or_default().to_string(),
+                }
+            } else {
+                control::Op::Resume {
+                    session: words.join(" "),
+                }
+            };
+            tokio::task::spawn_blocking(move || control_call(thread, op)).await?
+        }
         Mode::Agent { name, thread } => {
             let op = match name {
                 Some(name) if name != "list" => control::Op::Agent { name },
@@ -742,9 +789,7 @@ async fn run(args: Args) -> Result<()> {
             let op = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 None => control::Op::ModelReport,
                 Some(s) if s.eq_ignore_ascii_case("list") => control::Op::ModelReport,
-                Some(s)
-                    if s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("reset") =>
-                {
+                Some(s) if s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("reset") => {
                     control::Op::Model { name: None }
                 }
                 Some(s) => control::Op::Model {
@@ -831,7 +876,8 @@ async fn serve(
         channels.push(telegram);
     }
 
-    if let Some(photon) = start_photon(photon_sidecar, inbox_dir.clone(), state_path.clone()).await?
+    if let Some(photon) =
+        start_photon(photon_sidecar, inbox_dir.clone(), state_path.clone()).await?
     {
         merge(photon.clone().start_streaming(), inbound_tx.clone());
         channels.push(photon);
@@ -960,11 +1006,9 @@ async fn start_photon(
 /// the one channel that listens, and a machine should not start doing that
 /// because a package was upgraded.
 fn mcp_config(inbox_dir: PathBuf) -> Result<Option<mcp::Config>> {
-    let on = std::env::var("OMATETHER_MCP").unwrap_or_default();
-    match on.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" | "false" | "no" => return Ok(None),
-        "1" | "on" | "true" | "yes" => {}
-        other => bail!("OMATETHER_MCP should be on or off, not '{other}'"),
+    let modes = mcp::Modes::parse(&std::env::var("OMATETHER_MCP").unwrap_or_default())?;
+    if !modes.is_on() {
+        return Ok(None);
     }
     let port = match std::env::var("OMATETHER_MCP_PORT") {
         Ok(port) => port
@@ -977,7 +1021,8 @@ fn mcp_config(inbox_dir: PathBuf) -> Result<Option<mcp::Config>> {
     // boundary. A list narrows it to named nodes or logins.
     let allowed = allowlist("OMATETHER_MCP_ALLOWED").ok();
     tracing::info!(
-        "mcp on port {port}, allowed: {}",
+        "mcp ({}) on port {port}, tailnet allowed: {}",
+        modes.label(),
         allowed
             .as_ref()
             .map_or("any tailnet node".to_string(), |a| a.join(", "))
@@ -994,6 +1039,7 @@ fn mcp_config(inbox_dir: PathBuf) -> Result<Option<mcp::Config>> {
     }
     Ok(Some(mcp::Config {
         port,
+        modes,
         allowed,
         inbox_dir,
         keys_file,
@@ -1472,6 +1518,7 @@ async fn handle_input(
         command::Command::New
         | command::Command::Cd(_)
         | command::Command::Agent(_)
+        | command::Command::Resume(_)
         | command::Command::Handoff { .. }
         | command::Command::Task(_)
         | command::Command::Tasks

@@ -38,6 +38,10 @@ a terminal doesn't show up there, but the agent works on the same files.
 - **Keep going when one runs out.** If an agent hits its usage limit, say
   "hand this to codex" (or type `/handoff codex`). The task, with everything
   done so far, goes to the other agent, which carries on where it stopped.
+- **Pick up where you left off at the desk.** Say "take over my last Claude
+  session" (or type `/resume`) and the chat carries on a session you started
+  in a terminal, in its folder: Claude Code, Codex, Pi, opencode, Copilot,
+  Grok or Antigravity.
 - **Run several tasks at once.** `/task` starts another one alongside the
   first, and `/tasks` lets you jump between them.
 - **Send and get files.** Send a photo or a file and the agent can use it.
@@ -81,6 +85,8 @@ Type these in the chat:
 - `/stop`: stop what the agent is doing
 - `/agent codex`: switch agents
 - `/handoff claude`: give the task to another agent, with its history
+- `/resume`: carry on a session you started in a terminal (`/resume codex`
+  for one agent's)
 - `/task`: start a second task, `/tasks` to list them
 - `/status`: which agent, model and folder you're on
 - `/help`: the full list
@@ -145,20 +151,26 @@ your own chat with these commands. They talk to the running service:
 
 - `omatether send "text"` or `omatether send --file <path> [caption]`: message the user now, or send a file
 - `omatether task new|list|switch|close`: tasks in this chat
+- `omatether resume [agent] [last|n|id]`: list, or take over, a session the
+  user started outside the chat (switches to its agent and its directory)
 - `omatether cd <path>`, `omatether agent <name>`, `omatether model [name]`,
-  `omatether effort [level]`, `omatether handoff <agent> [instruction]`: these
-  apply when your current turn ends
+  `omatether effort [level]`, `omatether handoff <agent> [instruction]`: these,
+  and `resume`, apply when your current turn ends
 
 `omatether skill install` installs a skill describing them into every agent
 skills directory that exists (`~/.agents/skills`, `~/.claude/skills`, …). Approving tool calls (`/auto`,
 `/allow`, `/deny`) and `/new` are for the user only.
 
-**Calling it over MCP** (from another machine on the user's tailnet):
+**Calling it over MCP** (from another machine on the user's tailnet, or from
+this one over localhost):
 
-- Endpoint: `http://<machine>:8742/mcp`, Streamable HTTP, header
-  `Authorization: Bearer omt_...`. Off unless `OMATETHER_MCP=on`.
-- Getting a key: the user runs `omatether mcp-key offer <name> --node <your device>`,
-  then you `curl -sS -X POST http://<machine>:8742/claim` once, within 15
+- Endpoint: `http://<machine>:8742/mcp` (or `http://127.0.0.1:8742/mcp` on the
+  same machine with `OMATETHER_MCP=local` or `tailnet,local`), Streamable HTTP,
+  header `Authorization: Bearer omt_...`, needed on localhost too. Off unless
+  `OMATETHER_MCP` is set.
+- Getting a key: the user runs `omatether mcp-key offer <name> --node <your device>`
+  (`--node local` for this machine), then you `curl -sS -X POST
+  http://<machine>:8742/claim` (`127.0.0.1` for local) once, within 15
   minutes. Store the result as a secret.
 - Tools: `run_task`, `get_result`, `stop_task`, `session_command`,
   `list_sessions`. Long tasks return `running`; keep polling with

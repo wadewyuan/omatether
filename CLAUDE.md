@@ -699,8 +699,22 @@ notifications, 405 for GET, no SSE and no session header. Long turns are
 by `get_result`; one exclusive request per session, `/stop`/`/allow`/`/deny`
 get through anyway. Verified end to end against a real Claude turn with curl
 over the tailnet address: answer, resumed conversation, busy refusal, stop,
-file returned as a resource. **Unverified:** a real MCP client (Claude Code,
-Codex) connecting from another node.
+file returned as a resource. A real MCP client on another node works too:
+the owner reported (2026-12-09) a working connection from their Grokbot
+cloud machine. **Unverified:** Claude Code or Codex as the client.
+
+**`local` mode adds the loopback, and keeps the key** (`OMATETHER_MCP=local`
+or `tailnet,local`; `on` still means the tailnet alone). The owner asked
+whether localhost could go keyless, like the web page's pairing-free
+loopback. It cannot: the agents this service spawns are programs on this
+machine, and a keyless port would let one in a `/auto off` thread run its own
+session with auto on, around everything the control socket keeps from it. A
+loopback caller is node `local`, is never `whois`ed, and is not narrowed by
+`OMATETHER_MCP_ALLOWED`. An offer made `--node local` can be claimed over the
+loopback only, and a tailnet device that happens to be named `local` cannot
+take it. Verified 2026-12-09 on a scratch `serve` (env stripped of every
+`OMATETHER_*`): 401 without a key, local offer claimed once then 404, `Origin`
+refused on `::1`, and a real haiku turn answered over `127.0.0.1`.
 
 **API keys, because the tailnet is not proof.** The owner asked for it after
 the first outside agent connected: a tailnet node says which device, not which
@@ -1162,6 +1176,74 @@ with the offset bug put back. Resuming an old session after another agent
 committed on top of it is also unwatched. The handoff prompt tells the agent
 to look at the tree, but an agent resumed with stale beliefs about files is a
 real possibility.
+
+## Taking over a terminal session (`/resume`)
+
+`src/takeover.rs`, every agent but crush. Each agent tells its own sessions
+from ours differently, if at all, and that difference is the whole module:
+
+- **claude**: `~/.claude/projects/<dir>/<id>.jsonl` (`$CLAUDE_CONFIG_DIR`
+  moves it). **`entrypoint` is the only thing that tells a terminal session
+  from ours.** Interactive is `"cli"`. Anything an SDK drives, this service
+  included, is `"sdk-cli"`, and so is `claude -p` typed in a shell. Those are
+  left out, deliberately. Title: `custom-title`, else the newest `ai-title`,
+  else `last-prompt`, read from the tail, because they are appended as the
+  session goes.
+- **codex**: `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl`. The
+  first record, `session_meta`, has `source`: `"cli"` for the TUI (originator
+  `codex-tui`), `"exec"` for `codex exec`, which is us. Title:
+  `session_index.jsonl`'s `thread_name`, else the first `response_item` user
+  text not starting `<` (codex's own context blocks do).
+- **pi**: `<agent-dir>/sessions/--<dir>--/<ts>_<id>.jsonl` (the
+  `PI_CODING_AGENT_*` variables and `sessionDir` move it). **Nothing records
+  how pi was started**, but the system message keeps its `sections`, and
+  `--append-system-prompt` lands in `sections.addendum`. Ours is the one whose
+  addendum opens with `BRIEF_MARK` ("You are being driven"), which a core test
+  holds every brief to. Other `pi -p` runs look like terminal ones. Title:
+  newest `session_info` `name`, else the first user text.
+- **ACP agents** (opencode, copilot, grok, agy): `acp::list_sessions`, a
+  throwaway process doing `initialize` + `session/list` (up to 3 pages).
+  All four advertise `sessionCapabilities.list` and list across directories.
+  opencode and copilot keep SQLite, so asking beats reading. The list says
+  nothing about who made a session, so ACP sessions from an editor show up,
+  and so do ones this service made for a task since closed. opencode's
+  untitled ones read "New session - <time>" even with real work in them, and
+  are shown as "untitled". Unsorted (agy's is not newest first), so sorted
+  here by `updatedAt`.
+
+Homes are resolved as the agent would be started: the variable, else on
+Omarchy `omarchy-agent-account-home <provider>` (claude, codex), because the
+`agent-accounts` dispatcher switches the home per account. A session we take
+over keeps reading the way it did when it started, so the ids any thread
+holds or has parked (`Store::held_session_ids`) are left out too. Reads are
+capped (1 MB head, 256 KB tail; codex's first record and pi's system message
+are 20–100 KB each), and a session whose directory is gone is left out.
+
+**The lookup runs off the core's task.** agy takes ~2.4 s to start and list
+(the other three under 0.3 s), which would stall every chat. `/resume` and
+`omatether resume` spawn `takeover::gather` (files on a blocking thread, each
+ACP agent concurrently, 10 s cap each) and the result comes back on
+`resume_rx` to `on_resume_found`. For the control socket the run loop hands
+the request to `start_control_resume`, which keeps the `oneshot` and answers
+from there. Tests set `resume_sources` (scratch dirs, no ACP) and call
+`settle_resume` in place of the loop. `/resume <agent> …` keeps the list to
+one agent, and asks no other.
+
+The takeover is shaped like `/cd`, not `/agent`: agent, cwd and session id
+are set together, parked conversations and the model are let go, and the
+next message spawns the agent resuming that id (`claude --resume`, `codex
+exec resume`, `pi --session`, ACP `session/resume` or `load`). From the
+control socket it defers to the end of the turn as `Op::TakeOver`, the
+resolved session (`#[serde(skip)]`, never on the wire), because "last" may
+name something else by then. Nothing can tell whether a terminal still has
+the session open, and two writers fork it, so a write in the last 5 minutes
+gets a warning. Verified 2026-12-10: the real list across all seven agents
+(~2.7 s); a claude session relabelled `cli` resumed through the adapter and
+remembered its word; `session/resume`/`load` accepted a listed id from each
+ACP agent (copilot refuses one whose directory is gone, which is why those
+are filtered). **Unverified:** a real turn on a taken-over codex TUI session
+(`exec resume` on a `source: "cli"` rollout) or pi session; `custom-title`'s
+field name (`customTitle` is a guess); the whole path from a real chat.
 
 ## Agents acting on their own chat (control socket)
 

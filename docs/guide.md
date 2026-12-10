@@ -105,6 +105,7 @@ message rather than being cut.
 | `/close [n ...\|all]` | Close the current subtask, numbered subtasks, or all subtasks |
 | `/cd <path>` | Change the working directory (starts a fresh session) |
 | `/agent <name>` | Switch agent: claude, codex, pi, crush, opencode, copilot, grok, agy. Switching back resumes that agent's conversation |
+| `/resume [agent] [last\|n\|id]` | Take over a session started in a terminal or an editor, in its own directory. No argument lists the recent ones; `/resume codex` lists only codex's |
 | `/handoff <name> [what to do]` | Pass the task to another agent with what has happened so far, and start it working |
 | `/model [name]` | List models, or switch without losing the conversation |
 | `/effort [level]` | Show or change reasoning/thinking effort (`/effort default` to reset) |
@@ -114,6 +115,30 @@ message rather than being cut.
 | `/auto [on\|off]` | Whether tool calls run without asking. **On by default** |
 | `/allow`, `/deny <why>` | Answer a permission question |
 | `/help` | This list |
+
+**Taking over a terminal session.** `/resume` lists the sessions you
+started outside the chat on this machine, newest first, from every agent
+omatether drives except crush, and `/resume last` (or a number, or the start
+of an id) moves the thread onto one: the agent becomes that session's, so
+does the directory, and the next message continues its conversation.
+`/resume codex` keeps the list to one agent, and `/resume codex last` takes
+its newest. Asking in words works too ("take over my last Codex session").
+Quit it in the terminal first, because two programs writing one session
+split the conversation. The reply warns when the session was active in the
+last few minutes. Sessions this service already holds are left out, and so
+are the ones it ran itself, as far as each agent lets that be told:
+
+- **claude, codex**: only interactive sessions. `claude -p` and `codex exec`
+  runs are left out.
+- **pi**: sessions carrying this service's brief are left out. Other `pi -p`
+  runs look like terminal ones.
+- **opencode, copilot, grok, agy**: everything the agent lists over ACP,
+  sessions from an editor included, and ones this service made for a task
+  that has since been closed. Listing asks each agent, and agy takes a
+  couple of seconds.
+
+To go back the other way, `/status` shows the session id, for example for
+`claude --resume <id>`.
 
 **Handing a task to another agent.** When an agent stops mid-task, often
 because it hit its usage limit, `/handoff codex` (or any other agent) moves
@@ -281,7 +306,8 @@ minutes, so don't paste it into a chat you share.
 omatether can also be an [MCP](https://modelcontextprotocol.io) server, so an
 AI agent on another machine on your Tailscale network (a cloud agent's
 sandbox, a laptop, a CI runner) can hand tasks to the agents on this one and
-get the answers back. To the agents here it is just another channel: each
+get the answers back. An agent on this same machine can use it too, over
+localhost (`local` mode, below). To the agents here it is just another channel: each
 caller gets sessions with their own conversation, directory and agent, the
 same commands work, and auto mode applies as it does everywhere.
 
@@ -292,20 +318,25 @@ Add to `~/.config/omatether/env`, then restart the service
 `launchctl kickstart -k gui/$(id -u)/com.github.wadewyuan.omatether`):
 
 ```
-OMATETHER_MCP=on
+OMATETHER_MCP=on                               # the tailnet; or tailnet,local, or local
 # OMATETHER_MCP_PORT=8742                      # the default
 # OMATETHER_MCP_ALLOWED=laptop,ci-runner       # tailnet device or login names; unset = any
 ```
 
-It listens on this machine's Tailscale addresses only, never on the LAN or
-localhost, and starts once Tailscale is up. Every caller has to get past
-three checks:
+`on` (or `tailnet`) listens on this machine's Tailscale addresses, and starts
+once Tailscale is up. `local` listens on localhost (`127.0.0.1` and `::1`),
+for an agent running on this machine; it needs no Tailscale. It is never on
+the LAN. Every caller has to get past three checks:
 
-1. **On your tailnet.** Anything else cannot even connect, and every request's
-   device is looked up with `tailscale whois`.
+1. **On your tailnet, or on this machine in `local` mode.** Anything else
+   cannot even connect. A tailnet request's device is looked up with
+   `tailscale whois`; `OMATETHER_MCP_ALLOWED` narrows the tailnet only.
 2. **An API key.** Each agent gets its own, sent as
    `Authorization: Bearer omt_...` (or `X-API-Key: omt_...`). No key, or no
-   keys made yet, means the request is refused.
+   keys made yet, means the request is refused. This holds on localhost too:
+   the agents omatether itself runs are programs on this machine, and a
+   keyless port would let one start a session of its own with auto mode on,
+   around a thread where you had turned it off.
 3. **Not a browser.** A request carrying an `Origin` header is refused, so a
    web page open on one of your devices cannot reach in.
 
@@ -324,7 +355,9 @@ Then tell that agent to run, once:
 curl -sS -X POST http://<this-machine>:8742/claim
 ```
 
-and keep the output as a secret. The key is created at that moment and is in
+and keep the output as a secret. For an agent on this machine, offer it with
+`--node local` and have it claim from `http://127.0.0.1:8742/claim`; a
+`local` offer can only be claimed over localhost. The key is created at that moment and is in
 that response only. Only the named device can claim it (Tailscale says which
 device is connecting, not the request), only once, and only before the offer
 expires. `omatether mcp-key withdraw my-agent` cancels an offer.
@@ -341,8 +374,9 @@ is a key someone else can use.
 
 ### Connect the agent
 
-The endpoint is `http://<this-machine>:8742/mcp`, Streamable HTTP. For Claude
-Code:
+The endpoint is `http://<this-machine>:8742/mcp`, or
+`http://127.0.0.1:8742/mcp` from this machine in `local` mode. Streamable
+HTTP. For Claude Code:
 
 ```bash
 claude mcp add --transport http omatether http://<this-machine>:8742/mcp \
@@ -358,7 +392,7 @@ Any MCP client that can send a header works the same way.
 | `run_task` | Send a prompt, and any files, to a session's agent and wait for its answer |
 | `get_result` | Keep waiting on a task that came back `running` |
 | `stop_task` | Interrupt the running task; the conversation is kept |
-| `session_command` | Any chat command: `/status`, `/new`, `/cd`, `/agent`, `/handoff`, `/model`, `/effort`, `/auto`, `/allow`, `/deny`, `/log`, `/send`, `/help` |
+| `session_command` | Any chat command: `/status`, `/new`, `/cd`, `/agent`, `/resume`, `/handoff`, `/model`, `/effort`, `/auto`, `/allow`, `/deny`, `/log`, `/send`, `/help` |
 | `list_sessions` | This key's sessions, and which are running |
 
 - **Sessions.** Named by the caller (`default` if not), one conversation each,
@@ -409,7 +443,7 @@ launchd doesn't rotate that log; truncate it if it ever gets large
 (`: > ~/Library/Logs/omatether.log`).
 
 It opens no ports unless you turn on MCP or the web page: MCP only on the
-tailnet, the web page on the tailnet and, if you ask, the LAN (which may need
+tailnet and, if you ask, localhost, the web page on the tailnet and, if you ask, the LAN (which may need
 a firewall rule; see the web section).
 Telegram is polled from this machine, and the iMessage helper listens on
 localhost only. Every MCP request is logged with the key and device it came
