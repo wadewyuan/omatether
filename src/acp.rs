@@ -31,6 +31,18 @@
 //! Grok 1.0.92 asks in ask mode with no flag (`grok agent --no-leader stdio`);
 //! its brief is `_meta.rules` on `session/new` only, and `/model` before a
 //! session reads `grok models`.
+//!
+//! A voice note is sent as an `audio` block only when `initialize` advertised
+//! `promptCapabilities.audio`; everywhere else it is a path, like any file.
+//! Checked on 2026-12-11: agy 1.5.28 advertises it and its Gemini models hear
+//! ogg, mp3, wav and m4a. It refuses over 20 MB, or a mime that is not
+//! `audio/*`, with `-32602`, and then the turn is sent again as text. It drops
+//! `audio/x-caf` without an error, so only [`inline_audio_mime`]'s list is
+//! ever inlined. A model inside agy that cannot hear (its Claude models) says
+//! so in a normal turn. opencode 2.5.1 does not advertise audio and drops the
+//! block; grok 1.0.106 and copilot 1.0.124 advertise `false`. Grok refuses
+//! the block, and copilot takes it and cannot hear it. Never send an audio
+//! block to an agent that did not advertise it.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -46,7 +58,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
+use crate::agent::{ActiveDefaults, Agent, ModelCatalog, Prompt, attachment_line};
+use crate::channel::{Attachment, inbox};
 use crate::event::{AgentEvent, Decision};
 
 const EVENT_BUFFER: usize = 256;
@@ -272,9 +285,12 @@ enum Waiting {
     /// A `session/prompt`: its reply is the end of the turn. `silenced` once
     /// the turn has been cancelled, so a late answer cannot end the next one.
     /// `done` wakes any `cancel()` waiting for the cancelled prompt's reply.
+    /// `retry` is the same turn as text, for a prompt that carried audio:
+    /// the `session/prompt` params to send if the agent refuses the audio.
     Prompt {
         silenced: bool,
         done: Vec<oneshot::Sender<()>>,
+        retry: Option<Value>,
     },
 }
 
@@ -320,6 +336,9 @@ struct Shared {
     /// at a time, and one `Thinking` per run is all the core uses — it shows
     /// that the agent is working, never what it thought.
     thinking: AtomicBool,
+    /// `initialize` advertised `promptCapabilities.audio`, and no audio has
+    /// been refused since. Cleared on a `-32602` so `/status` stops claiming it.
+    audio: AtomicBool,
 }
 
 /// Clears a boolean flag on [`Shared`] when dropped.
@@ -509,6 +528,7 @@ impl AcpSession {
             replaying: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             thinking: AtomicBool::new(false),
+            audio: AtomicBool::new(false),
         });
 
         // The writer owns stdin; `Shared::close_stdin` drops the sole sender,
@@ -584,6 +604,9 @@ impl AcpSession {
         let can_close = init
             .pointer("/agentCapabilities/sessionCapabilities/close")
             .is_some();
+        shared
+            .audio
+            .store(advertises_audio(&init), Ordering::SeqCst);
         let (models, current, model_switch) = model_catalog(&session);
         let (efforts, current_effort, effort_config_id) = effort_catalog(&session);
         let mut this = Self {
@@ -1087,9 +1110,37 @@ fn handle_frame(shared: &Shared, frame: Value) -> Vec<AgentEvent> {
                     let _ = tx.send(outcome);
                     Vec::new()
                 }
-                Waiting::Prompt { silenced, done } => {
-                    for tx in done {
-                        let _ = tx.send(());
+                Waiting::Prompt {
+                    silenced,
+                    done,
+                    retry,
+                } => {
+                    if !silenced
+                        && let Some(params) = retry
+                        && frame.pointer("/error/code").and_then(Value::as_i64) == Some(-32602)
+                    {
+                        let reason = outcome.as_ref().err().cloned().unwrap_or_default();
+                        match retry_as_text(shared, params, done) {
+                            Ok(()) => {
+                                tracing::warn!(
+                                    target: "omatether::acp",
+                                    agent = shared.agent,
+                                    "audio refused, sent as a path instead: {reason}"
+                                );
+                                return Vec::new();
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "omatether::acp",
+                                    agent = shared.agent,
+                                    "audio refused ({reason}), and the text retry failed: {e:#}"
+                                );
+                            }
+                        }
+                    } else {
+                        for tx in done {
+                            let _ = tx.send(());
+                        }
                     }
                     if silenced {
                         return Vec::new();
@@ -1163,6 +1214,195 @@ fn handle_frame(shared: &Shared, frame: Value) -> Vec<AgentEvent> {
 
         _ => vec![AgentEvent::Unknown { raw: frame }],
     }
+}
+
+/// Whether `initialize` advertised audio in prompts: `true` in ACP v1, an
+/// object (`{}` is supported) in v2. Absent or `false` is no.
+fn advertises_audio(init: &Value) -> bool {
+    match init.pointer("/agentCapabilities/promptCapabilities/audio") {
+        Some(Value::Bool(on)) => *on,
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
+}
+
+/// The mime an audio file is inlined as, or `None` when it stays a path.
+///
+/// An allowlist, not `audio/*`: agy takes an `audio/x-caf` block without
+/// complaint and then drops it, so the model never hears it and there is no
+/// error to fall back on. ogg, mpeg, wav and mp4 (m4a) were heard in a live
+/// test; aac, flac and aiff are on Gemini's documented list.
+pub fn inline_audio_mime(mime: &str) -> Option<&'static str> {
+    let bare = mime.split(';').next().unwrap_or_default().trim();
+    Some(match bare.to_ascii_lowercase().as_str() {
+        "audio/ogg" | "audio/opus" => "audio/ogg",
+        "audio/mpeg" | "audio/mp3" => "audio/mpeg",
+        "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => "audio/wav",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "audio/mp4",
+        "audio/aac" | "audio/x-aac" => "audio/aac",
+        "audio/flac" | "audio/x-flac" => "audio/flac",
+        "audio/aiff" | "audio/x-aiff" => "audio/aiff",
+        _ => return None,
+    })
+}
+
+/// One file of a prompt to be sent as an `audio` block.
+#[derive(Debug, Clone, PartialEq)]
+struct Clip {
+    /// Its index in [`Prompt::files`].
+    index: usize,
+    mime: &'static str,
+    path: PathBuf,
+}
+
+/// The files of `prompt` that go in as audio: on disk, and of a mime on the
+/// list. The inbox cap already keeps each one within agy's 20 MB limit;
+/// anything over that is refused with `-32602` and retried as text.
+fn audio_clips(prompt: &Prompt) -> Vec<Clip> {
+    prompt
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            let path = file.saved.as_ref().ok()?;
+            Some(Clip {
+                index,
+                mime: inline_audio_mime(&file.mime)?,
+                path: path.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The text line for a clip that is also in the prompt as audio. The path
+/// stays, so the record reads right and an agent whose model cannot hear can
+/// still point at it, or work from the file.
+fn voice_note_line(file: &Attachment) -> String {
+    let path = file
+        .saved
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    format!(
+        "[voice note, sent inline: {} — {} ({}, {}). If you cannot hear it, say so and name the file.]",
+        file.name,
+        path,
+        file.mime,
+        inbox::human(file.size)
+    )
+}
+
+fn prompt_frame(id: u64, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params})
+}
+
+/// The `session/prompt` content for `prompt` with `heard` (indices into its
+/// files, with their base64 audio) inlined: one text block, then one `audio`
+/// block per clip.
+fn audio_content(prompt: &Prompt, heard: &[(usize, &'static str, String)]) -> Vec<Value> {
+    let text = prompt.render(|index, file| {
+        if heard.iter().any(|(i, _, _)| *i == index) {
+            voice_note_line(file)
+        } else {
+            attachment_line(file)
+        }
+    });
+    let mut content = vec![json!({"type": "text", "text": text})];
+    content.extend(
+        heard
+            .iter()
+            .map(|(_, mime, data)| json!({"type": "audio", "mimeType": mime, "data": data})),
+    );
+    content
+}
+
+/// Read and encode the clips, then send the prompt `id` already registered —
+/// unless it was cancelled in the meantime, in which case nothing is sent and
+/// the waiting `cancel()` is let go. A clip that cannot be read goes in as its
+/// path.
+async fn send_with_audio(
+    shared: Arc<Shared>,
+    id: u64,
+    session_id: String,
+    prompt: Prompt,
+    clips: Vec<Clip>,
+) {
+    let encoded = tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        clips
+            .into_iter()
+            .filter_map(|clip| match std::fs::read(&clip.path) {
+                Ok(bytes) => Some((
+                    clip.index,
+                    clip.mime,
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                )),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "omatether::acp",
+                        "reading {} to send as audio: {e}",
+                        clip.path.display()
+                    );
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    let params = json!({
+        "sessionId": session_id,
+        "prompt": audio_content(&prompt, &encoded),
+    });
+    {
+        let mut waiting = shared.waiting.lock().unwrap();
+        match waiting.get_mut(&id) {
+            Some(Waiting::Prompt {
+                silenced: false,
+                retry,
+                ..
+            }) => {
+                if encoded.is_empty() {
+                    // Nothing was inlined: this already is the text turn.
+                    *retry = None;
+                }
+            }
+            Some(Waiting::Prompt { silenced: true, .. }) => {
+                // Cancelled before it went out: there is no reply to wait for.
+                if let Some(Waiting::Prompt { done, .. }) = waiting.remove(&id) {
+                    for tx in done {
+                        let _ = tx.send(());
+                    }
+                }
+                return;
+            }
+            // The process ended, and the reader has already closed the turn.
+            _ => return,
+        }
+    }
+    if let Err(e) = shared.send(prompt_frame(id, params)) {
+        // The reader sees the process end and closes the turn.
+        tracing::warn!(target: "omatether::acp", agent = shared.agent, "sending a prompt with audio: {e:#}");
+    }
+}
+
+/// Send a turn whose audio was refused again, as text, under a new id that
+/// inherits the original's waiters. The session stops claiming audio.
+fn retry_as_text(shared: &Shared, params: Value, done: Vec<oneshot::Sender<()>>) -> Result<()> {
+    shared.audio.store(false, Ordering::SeqCst);
+    let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+    shared.waiting.lock().unwrap().insert(
+        id,
+        Waiting::Prompt {
+            silenced: false,
+            done,
+            retry: None,
+        },
+    );
+    shared.send(prompt_frame(id, params)).inspect_err(|_| {
+        shared.waiting.lock().unwrap().remove(&id);
+    })
 }
 
 fn rpc_error(error: &Value) -> String {
@@ -1419,35 +1659,51 @@ impl Agent for AcpSession {
         self.shared.has_active_tools()
     }
 
-    async fn prompt(&mut self, text: &str) -> Result<()> {
+    async fn prompt(&mut self, prompt: &Prompt) -> Result<()> {
         if self.shared.busy.swap(true, Ordering::SeqCst) {
             bail!("a turn is already running — cancel it first");
         }
         self.shared.denied.store(false, Ordering::SeqCst);
         self.shared.tools.lock().unwrap().clear();
+        let clips = if self.accepts_audio() {
+            audio_clips(prompt)
+        } else {
+            Vec::new()
+        };
+        let text_params = json!({
+            "sessionId": self.session_id,
+            "prompt": [{"type": "text", "text": prompt.as_text()}],
+        });
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+        let audio = !clips.is_empty();
         self.shared.waiting.lock().unwrap().insert(
             id,
             Waiting::Prompt {
                 silenced: false,
                 done: Vec::new(),
+                retry: audio.then(|| text_params.clone()),
             },
         );
-        let sent = self.shared.send(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": self.session_id,
-                "prompt": [{"type": "text", "text": text}],
-            },
-        }));
+        if audio {
+            // Reading and encoding up to 20 MiB is not done while the core
+            // waits. The turn is registered; the frame follows.
+            let shared = self.shared.clone();
+            let session_id = self.session_id.clone();
+            let prompt = prompt.clone();
+            tokio::spawn(send_with_audio(shared, id, session_id, prompt, clips));
+            return Ok(());
+        }
+        let sent = self.shared.send(prompt_frame(id, text_params));
         if let Err(e) = sent {
             self.shared.waiting.lock().unwrap().remove(&id);
             self.shared.busy.store(false, Ordering::SeqCst);
             return Err(e);
         }
         Ok(())
+    }
+
+    fn accepts_audio(&self) -> bool {
+        self.shared.audio.load(Ordering::SeqCst)
     }
 
     /// ACP has no field for a reason: a denial reaches the model as a
@@ -1561,7 +1817,7 @@ impl Agent for AcpSession {
         // reply so an immediate "Interrupt & send now" does not race it.
         let mut wait_done = Vec::new();
         for waiting in self.shared.waiting.lock().unwrap().values_mut() {
-            if let Waiting::Prompt { silenced, done } = waiting {
+            if let Waiting::Prompt { silenced, done, .. } = waiting {
                 *silenced = true;
                 let (tx, rx) = oneshot::channel();
                 done.push(tx);
@@ -2135,6 +2391,7 @@ mod tests {
             replaying: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             thinking: AtomicBool::new(false),
+            audio: AtomicBool::new(false),
         }
     }
 
@@ -2179,6 +2436,7 @@ mod tests {
                 replaying: AtomicBool::new(false),
                 denied: AtomicBool::new(false),
                 thinking: AtomicBool::new(false),
+                audio: AtomicBool::new(false),
             }),
             rx,
         )
@@ -2335,6 +2593,7 @@ mod tests {
             Waiting::Prompt {
                 silenced: false,
                 done: Vec::new(),
+                retry: None,
             },
         );
         let events = handle_frame(
@@ -2353,6 +2612,7 @@ mod tests {
             Waiting::Prompt {
                 silenced: true,
                 done: Vec::new(),
+                retry: None,
             },
         );
         let events = handle_frame(
@@ -2364,6 +2624,256 @@ mod tests {
             events.is_empty(),
             "a late answer must not end the next turn"
         );
+    }
+
+    fn voice(name: &str, mime: &str, path: &Path) -> Attachment {
+        Attachment {
+            name: name.into(),
+            mime: mime.into(),
+            size: 7101,
+            saved: Ok(path.to_path_buf()),
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("omatether-acp-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn audio_is_read_off_the_handshake_in_both_shapes() {
+        // v1: a boolean. v2: an object, where `{}` means supported. agy 1.5.28
+        // sends `true`; grok and copilot send `false`; opencode leaves it out.
+        let caps =
+            |audio: Value| json!({"agentCapabilities": {"promptCapabilities": {"audio": audio}}});
+        assert!(advertises_audio(&caps(json!(true))));
+        assert!(advertises_audio(&caps(json!({}))));
+        assert!(!advertises_audio(&caps(json!(false))));
+        assert!(!advertises_audio(
+            &json!({"agentCapabilities": {"promptCapabilities": {"image": true}}})
+        ));
+        assert!(!advertises_audio(&json!({})));
+    }
+
+    #[test]
+    fn only_listed_audio_is_inlined() {
+        assert_eq!(inline_audio_mime("audio/ogg"), Some("audio/ogg"));
+        assert_eq!(
+            inline_audio_mime("audio/ogg; codecs=opus"),
+            Some("audio/ogg")
+        );
+        assert_eq!(inline_audio_mime("audio/x-m4a"), Some("audio/mp4"));
+        assert_eq!(inline_audio_mime("audio/mp3"), Some("audio/mpeg"));
+        assert_eq!(inline_audio_mime("Audio/X-WAV"), Some("audio/wav"));
+        // agy takes CAF and drops it without a word, so it must stay a path.
+        assert_eq!(inline_audio_mime("audio/x-caf"), None);
+        assert_eq!(inline_audio_mime("application/octet-stream"), None);
+        assert_eq!(inline_audio_mime("image/png"), None);
+    }
+
+    #[test]
+    fn a_voice_note_is_a_text_block_and_an_audio_block() {
+        let prompt = Prompt {
+            text: "what did I say?".into(),
+            files: vec![
+                voice("voice.ogg", "audio/ogg", Path::new("/in/voice.ogg")),
+                voice("shot.png", "image/png", Path::new("/in/shot.png")),
+            ],
+        };
+        let clips = audio_clips(&prompt);
+        assert_eq!(clips.len(), 1, "the picture is not a clip");
+        let content = audio_content(&prompt, &[(0, "audio/ogg", "AAAA".into())]);
+        assert_eq!(content.len(), 2);
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "what did I say?\n[voice note, sent inline: voice.ogg — /in/voice.ogg"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("If you cannot hear it, say so"), "{text}");
+        assert!(
+            text.contains("[attachment: shot.png — /in/shot.png"),
+            "{text}"
+        );
+        assert_eq!(
+            content[1],
+            json!({"type": "audio", "mimeType": "audio/ogg", "data": "AAAA"})
+        );
+    }
+
+    #[tokio::test]
+    async fn the_audio_frame_carries_the_bytes_and_keeps_the_text_turn_for_a_retry() {
+        let dir = scratch("frame");
+        let path = dir.join("voice.ogg");
+        std::fs::write(&path, b"OggS-not-really").unwrap();
+        let (s, mut rx) = shared();
+        let prompt = Prompt {
+            text: String::new(),
+            files: vec![voice("voice.ogg", "audio/x-m4a", &path)],
+        };
+        s.waiting.lock().unwrap().insert(
+            7,
+            Waiting::Prompt {
+                silenced: false,
+                done: Vec::new(),
+                retry: Some(json!({"sessionId": "s1", "prompt": [{"type": "text", "text": prompt.as_text()}]})),
+            },
+        );
+        let clips = audio_clips(&prompt);
+        send_with_audio(s.clone(), 7, "s1".into(), prompt, clips).await;
+
+        let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["id"], 7);
+        assert_eq!(frame["params"]["sessionId"], "s1");
+        let content = frame["params"]["prompt"].as_array().unwrap();
+        assert_eq!(content[1]["type"], "audio");
+        assert_eq!(content[1]["mimeType"], "audio/mp4");
+        use base64::Engine as _;
+        assert_eq!(
+            content[1]["data"],
+            base64::engine::general_purpose::STANDARD.encode(b"OggS-not-really")
+        );
+        assert!(matches!(
+            s.waiting.lock().unwrap().get(&7),
+            Some(Waiting::Prompt { retry: Some(_), .. })
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_clip_that_cannot_be_read_goes_in_as_its_path() {
+        let (s, mut rx) = shared();
+        let prompt = Prompt {
+            text: "hi".into(),
+            files: vec![voice(
+                "voice.ogg",
+                "audio/ogg",
+                Path::new("/no/such/voice.ogg"),
+            )],
+        };
+        s.waiting.lock().unwrap().insert(
+            2,
+            Waiting::Prompt {
+                silenced: false,
+                done: Vec::new(),
+                retry: Some(json!({})),
+            },
+        );
+        let clips = audio_clips(&prompt);
+        send_with_audio(s.clone(), 2, "s1".into(), prompt, clips).await;
+
+        let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let content = frame["params"]["prompt"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "no audio block: {content:?}");
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[attachment: voice.ogg")
+        );
+        assert!(
+            matches!(
+                s.waiting.lock().unwrap().get(&2),
+                Some(Waiting::Prompt { retry: None, .. })
+            ),
+            "nothing was inlined, so there is nothing to retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_cancelled_before_its_audio_went_out_sends_nothing() {
+        let dir = scratch("cancel");
+        let path = dir.join("voice.ogg");
+        std::fs::write(&path, b"OggS").unwrap();
+        let (s, mut rx) = shared();
+        let (done_tx, done_rx) = oneshot::channel();
+        s.waiting.lock().unwrap().insert(
+            5,
+            Waiting::Prompt {
+                silenced: true,
+                done: vec![done_tx],
+                retry: Some(json!({})),
+            },
+        );
+        let prompt = Prompt {
+            text: String::new(),
+            files: vec![voice("voice.ogg", "audio/ogg", &path)],
+        };
+        let clips = audio_clips(&prompt);
+        send_with_audio(s.clone(), 5, "s1".into(), prompt, clips).await;
+
+        assert!(rx.try_recv().is_err(), "a cancelled turn is not sent");
+        assert!(s.waiting.lock().unwrap().is_empty());
+        assert!(done_rx.await.is_ok(), "the waiting cancel is let go");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refused_audio_is_sent_again_as_text_and_the_turn_goes_on() {
+        // agy 1.5.28: `-32602` "media exceeds 20MB limit" or "unsupported
+        // mimeType". The person still gets an answer, from the path.
+        let (s, mut rx) = shared();
+        s.busy.store(true, Ordering::SeqCst);
+        s.audio.store(true, Ordering::SeqCst);
+        let text = json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "[attachment: voice.ogg]"}]});
+        s.next_id.store(10, Ordering::SeqCst);
+        s.waiting.lock().unwrap().insert(
+            9,
+            Waiting::Prompt {
+                silenced: false,
+                done: Vec::new(),
+                retry: Some(text.clone()),
+            },
+        );
+        let events = handle_frame(
+            &s,
+            json!({"jsonrpc": "2.0", "id": 9,
+            "error": {"code": -32602, "message": "Invalid prompt: prompt[1]: audio: media exceeds 20MB limit"}}),
+        );
+        assert!(events.is_empty(), "the turn is not over: {events:?}");
+        assert!(s.busy.load(Ordering::SeqCst));
+        assert!(!s.audio.load(Ordering::SeqCst), "/status stops claiming it");
+
+        let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["id"], 10);
+        assert_eq!(frame["method"], "session/prompt");
+        assert_eq!(frame["params"], text);
+
+        // The retry's own reply ends the turn, and is not retried again.
+        let events = handle_frame(
+            &s,
+            json!({"jsonrpc": "2.0", "id": 10, "error": {"code": -32602, "message": "no"}}),
+        );
+        assert!(matches!(
+            &events[..],
+            [AgentEvent::TurnEnd { ok: false, .. }]
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn other_errors_on_an_audio_turn_end_it() {
+        let (s, mut rx) = shared();
+        s.busy.store(true, Ordering::SeqCst);
+        s.waiting.lock().unwrap().insert(
+            4,
+            Waiting::Prompt {
+                silenced: false,
+                done: Vec::new(),
+                retry: Some(json!({})),
+            },
+        );
+        let events = handle_frame(
+            &s,
+            json!({"jsonrpc": "2.0", "id": 4, "error": {"code": -32603, "message": "internal"}}),
+        );
+        assert!(matches!(
+            &events[..],
+            [AgentEvent::TurnEnd { ok: false, .. }]
+        ));
+        assert!(rx.try_recv().is_err(), "no retry");
     }
 
     #[test]
@@ -2645,7 +3155,10 @@ Available models:
             })
             .await
             .unwrap();
-            session.prompt("Say hello in five words.").await.unwrap();
+            session
+                .prompt(&"Say hello in five words.".into())
+                .await
+                .unwrap();
             let mut reply = String::new();
             while let Some(event) = events.recv().await {
                 match event {
@@ -2660,6 +3173,97 @@ Available models:
             session.shutdown().await.unwrap();
             assert!(reply.contains("PINEAPPLE"), "{}: {reply}", profile.name());
         }
+    }
+
+    /// A voice note through this adapter, against the real CLIs. Needs a short
+    /// spoken clip: `OMATETHER_TEST_VOICE=/path/clip.ogg` (and optionally
+    /// `OMATETHER_TEST_VOICE_SAYS=<a word it says>`), then
+    /// `cargo test -- --ignored live_voice`.
+    #[tokio::test]
+    #[ignore = "runs agy and opencode; spends model turns"]
+    async fn live_voice_note() {
+        let Some(clip) = std::env::var_os("OMATETHER_TEST_VOICE").map(PathBuf::from) else {
+            panic!("set OMATETHER_TEST_VOICE to a short spoken clip");
+        };
+        let says = std::env::var("OMATETHER_TEST_VOICE_SAYS").ok();
+        let mime = match clip.extension().and_then(|e| e.to_str()) {
+            Some("ogg") => "audio/ogg",
+            Some("mp3") => "audio/mpeg",
+            Some("m4a") => "audio/x-m4a",
+            _ => "audio/wav",
+        };
+        let note = |path: &Path, mime: &str| Attachment {
+            name: path.file_name().unwrap().to_string_lossy().into(),
+            mime: mime.into(),
+            size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            saved: Ok(path.to_path_buf()),
+        };
+        let ask = |files| Prompt {
+            text: "Transcribe this voice note word for word. Do not use any tools.".into(),
+            files,
+        };
+        async fn turn(
+            session: &mut AcpSession,
+            events: &mut mpsc::Receiver<AgentEvent>,
+            prompt: &Prompt,
+        ) -> String {
+            session.prompt(prompt).await.unwrap();
+            let mut reply = String::new();
+            while let Some(event) = events.recv().await {
+                match event {
+                    AgentEvent::TextDelta { text } => reply.push_str(&text),
+                    AgentEvent::TurnEnd { ok, detail } => {
+                        assert!(ok, "{detail:?}: {reply}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            reply
+        }
+        let spawn = |profile| {
+            AcpSession::spawn(Config {
+                profile,
+                cwd: std::env::temp_dir(),
+                session_id: None,
+                model: None,
+                effort: None,
+                env: Vec::new(),
+                brief: None,
+            })
+        };
+
+        // agy hears it.
+        let (mut session, mut events) = spawn(Profile::Agy).await.unwrap();
+        assert!(session.accepts_audio(), "agy 1.5.27+ advertises audio");
+        let reply = turn(&mut session, &mut events, &ask(vec![note(&clip, mime)])).await;
+        eprintln!("agy heard: {reply}");
+        if let Some(word) = &says {
+            assert!(reply.contains(word.as_str()), "{reply}");
+        }
+
+        // Refused audio is sent again as the path, and the turn still answers.
+        let dir = std::env::temp_dir().join(format!("omatether-live-voice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.wav");
+        std::fs::write(&big, vec![0u8; 25_000_000]).unwrap();
+        let reply = turn(
+            &mut session,
+            &mut events,
+            &ask(vec![note(&big, "audio/wav")]),
+        )
+        .await;
+        eprintln!("agy after -32602: {reply}");
+        assert!(!session.accepts_audio(), "the session stops claiming audio");
+        session.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        // opencode does not advertise audio: the clip is only a path.
+        let (mut session, mut events) = spawn(Profile::Opencode).await.unwrap();
+        assert!(!session.accepts_audio());
+        let reply = turn(&mut session, &mut events, &ask(vec![note(&clip, mime)])).await;
+        eprintln!("opencode: {reply}");
+        session.shutdown().await.unwrap();
     }
 
     #[test]
@@ -2766,6 +3370,7 @@ with open(marker, "a") as f:
             replaying: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             thinking: AtomicBool::new(false),
+            audio: AtomicBool::new(false),
         });
         tokio::spawn(async move {
             while let Some(line) = out_rx.recv().await {
@@ -2873,6 +3478,7 @@ with open(marker, "a") as f:
             Waiting::Prompt {
                 silenced: true,
                 done: vec![done_tx],
+                retry: None,
             },
         );
         // Simulate a newer turn already in flight with an active tool and open
@@ -3017,6 +3623,7 @@ for line in sys.stdin:
             replaying: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             thinking: AtomicBool::new(false),
+            audio: AtomicBool::new(false),
         });
         tokio::spawn(async move {
             while let Some(line) = out_rx.recv().await {
@@ -3049,11 +3656,11 @@ for line in sys.stdin:
         };
 
         assert!(session.is_alive());
-        session.prompt("first").await.unwrap();
+        session.prompt(&"first".into()).await.unwrap();
         session.cancel().await.unwrap();
         // Immediately follow with the second prompt — must succeed without
         // racing the cancelled first prompt.
-        session.prompt("second").await.unwrap();
+        session.prompt(&"second".into()).await.unwrap();
 
         let mut texts = Vec::new();
         let mut ended_ok = None;

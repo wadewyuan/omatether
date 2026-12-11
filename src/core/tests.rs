@@ -749,6 +749,11 @@ struct StubAgent {
     /// Every prompt it was given, which is the only place the composed
     /// text of a turn can be read back.
     prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The names of the files each prompt carried, so a test can tell the
+    /// files reached the agent and not only their lines in the text.
+    prompt_files: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    /// What `accepts_audio` reports.
+    audio: bool,
     /// Refuse `prompt` the way a session with a turn in flight does.
     refuse_prompt: bool,
     /// Simulate an in-flight tool call during an unsolicited wakeup.
@@ -770,6 +775,8 @@ impl StubAgent {
             effort_refuses: None,
             told_effort: Arc::new(std::sync::Mutex::new(None)),
             prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            prompt_files: Arc::new(std::sync::Mutex::new(Vec::new())),
+            audio: false,
             refuse_prompt: false,
             active_tools: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -835,12 +842,19 @@ impl Agent for StubAgent {
     fn has_active_tools(&self) -> bool {
         self.active_tools.load(std::sync::atomic::Ordering::SeqCst)
     }
-    async fn prompt(&mut self, text: &str) -> Result<()> {
+    async fn prompt(&mut self, prompt: &Prompt) -> Result<()> {
         if self.refuse_prompt {
             anyhow::bail!("a turn is already running — cancel it first");
         }
-        self.prompts.lock().unwrap().push(text.to_string());
+        self.prompts.lock().unwrap().push(prompt.as_text());
+        self.prompt_files
+            .lock()
+            .unwrap()
+            .push(prompt.files.iter().map(|f| f.name.clone()).collect());
         Ok(())
+    }
+    fn accepts_audio(&self) -> bool {
+        self.audio
     }
     async fn set_model(&mut self, model: Option<&str>) -> Result<Option<String>> {
         *self.told.lock().unwrap() = Some(model.map(String::from));
@@ -2406,7 +2420,8 @@ fn a_file_reaches_the_agent_as_a_path_to_open() {
             "/state/in/telegram-5/1-2-shot.png",
         )],
     )
-    .expect("words and a file are a prompt");
+    .expect("words and a file are a prompt")
+    .as_text();
 
     assert!(prompt.starts_with("what is wrong here?\n"));
     assert!(prompt.contains("/state/in/telegram-5/1-2-shot.png"));
@@ -2420,15 +2435,19 @@ fn a_bare_photo_is_a_prompt_with_no_words() {
         "",
         &[saved("shot.png", "image/png", 1024, "/state/in/x/shot.png")],
     )
-    .expect("a photo on its own is worth a turn");
+    .expect("a photo on its own is worth a turn")
+    .as_text();
     assert!(prompt.starts_with("[attachment: shot.png"));
 }
 
 #[test]
 fn plain_text_is_left_exactly_as_it_was() {
     // The common path must not gain a trailing anything.
-    assert_eq!(compose("run the tests", &[]).unwrap(), "run the tests");
-    assert_eq!(compose("   ", &[]), None);
+    assert_eq!(
+        compose("run the tests", &[]).unwrap().as_text(),
+        "run the tests"
+    );
+    assert!(compose("   ", &[]).is_none());
 }
 
 #[test]
@@ -2439,7 +2458,8 @@ fn a_file_that_did_not_arrive_is_still_named_in_the_prompt() {
         "what is this?",
         &[lost("clip.mov", "it is 48.0 MB, over the limit")],
     )
-    .expect("the words alone are still a prompt");
+    .expect("the words alone are still a prompt")
+    .as_text();
     assert!(prompt.contains("clip.mov"));
     assert!(prompt.contains("48.0 MB"));
 }
@@ -2449,7 +2469,7 @@ fn a_message_that_was_only_a_file_that_failed_is_answered_not_asked() {
     // No words and nothing on disk: there is no turn to run, so the reason
     // goes back to the chat rather than to the agent.
     let files = [lost("clip.mov", "it is 48.0 MB, over the limit")];
-    assert_eq!(compose("", &files), None);
+    assert!(compose("", &files).is_none());
 
     let note = nothing_arrived(&files);
     assert!(note.contains("clip.mov"), "{note}");
@@ -4954,5 +4974,98 @@ async fn dead_session_is_dropped_when_turn_fails_so_chat_recovers() {
         "dead session handle must be removed after failed TurnEnd"
     );
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_voice_note_queued_behind_a_turn_reaches_the_agent_with_its_file() {
+    // The busy choice holds the prompt for later. Held as text, the file was
+    // only a line, and an agent that can hear would never have got the clip.
+    let dir = std::env::temp_dir().join(format!("om-busy-voice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let channel = CountingChannel::write_only();
+    let key = fake_key();
+    let mut core = core_with(channel.clone(), &dir);
+    running(&mut core, &key);
+
+    let note = saved("voice.ogg", "audio/ogg", 7101, "/state/in/x/voice.ogg");
+    core.on_inbound(said(&key, "", vec![note])).await.unwrap();
+    core.release(&key).await.unwrap();
+    settle().await;
+    core.on_inbound(said(&key, "1", vec![])).await.unwrap();
+    settle().await;
+    assert_eq!(core.queued[&key].len(), 1);
+
+    let agent = StubAgent::idle();
+    let files = agent.prompt_files.clone();
+    core.threads.insert(
+        key.clone(),
+        Thread {
+            session: Box::new(agent),
+            renderer: TurnRenderer::new(),
+            pending: None,
+            auto: true,
+            turn_running: true,
+            limited: false,
+        },
+    );
+    core.on_agent_event(
+        &key,
+        AgentEvent::TurnEnd {
+            ok: true,
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    settle().await;
+
+    assert_eq!(
+        files.lock().unwrap().as_slice(),
+        [vec!["voice.ogg".to_string()]]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn status_says_whether_a_live_session_takes_voice_notes() {
+    let dir = std::env::temp_dir().join(format!("om-status-voice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let channel = CountingChannel::write_only();
+    let key = fake_key();
+    let mut core = core_with(channel.clone(), &dir);
+
+    // No session yet: there has been no handshake to quote.
+    core.on_status(&key).await.unwrap();
+    settle().await;
+    assert!(!channel.messages().last().unwrap().contains("voice"));
+
+    for (audio, said) in [
+        (true, "takes voice notes as audio"),
+        (false, "saved as a file"),
+    ] {
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(StubAgent {
+                    audio,
+                    ..StubAgent::idle()
+                }),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: false,
+                limited: false,
+            },
+        );
+        core.on_status(&key).await.unwrap();
+        settle().await;
+        let reply = channel.messages().last().unwrap().clone();
+        let line = reply
+            .lines()
+            .find(|l| l.starts_with("voice    "))
+            .unwrap_or_default();
+        assert!(line.contains(said), "{reply}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

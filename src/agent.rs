@@ -18,7 +18,109 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
+use crate::channel::{Attachment, inbox};
 use crate::event::{AgentEvent, Decision};
+
+/// What one turn asks: the words, and the files that came with them.
+///
+/// The files travel with the words as far as the adapter, so an agent that
+/// can take a file's bytes (see [`Agent::accepts_audio`]) can be handed them,
+/// and every other agent gets [`Prompt::as_text`] — the words, then where each
+/// file is on disk. Anything that holds a prompt for later (the busy choice,
+/// the queue, a respawn) holds this, not the text, so the files are not lost
+/// on the way.
+#[derive(Debug, Clone, Default)]
+pub struct Prompt {
+    pub text: String,
+    pub files: Vec<Attachment>,
+}
+
+impl Prompt {
+    /// The prompt one message becomes, or `None` when there is nothing to
+    /// send at all — no words, and not one file that made it to disk.
+    pub fn new(text: String, files: Vec<Attachment>) -> Option<Self> {
+        let words = !text.trim().is_empty();
+        if !words && files.iter().all(|f| f.saved.is_err()) {
+            return None;
+        }
+        Some(Self { text, files })
+    }
+
+    /// The prompt as text: what they typed, then where their files are.
+    ///
+    /// A path rather than the bytes, because every agent here is a CLI with
+    /// filesystem tools and a path is the one thing all of them understand —
+    /// claude opens an image with `Read`, and codex, pi and the rest read
+    /// files. The bytes are the exception an agent has to advertise.
+    ///
+    /// Files that failed to arrive are named too, with the reason. The person
+    /// attached them; an answer that never mentions them reads as a reply to a
+    /// different message, which is the exact shape of the bug this replaced.
+    pub fn as_text(&self) -> String {
+        self.render(|_, file| attachment_line(file))
+    }
+
+    /// The text with each file's line chosen by `line`, given the file's
+    /// index in [`Prompt::files`]. Plain text with no files comes back exactly
+    /// as typed.
+    pub fn render(&self, mut line: impl FnMut(usize, &Attachment) -> String) -> String {
+        if self.files.is_empty() {
+            return self.text.clone();
+        }
+        let mut prompt = self.text.trim().to_string();
+        for (index, file) in self.files.iter().enumerate() {
+            if !prompt.is_empty() {
+                prompt.push('\n');
+            }
+            prompt.push_str(&line(index, file));
+        }
+        prompt
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            files: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for Prompt {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            files: Vec::new(),
+        }
+    }
+}
+
+impl From<&String> for Prompt {
+    fn from(text: &String) -> Self {
+        Self::from(text.as_str())
+    }
+}
+
+impl From<&Prompt> for Prompt {
+    fn from(prompt: &Prompt) -> Self {
+        prompt.clone()
+    }
+}
+
+/// `[attachment: name — path (mime, size)]`, or why it did not arrive.
+pub fn attachment_line(file: &Attachment) -> String {
+    match &file.saved {
+        Ok(path) => format!(
+            "[attachment: {} — {} ({}, {})]",
+            file.name,
+            path.display(),
+            file.mime,
+            inbox::human(file.size)
+        ),
+        Err(why) => format!("[attachment {} could not be received: {why}]", file.name),
+    }
+}
 
 #[async_trait]
 pub trait Agent: Send {
@@ -39,7 +141,18 @@ pub trait Agent: Send {
     /// Errors if a turn is already running. One turn at a time per session is
     /// deliberate: from a phone, rejecting a second message is more predictable
     /// than queuing it, and far simpler than interleaving.
-    async fn prompt(&mut self, text: &str) -> Result<()>;
+    async fn prompt(&mut self, prompt: &Prompt) -> Result<()>;
+
+    /// Whether this session takes an audio clip's bytes in the prompt, so a
+    /// voice note can be heard rather than handed over as a path.
+    ///
+    /// Read from the process's own handshake, never from its name: an older
+    /// CLI that does not advertise it stays on the path. It is a property of
+    /// the agent, not a promise about the model — a session can be switched to
+    /// a model that cannot hear, and that model then says so.
+    fn accepts_audio(&self) -> bool {
+        false
+    }
 
     /// Answer an outstanding [`AgentEvent::PermissionRequest`]. A no-op on
     /// agents that do not gate tools.

@@ -45,7 +45,8 @@ a terminal doesn't show up there, but the agent works on the same files.
 - **Run several tasks at once.** `/task` starts another one alongside the
   first, and `/tasks` lets you jump between them.
 - **Send and get files.** Send a photo or a file and the agent can use it.
-  Ask for a file back and it arrives in the chat.
+  Ask for a file back and it arrives in the chat. A voice note is heard by
+  an agent that can take audio (Antigravity), and saved as a file for the rest.
 - **Let your other AI agents use it.** An agent on another of your machines
   can hand work to this one (over MCP on your Tailscale network).
 

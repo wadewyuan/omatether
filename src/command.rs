@@ -182,7 +182,9 @@ slash commands.
 
 Send a photo, a screenshot or a file and it is saved where the agent \
 can open it; anything you type with it comes through as the prompt. \
-Received files are deleted after a week.
+Received files are deleted after a week. A voice note is heard when \
+/status says this agent takes voice notes; otherwise it is saved as a \
+file like any other.
 
 The agent can send a file back the same way, and so can you: ask it to \
 hand one over, or type /send <path>. Only files inside the thread's \

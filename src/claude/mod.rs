@@ -22,7 +22,7 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Prompt};
 use crate::claude::wire::PermissionKind;
 use crate::event::{AgentEvent, Decision};
 
@@ -545,7 +545,10 @@ impl Agent for ClaudeSession {
         self.alive.load(Ordering::SeqCst)
     }
 
-    async fn prompt(&mut self, text: &str) -> Result<()> {
+    async fn prompt(&mut self, prompt: &Prompt) -> Result<()> {
+        // Text only: the files are paths in it.
+        let text = prompt.as_text();
+        let text = text.as_str();
         if self.busy.swap(true, Ordering::SeqCst) {
             bail!("a turn is already running — cancel it first");
         }

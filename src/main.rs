@@ -1349,7 +1349,7 @@ async fn repl(
     println!();
 
     if let Some(prompt) = prompt.as_deref() {
-        session.prompt(prompt).await?;
+        session.prompt(&prompt.into()).await?;
         println!("> {prompt}");
     }
 
@@ -1698,7 +1698,7 @@ async fn handle_input(
         }
 
         command::Command::Prompt(text) => {
-            if let Err(e) = session.prompt(&text).await {
+            if let Err(e) = session.prompt(&text.into()).await {
                 println!("[rejected] {e}");
             }
         }

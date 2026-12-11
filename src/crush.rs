@@ -40,7 +40,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
-use crate::agent::{ActiveDefaults, Agent, ModelCatalog};
+use crate::agent::{ActiveDefaults, Agent, ModelCatalog, Prompt};
 use crate::event::AgentEvent;
 
 const EVENT_BUFFER: usize = 256;
@@ -138,7 +138,10 @@ impl Agent for CrushSession {
         self.busy.load(Ordering::SeqCst)
     }
 
-    async fn prompt(&mut self, text: &str) -> Result<()> {
+    async fn prompt(&mut self, prompt: &Prompt) -> Result<()> {
+        // Text only: the files are paths in it.
+        let text = prompt.as_text();
+        let text = text.as_str();
         if self.busy.swap(true, Ordering::SeqCst) {
             bail!("a turn is already running — cancel it first");
         }
@@ -762,7 +765,7 @@ mod tests {
             events: &mut mpsc::Receiver<AgentEvent>,
             text: &str,
         ) -> (String, Option<String>) {
-            session.prompt(text).await.unwrap();
+            session.prompt(&text.into()).await.unwrap();
             let (mut reply, mut ready) = (String::new(), None);
             loop {
                 match tokio::time::timeout(Duration::from_secs(180), events.recv()).await {
