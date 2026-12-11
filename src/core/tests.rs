@@ -1892,6 +1892,53 @@ async fn agent_switch_reports_probed_model_and_status_sees_it() {
 }
 
 #[tokio::test]
+async fn status_shows_a_windows_directory_without_the_verbatim_prefix() {
+    let dir = std::env::temp_dir().join(format!("sb-winpath-{}", std::process::id()));
+    let channel = CountingChannel::write_only();
+    let key = fake_key();
+    let mut core = core_with(channel.clone(), &dir);
+
+    let mut state = core.state(&key).unwrap();
+    state.cwd = r"\\?\C:\Users\Administrator".into();
+    state.model = Some("claude-opus-5".into());
+    state.effort = Some("high".into());
+    core.store.put(&state).unwrap();
+
+    core.on_status(&key).await.unwrap();
+    settle().await;
+
+    let sent = channel.sent.lock().unwrap().clone();
+    assert!(
+        sent[0].contains(r"dir      C:\Users\Administrator"),
+        "{}",
+        sent[0]
+    );
+    assert!(
+        !sent[0].contains(r"\\?\") && !sent[0].contains(r"\?\"),
+        "prefix leaked: {}",
+        sent[0]
+    );
+    // The stored directory is what the next process is started in.
+    assert_eq!(core.state(&key).unwrap().cwd, r"\\?\C:\Users\Administrator");
+
+    core.on_cd(&key, r"\\?\D:\missing").await.unwrap();
+    settle().await;
+    let sent = channel.sent.lock().unwrap().clone();
+    assert!(
+        sent.last()
+            .unwrap()
+            .contains(r"Not a directory: D:\missing"),
+        "{}",
+        sent.last().unwrap()
+    );
+    assert_eq!(
+        core.state(&key).unwrap().cwd,
+        r"\\?\C:\Users\Administrator",
+        "a refused /cd must not rewrite the directory"
+    );
+}
+
+#[tokio::test]
 async fn status_probes_model_when_unset() {
     let dir = std::env::temp_dir().join(format!("sb-status-probe-{}", std::process::id()));
     let channel = CountingChannel::write_only();

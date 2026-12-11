@@ -667,16 +667,21 @@ fn short_id(id: &str) -> &str {
 }
 
 pub fn tilde(path: &Path) -> String {
-    if let Some(home) = crate::platform::home_dir()
-        && let Ok(rest) = path.strip_prefix(&home)
-    {
-        return if rest.as_os_str().is_empty() {
-            "~".into()
-        } else {
-            format!("~/{}", rest.display())
-        };
+    // Compare the forms a person sees. A verbatim `\\?\C:\Users\…` does not
+    // share a prefix with the home directory `C:\Users\…`.
+    let shown = crate::platform::display_path(path);
+    let path = Path::new(&shown);
+    if let Some(home) = crate::platform::home_dir() {
+        let home = crate::platform::display_path(&home);
+        if let Ok(rest) = path.strip_prefix(Path::new(&home)) {
+            return if rest.as_os_str().is_empty() {
+                "~".into()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
     }
-    path.display().to_string()
+    shown
 }
 
 pub fn ago(then: SystemTime, now: SystemTime) -> String {
@@ -990,6 +995,17 @@ mod tests {
         assert_eq!(scan(&sources, Some("claude"), &held, 8).len(), 1);
         assert!(scan(&sources, Some("codex"), &held, 8).is_empty());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tilde_hides_a_windows_verbatim_prefix() {
+        assert_eq!(tilde(Path::new(r"\\?\D:\work\repo")), r"D:\work\repo");
+        assert_eq!(tilde(Path::new(r"\?\D:\work\repo")), r"D:\work\repo");
+        // A Unix path that is not under $HOME is printed as given.
+        let outside = Path::new("/omatether-not-a-home");
+        if crate::platform::home_dir().is_none_or(|home| !outside.starts_with(home)) {
+            assert_eq!(tilde(outside), "/omatether-not-a-home");
+        }
     }
 
     fn found(id: &str) -> Found {

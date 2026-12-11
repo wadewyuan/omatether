@@ -522,5 +522,5 @@ omatether entry from any agent you gave an MCP key (the keys die with
 
 [internals.md](internals.md) covers how it's built: architecture,
 how Claude Code's tools are gated, decisions taken, and what is verified.
-[CLAUDE.md](../CLAUDE.md) has the per-agent and per-channel details learned the
-hard way.
+[CLAUDE.md](../CLAUDE.md) has the cross-cutting rules. Per-agent and per-channel
+details are in the module docs at the top of each adapter.
