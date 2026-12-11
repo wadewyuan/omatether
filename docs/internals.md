@@ -137,6 +137,7 @@ Deliberately the simplest option in each case; revisit when something hurts.
 | Restart with a turn in flight | Kill the child, resume the conversation | The turn is lost; the conversation is not. |
 | Long output | Paged into further messages | Never cut, never a file to read over ssh from a phone. |
 | Files sent in chat | A path in the prompt | Every agent here has filesystem tools; one representation serves them all. |
+| Voice notes | Audio bytes only to an agent whose handshake advertises audio (`Agent::accepts_audio`); a path everywhere else | Of the agents here only agy can hear. The files ride with the prompt (`agent::Prompt`) so the busy queue and a respawn keep them; a refusal (`-32602`) is sent again as the path. No transcriber, no converter. |
 | Whether tools ask at all | No, by default (`/auto off` per thread) | A gate on every `Bash` from a phone becomes a tap-Allow reflex. |
 | Which tools ask, with the gate on | `Bash`/`Write`/`Edit`/`NotebookEdit` | A prompt per file read trains you to tap Allow without reading it. |
 | `/cd` on a live thread | Starts a fresh session | `cwd` is fixed when the agent process starts. |

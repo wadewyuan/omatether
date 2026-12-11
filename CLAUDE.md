@@ -102,6 +102,11 @@ These are the mistakes that look like a working session.
   turn ends at the `session/prompt` reply; silence that reply on cancel.
   Grok's brief is `_meta.rules` on `session/new` only. agy's is
   `_meta.antigravity.systemPrompt.append`.
+- ACP audio: send an `audio` block only when `initialize` advertised
+  `promptCapabilities.audio`. opencode drops the block and copilot takes it
+  unheard. agy drops `audio/x-caf` without an error, so only
+  `inline_audio_mime`'s list is inlined. A model that cannot hear ends the
+  turn normally; only `-32602` is retried as text.
 - Telegram: scrub the token out of errors before they are logged. Render with
   HTML, not Markdown. A button's `callback_data` names that question's token.
 - Photon: HTTP 200 with `succeed: false` is a failure. The allowlist runs

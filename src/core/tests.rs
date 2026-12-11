@@ -589,6 +589,7 @@ struct CountingChannel {
     can_send_files: bool,
     offers_choices: bool,
     routes_replies: bool,
+    audience: Audience,
 }
 
 impl CountingChannel {
@@ -604,6 +605,7 @@ impl CountingChannel {
             can_send_files: true,
             offers_choices: false,
             routes_replies: false,
+            audience: Audience::Person,
         })
     }
 
@@ -619,6 +621,7 @@ impl CountingChannel {
             can_send_files: true,
             offers_choices: true,
             routes_replies: false,
+            audience: Audience::Person,
         })
     }
 
@@ -634,6 +637,7 @@ impl CountingChannel {
             can_send_files: false,
             offers_choices: false,
             routes_replies: false,
+            audience: Audience::Person,
         })
     }
 
@@ -650,6 +654,23 @@ impl CountingChannel {
             can_send_files: false,
             offers_choices: false,
             routes_replies: true,
+            audience: Audience::Person,
+        })
+    }
+
+    /// MCP's shape: another AI agent calling in, not a person on a phone.
+    fn for_agent() -> Arc<Self> {
+        Arc::new(Self {
+            sent: std::sync::Mutex::new(Vec::new()),
+            messages: std::sync::Mutex::new(Vec::new()),
+            typing: std::sync::Mutex::new(Vec::new()),
+            files: std::sync::Mutex::new(Vec::new()),
+            choices: std::sync::Mutex::new(Vec::new()),
+            can_edit: false,
+            can_send_files: false,
+            offers_choices: false,
+            routes_replies: false,
+            audience: Audience::Agent,
         })
     }
 
@@ -683,6 +704,9 @@ impl Channel for CountingChannel {
     }
     fn routes_replies(&self) -> bool {
         self.routes_replies
+    }
+    fn audience(&self) -> Audience {
+        self.audience
     }
     async fn offer(
         &self,
@@ -733,6 +757,7 @@ impl Channel for CountingChannel {
 
 /// An agent that runs no process. Enough for the core to have a session.
 struct StubAgent {
+    agent_name: &'static str,
     busy: bool,
     /// What `set_model` resolves the name to, when it resolves one.
     resolves: Option<String>,
@@ -749,6 +774,11 @@ struct StubAgent {
     /// Every prompt it was given, which is the only place the composed
     /// text of a turn can be read back.
     prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The names of the files each prompt carried, so a test can tell the
+    /// files reached the agent and not only their lines in the text.
+    prompt_files: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    /// What `accepts_audio` reports.
+    audio: bool,
     /// Refuse `prompt` the way a session with a turn in flight does.
     refuse_prompt: bool,
     /// Simulate an in-flight tool call during an unsolicited wakeup.
@@ -760,6 +790,7 @@ struct StubAgent {
 impl StubAgent {
     fn idle() -> Self {
         Self {
+            agent_name: "stub",
             busy: false,
             resolves: None,
             refuses: None,
@@ -770,6 +801,8 @@ impl StubAgent {
             effort_refuses: None,
             told_effort: Arc::new(std::sync::Mutex::new(None)),
             prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            prompt_files: Arc::new(std::sync::Mutex::new(Vec::new())),
+            audio: false,
             refuse_prompt: false,
             active_tools: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -821,7 +854,7 @@ impl StubAgent {
 #[async_trait::async_trait]
 impl Agent for StubAgent {
     fn name(&self) -> &'static str {
-        "stub"
+        self.agent_name
     }
     fn gates_tools(&self) -> bool {
         true
@@ -835,12 +868,19 @@ impl Agent for StubAgent {
     fn has_active_tools(&self) -> bool {
         self.active_tools.load(std::sync::atomic::Ordering::SeqCst)
     }
-    async fn prompt(&mut self, text: &str) -> Result<()> {
+    async fn prompt(&mut self, prompt: &Prompt) -> Result<()> {
         if self.refuse_prompt {
             anyhow::bail!("a turn is already running — cancel it first");
         }
-        self.prompts.lock().unwrap().push(text.to_string());
+        self.prompts.lock().unwrap().push(prompt.as_text());
+        self.prompt_files
+            .lock()
+            .unwrap()
+            .push(prompt.files.iter().map(|f| f.name.clone()).collect());
         Ok(())
+    }
+    fn accepts_audio(&self) -> bool {
+        self.audio
     }
     async fn set_model(&mut self, model: Option<&str>) -> Result<Option<String>> {
         *self.told.lock().unwrap() = Some(model.map(String::from));
@@ -2406,7 +2446,8 @@ fn a_file_reaches_the_agent_as_a_path_to_open() {
             "/state/in/telegram-5/1-2-shot.png",
         )],
     )
-    .expect("words and a file are a prompt");
+    .expect("words and a file are a prompt")
+    .as_text();
 
     assert!(prompt.starts_with("what is wrong here?\n"));
     assert!(prompt.contains("/state/in/telegram-5/1-2-shot.png"));
@@ -2420,15 +2461,19 @@ fn a_bare_photo_is_a_prompt_with_no_words() {
         "",
         &[saved("shot.png", "image/png", 1024, "/state/in/x/shot.png")],
     )
-    .expect("a photo on its own is worth a turn");
+    .expect("a photo on its own is worth a turn")
+    .as_text();
     assert!(prompt.starts_with("[attachment: shot.png"));
 }
 
 #[test]
 fn plain_text_is_left_exactly_as_it_was() {
     // The common path must not gain a trailing anything.
-    assert_eq!(compose("run the tests", &[]).unwrap(), "run the tests");
-    assert_eq!(compose("   ", &[]), None);
+    assert_eq!(
+        compose("run the tests", &[]).unwrap().as_text(),
+        "run the tests"
+    );
+    assert!(compose("   ", &[]).is_none());
 }
 
 #[test]
@@ -2439,7 +2484,8 @@ fn a_file_that_did_not_arrive_is_still_named_in_the_prompt() {
         "what is this?",
         &[lost("clip.mov", "it is 48.0 MB, over the limit")],
     )
-    .expect("the words alone are still a prompt");
+    .expect("the words alone are still a prompt")
+    .as_text();
     assert!(prompt.contains("clip.mov"));
     assert!(prompt.contains("48.0 MB"));
 }
@@ -2449,7 +2495,7 @@ fn a_message_that_was_only_a_file_that_failed_is_answered_not_asked() {
     // No words and nothing on disk: there is no turn to run, so the reason
     // goes back to the chat rather than to the agent.
     let files = [lost("clip.mov", "it is 48.0 MB, over the limit")];
-    assert_eq!(compose("", &files), None);
+    assert!(compose("", &files).is_none());
 
     let note = nothing_arrived(&files);
     assert!(note.contains("clip.mov"), "{note}");
@@ -4955,4 +5001,247 @@ async fn dead_session_is_dropped_when_turn_fails_so_chat_recovers() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_voice_note_queued_behind_a_turn_reaches_the_agent_with_its_file() {
+    // The busy choice holds the prompt for later. Held as text, the file was
+    // only a line, and an agent that can hear would never have got the clip.
+    let dir = std::env::temp_dir().join(format!("om-busy-voice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let channel = CountingChannel::write_only();
+    let key = fake_key();
+    let mut core = core_with(channel.clone(), &dir);
+    running(&mut core, &key);
+
+    let note = saved("voice.ogg", "audio/ogg", 7101, "/state/in/x/voice.ogg");
+    core.on_inbound(said(&key, "", vec![note])).await.unwrap();
+    core.release(&key).await.unwrap();
+    settle().await;
+    core.on_inbound(said(&key, "1", vec![])).await.unwrap();
+    settle().await;
+    assert_eq!(core.queued[&key].len(), 1);
+
+    let agent = StubAgent::idle();
+    let files = agent.prompt_files.clone();
+    core.threads.insert(
+        key.clone(),
+        Thread {
+            session: Box::new(agent),
+            renderer: TurnRenderer::new(),
+            pending: None,
+            auto: true,
+            turn_running: true,
+            limited: false,
+        },
+    );
+    core.on_agent_event(
+        &key,
+        AgentEvent::TurnEnd {
+            ok: true,
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    settle().await;
+
+    assert_eq!(
+        files.lock().unwrap().as_slice(),
+        [vec!["voice.ogg".to_string()]]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn status_says_whether_a_live_session_takes_voice_notes() {
+    let dir = std::env::temp_dir().join(format!("om-status-voice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let channel = CountingChannel::write_only();
+    let key = fake_key();
+    let mut core = core_with(channel.clone(), &dir);
+
+    // No session yet: there has been no handshake to quote.
+    core.on_status(&key).await.unwrap();
+    settle().await;
+    assert!(!channel.messages().last().unwrap().contains("voice"));
+
+    for (audio, said) in [
+        (true, "takes voice notes as audio"),
+        (false, "saved as a file"),
+    ] {
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(StubAgent {
+                    audio,
+                    ..StubAgent::idle()
+                }),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: false,
+                limited: false,
+            },
+        );
+        core.on_status(&key).await.unwrap();
+        settle().await;
+        let reply = channel.messages().last().unwrap().clone();
+        let line = reply
+            .lines()
+            .find(|l| l.starts_with("voice    "))
+            .unwrap_or_default();
+        assert!(line.contains(said), "{reply}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn audio_capable_agent_announces_voice_input_once_per_chat_and_agent() {
+    let dir = std::env::temp_dir().join(format!("om-audio-announce-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("state.db");
+    let open_core = |channel: Arc<CountingChannel>| {
+        let mut core = Core::new(
+            Store::open(&db).unwrap(),
+            vec![channel],
+            std::env::temp_dir(),
+            "claude".into(),
+            dir.clone(),
+            dir.join("state"),
+        );
+        core.model_probe = ModelProbe::Disabled;
+        core
+    };
+    let channel = CountingChannel::editing();
+    let key = fake_key();
+    let mut core = open_core(channel.clone());
+
+    let insert = |core: &mut Core, key: &ThreadKey, agent_name: &'static str, audio: bool| {
+        core.threads.insert(
+            key.clone(),
+            Thread {
+                session: Box::new(StubAgent {
+                    agent_name,
+                    audio,
+                    ..StubAgent::idle()
+                }),
+                renderer: TurnRenderer::new(),
+                pending: None,
+                auto: true,
+                turn_running: false,
+                limited: false,
+            },
+        );
+    };
+
+    // First handshake with an audio-capable agent announces once.
+    insert(&mut core, &key, "agy", true);
+    core.on_prompt(&key, "hi").await.unwrap();
+    settle().await;
+    assert_eq!(channel.messages().len(), 1);
+    assert!(
+        channel.messages()[0].contains("agy supports audio"),
+        "{:?}",
+        channel.messages()
+    );
+    assert!(
+        channel.messages()[0].contains("voice or audio input"),
+        "{:?}",
+        channel.messages()
+    );
+
+    // A second turn and a subtask in the same chat do not repeat it.
+    core.on_prompt(&key, "again").await.unwrap();
+    let subtask = key.with_task(Some("t1".into()));
+    insert(&mut core, &subtask, "agy", true);
+    core.on_prompt(&subtask, "side work").await.unwrap();
+    settle().await;
+    assert_eq!(channel.messages().len(), 1);
+
+    // Reopening Core against the same database (a restart) does not repeat it.
+    drop(core);
+    let mut restarted = open_core(channel.clone());
+    insert(&mut restarted, &key, "agy", true);
+    restarted.on_prompt(&key, "after restart").await.unwrap();
+    settle().await;
+    assert_eq!(channel.messages().len(), 1);
+
+    // A different audio-capable agent in the same chat gets its own hint once.
+    insert(&mut restarted, &key, "other", true);
+    restarted.on_prompt(&key, "switched").await.unwrap();
+    settle().await;
+    assert_eq!(channel.messages().len(), 2);
+    assert!(channel.messages()[1].contains("other supports audio"));
+
+    // A different chat gets the hint once for agy.
+    let other_chat = ThreadKey {
+        channel: "fake",
+        chat_id: "99".into(),
+        topic_id: None,
+        task_id: None,
+    };
+    insert(&mut restarted, &other_chat, "agy", true);
+    restarted.on_prompt(&other_chat, "hello").await.unwrap();
+    settle().await;
+    assert_eq!(channel.messages().len(), 3);
+    assert!(channel.messages()[2].contains("agy supports audio"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn non_audio_agent_and_agent_channel_skip_voice_hint() {
+    let dir = std::env::temp_dir().join(format!("om-audio-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Non-audio agent on a person channel: no hint.
+    let person = CountingChannel::editing();
+    let key = fake_key();
+    let mut core = core_with(person.clone(), &dir);
+    core.threads.insert(
+        key.clone(),
+        Thread {
+            session: Box::new(StubAgent {
+                agent_name: "claude",
+                audio: false,
+                ..StubAgent::idle()
+            }),
+            renderer: TurnRenderer::new(),
+            pending: None,
+            auto: true,
+            turn_running: false,
+            limited: false,
+        },
+    );
+    core.on_prompt(&key, "hi").await.unwrap();
+    settle().await;
+    assert!(person.messages().is_empty(), "{:?}", person.messages());
+
+    // Audio-capable agent on an MCP (Audience::Agent) channel: no hint.
+    let mcp_dir = std::env::temp_dir().join(format!("om-audio-skip-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mcp_dir);
+    let agent_ch = CountingChannel::for_agent();
+    let mut mcp_core = core_with(agent_ch.clone(), &mcp_dir);
+    mcp_core.threads.insert(
+        key.clone(),
+        Thread {
+            session: Box::new(StubAgent {
+                agent_name: "agy",
+                audio: true,
+                ..StubAgent::idle()
+            }),
+            renderer: TurnRenderer::new(),
+            pending: None,
+            auto: true,
+            turn_running: false,
+            limited: false,
+        },
+    );
+    mcp_core.on_prompt(&key, "hi").await.unwrap();
+    settle().await;
+    assert!(agent_ch.messages().is_empty(), "{:?}", agent_ch.messages());
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&mcp_dir).ok();
 }

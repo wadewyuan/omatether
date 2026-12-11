@@ -352,7 +352,7 @@ impl Core {
             .entry(key.clone())
             .or_default()
             .push_back(QueuedPrompt {
-                prompt,
+                prompt: prompt.into(),
                 record,
                 schedule: Some(id),
             });

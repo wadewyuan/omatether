@@ -189,6 +189,13 @@ so `/review` works.
 the agent as a file path, with your caption as the prompt. The limit is 20 MB.
 Files are private to you and deleted after a week.
 
+**Voice notes** are heard when the agent can take audio: today that is
+Antigravity (`agy`), on a model that can hear, and `/status` says so once
+a session is running. Telegram voice notes and ogg, mp3, wav, m4a, aac,
+flac or aiff files go in as audio. Every other agent gets the file's path,
+like any file. WeChat sends its own transcript instead of the recording.
+An iMessage voice note in Apple's CAF format is always a path.
+
 **Files come back too.** Ask the agent for one, or type `/send <path>`. Only
 files in the thread's working directory, omatether's own inbox, or the temp
 directory are sent, up to 50 MB, and nothing hidden, so `~/.ssh` and `.env`

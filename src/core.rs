@@ -14,10 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::{self, Agent};
-use crate::channel::{
-    Attachment, Audience, Channel, Inbound, InboundKind, TaskPick, ThreadKey, inbox,
-};
+use crate::agent::{self, Agent, Prompt};
+use crate::channel::{Attachment, Audience, Channel, Inbound, InboundKind, TaskPick, ThreadKey};
 use crate::command::{self, Command, EffortRequest, ModelRequest};
 use crate::control::{self, Op, Reply};
 use crate::event::{AgentEvent, Decision};
@@ -162,7 +160,7 @@ struct Held {
 struct PendingBusy {
     task: ThreadKey,
     token: String,
-    prompt: String,
+    prompt: Prompt,
     title: String,
     message_ids: Vec<String>,
 }
@@ -198,7 +196,7 @@ impl BusyChoice {
 }
 
 struct QueuedPrompt {
-    prompt: String,
+    prompt: Prompt,
     record: String,
     /// The scheduled job this is, if it is one. Its row is `queued` until
     /// the prompt actually starts, so a restart in between does not lose it.
@@ -371,6 +369,10 @@ pub struct Core {
     /// tick compares it with the wall clock — one integer comparison, no
     /// SQLite — and `None` skips even that.
     next_schedule_at: Option<i64>,
+    /// `(chat, agent)` pairs already told that the agent takes voice/audio
+    /// input (or already found in `store::audio_hints`), so turns after the
+    /// first do not touch SQLite.
+    audio_announced: HashSet<(String, String)>,
 }
 
 impl Core {
@@ -435,6 +437,7 @@ impl Core {
             resume_tx,
             resume_rx,
             next_schedule_at,
+            audio_announced: HashSet::new(),
         }
     }
 
@@ -905,7 +908,7 @@ impl Core {
         let title = task_title_from(&text, &held.files);
         let released = match compose(&text, &held.files) {
             Some(prompt) => {
-                self.on_prompt_with_meta(key, &prompt, title, held.message_ids)
+                self.on_prompt_with_meta(key, prompt, title, held.message_ids)
                     .await
             }
             // Nothing to send: no words, and not one file arrived. Say why
@@ -945,18 +948,19 @@ impl Core {
     }
 
     async fn on_prompt(&mut self, key: &ThreadKey, text: &str) -> Result<()> {
-        self.on_prompt_with_meta(key, text, task_title_from(text, &[]), Vec::new())
+        self.on_prompt_with_meta(key, text.into(), task_title_from(text, &[]), Vec::new())
             .await
     }
 
     async fn on_prompt_with_meta(
         &mut self,
         key: &ThreadKey,
-        text: &str,
+        prompt: Prompt,
         title: String,
         message_ids: Vec<String>,
     ) -> Result<()> {
-        self.start_turn_inner(key, text, text, Some((title, message_ids)))
+        let record = prompt.as_text();
+        self.start_turn_inner(key, &prompt, &record, Some((title, message_ids)))
             .await
             .map(|_| ())
     }
@@ -964,18 +968,25 @@ impl Core {
     /// Hand the agent a prompt. `record` is what the journal says was asked,
     /// which for a handoff is the person's words rather than the whole
     /// preamble. `Ok(false)` is a turn refused as busy, already said.
-    async fn start_turn(&mut self, key: &ThreadKey, text: &str, record: &str) -> Result<bool> {
-        self.start_turn_inner(key, text, record, None).await
+    async fn start_turn(
+        &mut self,
+        key: &ThreadKey,
+        prompt: impl Into<Prompt>,
+        record: &str,
+    ) -> Result<bool> {
+        self.start_turn_inner(key, &prompt.into(), record, None)
+            .await
     }
 
     async fn start_turn_inner(
         &mut self,
         key: &ThreadKey,
-        text: &str,
+        prompt: &Prompt,
         record: &str,
         busy_meta: Option<(String, Vec<String>)>,
     ) -> Result<bool> {
         self.ensure_thread(key).await?;
+        self.maybe_announce_audio(key)?;
         // One turn at a time, per task. When busy, hold the message briefly so
         // the user can choose to queue it for this task or run it immediately
         // as a new subtask — without having to retype it.
@@ -984,7 +995,7 @@ impl Core {
             .get_mut(key)
             .expect("just ensured")
             .session
-            .prompt(text)
+            .prompt(prompt)
             .await;
         if accepted.is_err()
             && self
@@ -999,12 +1010,13 @@ impl Core {
                 let _ = dead.session.shutdown().await;
             }
             self.ensure_thread(key).await?;
+            self.maybe_announce_audio(key)?;
             accepted = self
                 .threads
                 .get_mut(key)
                 .expect("just ensured")
                 .session
-                .prompt(text)
+                .prompt(prompt)
                 .await;
         }
         if let Err(e) = accepted {
@@ -1017,7 +1029,7 @@ impl Core {
                     PendingBusy {
                         task: key.clone(),
                         token: token.clone(),
-                        prompt: text.to_string(),
+                        prompt: prompt.clone(),
                         title,
                         message_ids,
                     },
@@ -1315,13 +1327,14 @@ impl Core {
             }
         }
 
-        let (running, awaiting, live_agent) = match self.threads.get(key) {
+        let (running, awaiting, live_agent, hears) = match self.threads.get(key) {
             Some(thread) => (
                 thread.session.is_busy(),
                 thread.pending.as_ref().map(|p| p.tool.clone()),
                 Some(thread.session.name()),
+                Some(thread.session.accepts_audio()),
             ),
-            None => (false, None, None),
+            None => (false, None, None, None),
         };
 
         let mut note = format!(
@@ -1333,6 +1346,11 @@ impl Core {
             if running { "turn running" } else { "idle" },
             approvals(&state.agent, state.auto)
         );
+        // Only once a session is live: it is the process's handshake that
+        // says so, and it depends on the installed CLI's version.
+        if let Some(hears) = hears {
+            note.push_str(&format!("\nvoice    {}", voice_label(hears)));
+        }
         if let Some(tool) = awaiting {
             note.push_str(&format!("\nwaiting  decision on {tool}"));
         }
@@ -1613,6 +1631,7 @@ impl Core {
             resume_tx: _,
             resume_rx: _,
             next_schedule_at: _,
+            audio_announced: _,
         } = self;
         outboxes.remove(target);
         threads.remove(target);
@@ -2323,10 +2342,11 @@ impl Core {
             .is_some_and(|q| !q.is_empty());
 
         if !still_busy && !has_queue {
+            let record = pending.prompt.as_text();
             self.start_turn_inner(
                 &pending.task,
                 &pending.prompt,
-                &pending.prompt,
+                &record,
                 Some((pending.title, pending.message_ids)),
             )
             .await?;
@@ -2335,8 +2355,8 @@ impl Core {
 
         let queue = self.queued.entry(pending.task.clone()).or_default();
         queue.push_back(QueuedPrompt {
-            prompt: pending.prompt.clone(),
-            record: pending.prompt,
+            record: pending.prompt.as_text(),
+            prompt: pending.prompt,
             schedule: None,
         });
         let pos = queue.len();
@@ -2379,7 +2399,7 @@ impl Core {
         }
 
         if let Err(e) = self
-            .start_turn(&pending.task, &pending.prompt, &pending.prompt)
+            .start_turn(&pending.task, &pending.prompt, &pending.prompt.as_text())
             .await
         {
             self.say(&pending.task, &format!("Could not send now: {e:#}"))?;
@@ -2412,7 +2432,7 @@ impl Core {
         }
         self.say(&key, "Started as a new subtask.")?;
         if let Err(e) = self
-            .start_turn(&key, &pending.prompt, &pending.prompt)
+            .start_turn(&key, &pending.prompt, &pending.prompt.as_text())
             .await
         {
             self.say(&key, &format!("Could not start: {e:#}"))?;
@@ -3501,6 +3521,41 @@ impl Core {
         );
         Ok(())
     }
+
+    /// The first time a human chat completes a handshake with an agent that
+    /// accepts audio, send a short hint so the person knows voice input works.
+    ///
+    /// Persisted per `(chat, agent)` so subtasks, `/new`, respawns and
+    /// restarts do not repeat it, while a fresh chat or another audio-capable
+    /// agent still gets the hint once.
+    fn maybe_announce_audio(&mut self, key: &ThreadKey) -> Result<()> {
+        let Some(agent) = self
+            .threads
+            .get(key)
+            .filter(|t| t.session.accepts_audio())
+            .map(|t| t.session.name())
+        else {
+            return Ok(());
+        };
+        if !self
+            .channel(key)
+            .is_some_and(|channel| channel.audience() == Audience::Person)
+        {
+            return Ok(());
+        }
+        let chat = key.platform().to_string();
+        let entry = (chat.clone(), agent.to_string());
+        if self.audio_announced.contains(&entry) {
+            return Ok(());
+        }
+        let first = self.store.mark_audio_announced(&chat, agent)?;
+        self.audio_announced.insert(entry);
+        if first {
+            let note = format!("{agent} supports audio — you can try voice or audio input here.");
+            self.say(key, &note)?;
+        }
+        Ok(())
+    }
 }
 
 /// What an agent is told about where its replies are read.
@@ -3612,44 +3667,23 @@ fn key_from_stored(platform: &ThreadKey, stored: &str) -> ThreadKey {
     }
 }
 
-/// The prompt one message becomes: what they typed, then where their files are.
-///
-/// A path rather than the bytes, because every agent here is a CLI with
-/// filesystem tools and a path is the one thing all of them understand — claude
-/// opens an image with `Read`, and codex, pi and the rest read files. It is
-/// also why nothing about this is per-agent.
-///
-/// Files that failed to arrive are named too, with the reason. The person
-/// attached them; an answer that never mentions them reads as a reply to a
-/// different message, which is the exact shape of the bug this replaced.
+/// The prompt one message becomes: what they typed, and their files. See
+/// [`Prompt::as_text`] for how it reads to an agent that takes only text.
 ///
 /// `None` means there is nothing to send at all — no words, and nothing that
 /// made it to disk.
-fn compose(text: &str, files: &[Attachment]) -> Option<String> {
-    if files.is_empty() {
-        return (!text.trim().is_empty()).then(|| text.to_string());
-    }
-    if text.trim().is_empty() && files.iter().all(|f| f.saved.is_err()) {
-        return None;
-    }
+fn compose(text: &str, files: &[Attachment]) -> Option<Prompt> {
+    Prompt::new(text.to_string(), files.to_vec())
+}
 
-    let mut prompt = text.trim().to_string();
-    for file in files {
-        if !prompt.is_empty() {
-            prompt.push('\n');
-        }
-        prompt.push_str(&match &file.saved {
-            Ok(path) => format!(
-                "[attachment: {} — {} ({}, {})]",
-                file.name,
-                path.display(),
-                file.mime,
-                inbox::human(file.size)
-            ),
-            Err(why) => format!("[attachment {} could not be received: {why}]", file.name),
-        });
+/// The `/status` line on voice notes. Worded as the agent, not the model: a
+/// session can be switched to a model that cannot hear, and it then says so.
+fn voice_label(hears: bool) -> &'static str {
+    if hears {
+        "this agent takes voice notes as audio; whether they are heard depends on the model"
+    } else {
+        "saved as a file; this agent gets the path"
     }
-    Some(prompt)
 }
 
 /// What to say when someone sent only files and not one of them arrived.
