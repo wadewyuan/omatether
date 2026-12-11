@@ -369,6 +369,10 @@ pub struct Core {
     /// tick compares it with the wall clock — one integer comparison, no
     /// SQLite — and `None` skips even that.
     next_schedule_at: Option<i64>,
+    /// `(chat, agent)` pairs already told that the agent takes voice/audio
+    /// input (or already found in `store::audio_hints`), so turns after the
+    /// first do not touch SQLite.
+    audio_announced: HashSet<(String, String)>,
 }
 
 impl Core {
@@ -433,6 +437,7 @@ impl Core {
             resume_tx,
             resume_rx,
             next_schedule_at,
+            audio_announced: HashSet::new(),
         }
     }
 
@@ -981,6 +986,7 @@ impl Core {
         busy_meta: Option<(String, Vec<String>)>,
     ) -> Result<bool> {
         self.ensure_thread(key).await?;
+        self.maybe_announce_audio(key)?;
         // One turn at a time, per task. When busy, hold the message briefly so
         // the user can choose to queue it for this task or run it immediately
         // as a new subtask — without having to retype it.
@@ -1004,6 +1010,7 @@ impl Core {
                 let _ = dead.session.shutdown().await;
             }
             self.ensure_thread(key).await?;
+            self.maybe_announce_audio(key)?;
             accepted = self
                 .threads
                 .get_mut(key)
@@ -1624,6 +1631,7 @@ impl Core {
             resume_tx: _,
             resume_rx: _,
             next_schedule_at: _,
+            audio_announced: _,
         } = self;
         outboxes.remove(target);
         threads.remove(target);
@@ -3511,6 +3519,41 @@ impl Core {
                 limited: false,
             },
         );
+        Ok(())
+    }
+
+    /// The first time a human chat completes a handshake with an agent that
+    /// accepts audio, send a short hint so the person knows voice input works.
+    ///
+    /// Persisted per `(chat, agent)` so subtasks, `/new`, respawns and
+    /// restarts do not repeat it, while a fresh chat or another audio-capable
+    /// agent still gets the hint once.
+    fn maybe_announce_audio(&mut self, key: &ThreadKey) -> Result<()> {
+        let Some(agent) = self
+            .threads
+            .get(key)
+            .filter(|t| t.session.accepts_audio())
+            .map(|t| t.session.name())
+        else {
+            return Ok(());
+        };
+        if !self
+            .channel(key)
+            .is_some_and(|channel| channel.audience() == Audience::Person)
+        {
+            return Ok(());
+        }
+        let chat = key.platform().to_string();
+        let entry = (chat.clone(), agent.to_string());
+        if self.audio_announced.contains(&entry) {
+            return Ok(());
+        }
+        let first = self.store.mark_audio_announced(&chat, agent)?;
+        self.audio_announced.insert(entry);
+        if first {
+            let note = format!("{agent} supports audio — you can try voice or audio input here.");
+            self.say(key, &note)?;
+        }
         Ok(())
     }
 }

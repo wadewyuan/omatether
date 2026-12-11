@@ -711,6 +711,18 @@ impl Store {
         }
         Ok(count)
     }
+
+    /// Record that `chat` has been told `agent` takes voice/audio input.
+    ///
+    /// Returns `true` only the first time for this `(chat, agent)` pair, so
+    /// subtasks, `/new`, respawns and restarts do not repeat the hint.
+    pub fn mark_audio_announced(&self, chat: &str, agent: &str) -> Result<bool> {
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO audio_hints (chat, agent) VALUES (?1, ?2)",
+            rusqlite::params![chat, agent],
+        )?;
+        Ok(inserted > 0)
+    }
 }
 
 fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledJob> {
@@ -834,7 +846,12 @@ fn migrate(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_schedules_active_next
              ON schedules (status, next_run_at);
          CREATE INDEX IF NOT EXISTS idx_schedules_thread
-             ON schedules (thread_key, status);",
+             ON schedules (thread_key, status);
+         CREATE TABLE IF NOT EXISTS audio_hints (
+             chat  TEXT NOT NULL,
+             agent TEXT NOT NULL,
+             PRIMARY KEY (chat, agent)
+         );",
     )?;
 
     Ok(())
@@ -1272,5 +1289,25 @@ mod tests {
         store.mark_schedule_queued(q.id).unwrap();
         assert!(store.cancel_schedule(q.id, "telegram:1").unwrap().is_some());
         assert_eq!(store.schedule(q.id).unwrap().unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn audio_hint_fires_once_per_chat_and_agent_across_reopens() {
+        let dir = std::env::temp_dir().join(format!("om-audio-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.db");
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.mark_audio_announced("telegram:1", "agy").unwrap());
+        assert!(!store.mark_audio_announced("telegram:1", "agy").unwrap());
+        assert!(store.mark_audio_announced("telegram:2", "agy").unwrap());
+        assert!(store.mark_audio_announced("telegram:1", "other").unwrap());
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert!(!reopened.mark_audio_announced("telegram:1", "agy").unwrap());
+        assert!(reopened.mark_audio_announced("telegram:3", "agy").unwrap());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
