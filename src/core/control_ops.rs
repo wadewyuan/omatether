@@ -242,7 +242,7 @@ impl Core {
         if !expanded.is_dir() {
             return Ok(Reply::err(format!(
                 "not a directory: {}",
-                expanded.display()
+                crate::platform::display_path(&expanded)
             )));
         }
         let same = expanded == current_cwd
@@ -254,11 +254,14 @@ impl Core {
         if same {
             return Ok(Reply::err(format!(
                 "already working in {}",
-                current_cwd.display()
+                crate::platform::display_path(&current_cwd)
             )));
         }
         let target = expanded.to_string_lossy().to_string();
-        let what = format!("changing directory to {target}");
+        let what = format!(
+            "changing directory to {}",
+            crate::platform::display_path_str(&target)
+        );
         let op = Op::Cd { path: target };
         if self.threads.get(key).is_some_and(|t| t.turn_running) || self.wakeups.contains_key(key) {
             self.deferred.entry(key.clone()).or_default().push(op);

@@ -100,6 +100,59 @@ pub fn expand_tilde(written: &str) -> Option<PathBuf> {
     Some(home_dir()?.join(rest))
 }
 
+/// A path as a person should read it.
+///
+/// Windows `canonicalize` prefixes a local path with `\\?\` and a UNC path
+/// with `\\?\UNC\`. That prefix is how the OS opens a long path. It is not
+/// part of the path someone typed, so chat, status and logs leave it off.
+/// The `Path` passed to open a file or spawn an agent is not run through
+/// here. A Unix path is unchanged.
+pub fn display_path(path: &Path) -> String {
+    display_path_str(&path.to_string_lossy())
+}
+
+/// [`display_path`] for a path that is already a string, such as `threads.cwd`.
+pub fn display_path_str(path: &str) -> String {
+    if let Some(rest) = strip_prefix_pair(path, &[r"\\?\UNC\", r"\\?\UNC/"], r"\\")
+        .or_else(|| strip_prefix_pair(path, &["//?/UNC/", r"//?/UNC\"], "//"))
+    {
+        return rest;
+    }
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+    {
+        return rest.to_string();
+    }
+    // One backslash already consumed, as in the `\?\C:\…` form a chat can
+    // show. Only when a drive or UNC path follows, so a Unix path is left
+    // alone.
+    if let Some(rest) = path.strip_prefix(r"\?\") {
+        if looks_like_windows_drive(rest) {
+            return rest.to_string();
+        }
+        if let Some(unc) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix("UNC/"))
+        {
+            return format!(r"\\{unc}");
+        }
+    }
+    path.to_string()
+}
+
+fn strip_prefix_pair(path: &str, prefixes: &[&str], replacement: &str) -> Option<String> {
+    prefixes
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+        .map(|rest| format!("{replacement}{rest}"))
+}
+
+fn looks_like_windows_drive(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 // ---- private files and directories ------------------------------------------
 
 /// Create `path` (and missing parents), `0700` on Unix.
@@ -698,5 +751,54 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn display_path_drops_the_windows_verbatim_prefix() {
+        assert_eq!(
+            display_path_str(r"\\?\C:\Users\Administrator"),
+            r"C:\Users\Administrator"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Users\Administrator")),
+            r"C:\Users\Administrator"
+        );
+        // The form a chat showed after one backslash had already been consumed.
+        assert_eq!(
+            display_path_str(r"\?\C:\Users\Administrator"),
+            r"C:\Users\Administrator"
+        );
+        assert_eq!(
+            display_path_str(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            display_path_str(r"\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            display_path_str("//?/C:/Users/Administrator"),
+            "C:/Users/Administrator"
+        );
+        assert_eq!(display_path_str("//?/UNC/server/share"), "//server/share");
+    }
+
+    #[test]
+    fn display_path_leaves_ordinary_paths_alone() {
+        assert_eq!(display_path_str("/home/wy/Work"), "/home/wy/Work");
+        assert_eq!(display_path_str("~/Work"), "~/Work");
+        assert_eq!(display_path_str("relative/dir"), "relative/dir");
+        assert_eq!(
+            display_path_str(r"C:\Users\Administrator"),
+            r"C:\Users\Administrator"
+        );
+        assert_eq!(
+            display_path_str(r"\\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            display_path(Path::new("/usr/bin/omatether")),
+            "/usr/bin/omatether"
+        );
     }
 }

@@ -102,7 +102,7 @@ pub fn resolve(written: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
             "it is outside the directories I work in ({})",
             roots
                 .iter()
-                .map(|root| root.display().to_string())
+                .map(|root| crate::platform::display_path(root))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -112,7 +112,10 @@ pub fn resolve(written: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
     }
 
     if !path.is_file() {
-        return Err(format!("{} is not a file", path.display()));
+        return Err(format!(
+            "{} is not a file",
+            crate::platform::display_path(&path)
+        ));
     }
 
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);

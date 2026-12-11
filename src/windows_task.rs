@@ -4,9 +4,12 @@
 //!
 //! Why Task Scheduler instead of a Windows Service:
 //!
-//! - **Runs in the user's session with least privilege.** No UAC/Administrator
-//!   prompt is needed, and the daemon sees `%USERPROFILE%`, `%APPDATA%`,
+//! - **Runs in the user's session with least privilege.** The task XML asks
+//!   for `LeastPrivilege`, so the daemon sees `%USERPROFILE%`, `%APPDATA%`,
 //!   `%LOCALAPPDATA%`, SSH keys, git config, and every coding agent's login.
+//!   Registering it is a different question: `schtasks /Create` writes the
+//!   system task store, and Windows refuses that unless the terminal is
+//!   elevated. The running service does not need an administrator.
 //! - **Credentials stay in `%APPDATA%\omatether\env`.** `serve` loads that
 //!   file itself ([`crate::config::load_into_env`]), so nothing secret sits in
 //!   the task XML.

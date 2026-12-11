@@ -783,7 +783,7 @@ fn put_self_on_path() {
         // SAFETY: called from `main` before the runtime exists; nothing else
         // is reading the environment.
         unsafe { std::env::set_var("PATH", joined) };
-        tracing::info!("agents run omatether from {}", dir.display());
+        tracing::info!("agents run omatether from {}", platform::display_path(dir));
     }
 }
 
@@ -980,7 +980,7 @@ async fn serve(
 ) -> Result<()> {
     let dir = dir.canonicalize().unwrap_or(dir);
     if !dir.is_dir() {
-        bail!("--dir is not a directory: {}", dir.display());
+        bail!("--dir is not a directory: {}", platform::display_path(&dir));
     }
 
     let state_path = state.unwrap_or_else(default_state_path);
@@ -1053,9 +1053,9 @@ async fn serve(
         bail!("default agent: {reason}");
     }
 
-    tracing::info!("default dir {}", dir.display());
+    tracing::info!("default dir {}", platform::display_path(&dir));
     tracing::info!("default agent {default_agent}");
-    tracing::info!("state {}", state_path.display());
+    tracing::info!("state {}", platform::display_path(&state_path));
 
     let socket = control::socket_path(&state_dir);
     let mut core = Core::new(store, channels, dir, default_agent, spill_dir, state_dir);
@@ -1063,7 +1063,7 @@ async fn serve(
     // does not, and the agent is told nothing about it.
     match control::listen(&socket) {
         Ok(calls) => {
-            tracing::info!("control socket {}", socket.display());
+            tracing::info!("control socket {}", platform::display_path(&socket));
             core = core.with_control(socket, calls);
         }
         Err(e) => tracing::warn!("no control socket: {e:#}"),
@@ -1336,7 +1336,7 @@ async fn repl(
             None => println!("model    {m}"),
         }
     }
-    println!("dir      {}", dir.display());
+    println!("dir      {}", platform::display_path(&dir));
     println!(
         "gating   {}",
         if session.gates_tools() {

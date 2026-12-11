@@ -421,7 +421,7 @@ pub async fn spawn(config: SpawnConfig) -> Result<(Box<dyn Agent>, mpsc::Receive
     if !config.cwd.is_dir() {
         bail!(
             "the working directory {} does not exist — create it, or `/cd` to one that does",
-            config.cwd.display()
+            crate::platform::display_path(&config.cwd)
         );
     }
     let backend = backend_for(&config.agent).expect("checked just above");

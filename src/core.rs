@@ -1146,7 +1146,10 @@ impl Core {
         // much harder to see.
         match self.fresh_cwd.as_ref().filter(|dir| dir.is_dir()) {
             Some(dir) => state.cwd = dir.to_string_lossy().to_string(),
-            None => tracing::debug!("no fresh-session directory; staying in {}", state.cwd),
+            None => tracing::debug!(
+                "no fresh-session directory; staying in {}",
+                shown_cwd(&state.cwd)
+            ),
         }
         self.store.put(&state)?;
         self.labeled.insert(chat, false);
@@ -1189,7 +1192,7 @@ impl Core {
             &format!(
                 "{prefix}New {} session in {}.\nmodel {}",
                 state.agent,
-                state.cwd,
+                shown_cwd(&state.cwd),
                 model_label(&state)
             ),
         )?;
@@ -1325,7 +1328,7 @@ impl Core {
             "agent    {}\nmodel    {}\ndir      {}\nsession  {}\nstate    {}\ntools    {}",
             live_agent.unwrap_or(&state.agent),
             model_label(&state),
-            state.cwd,
+            shown_cwd(&state.cwd),
             state.session_id.as_deref().unwrap_or("(new)"),
             if running { "turn running" } else { "idle" },
             approvals(&state.agent, state.auto)
@@ -1685,7 +1688,10 @@ impl Core {
 
         let expanded = expand_home(path);
         if !expanded.is_dir() {
-            let note = format!("Not a directory: {}", expanded.display());
+            let note = format!(
+                "Not a directory: {}",
+                crate::platform::display_path(&expanded)
+            );
             return self.say(key, &note);
         }
 
@@ -1702,10 +1708,12 @@ impl Core {
         // to wake up in this one. The journal stays: the task may well have
         // moved with the directory, and a handoff should still know it.
         self.store.forget_parked(&key.to_string())?;
-        self.journal
-            .note(key, &format!("working directory is now {}", state.cwd));
+        self.journal.note(
+            key,
+            &format!("working directory is now {}", shown_cwd(&state.cwd)),
+        );
 
-        let note = format!("Working in {}. New session.", state.cwd);
+        let note = format!("Working in {}. New session.", shown_cwd(&state.cwd));
         self.say(key, &note)
     }
 
@@ -1724,7 +1732,7 @@ impl Core {
             return Ok(());
         };
         let state = self.state(key)?;
-        let mut note = format!("Now using {name} in {}.", state.cwd);
+        let mut note = format!("Now using {name} in {}.", shown_cwd(&state.cwd));
         if switch.resumed {
             note.push_str(&format!(
                 " Back in its earlier conversation — it has not seen what {} did \
@@ -1937,7 +1945,7 @@ impl Core {
                 "took over {} session {}, started outside this service, in {}{}",
                 target.agent,
                 target.id,
-                state.cwd,
+                shown_cwd(&state.cwd),
                 before
                     .map(|id| format!(" (this thread's session {id} was let go)"))
                     .unwrap_or_default()
@@ -2006,7 +2014,7 @@ impl Core {
             // here, or one the new agent has already seen all of.
             let mut note = format!(
                 "Now using {name} in {}. There is nothing recorded that it has not seen.",
-                state.cwd
+                shown_cwd(&state.cwd)
             );
             note.push_str(&switch_warning(name));
             self.say(key, &note)?;
@@ -2043,7 +2051,7 @@ impl Core {
 
         let mut note = format!(
             "Handing over to {name} in {}{}.",
-            state.cwd,
+            shown_cwd(&state.cwd),
             if switch.resumed {
                 ", in its earlier conversation, with what happened since it left"
             } else {
@@ -2822,7 +2830,7 @@ impl Core {
                  of. All of it is in:\n\n  ssh {} -t 'cat {}'",
                 detail.chars().count(),
                 hostname(),
-                path.display()
+                crate::platform::display_path(&path)
             )),
             // Saying so is the point: the alternative is a prompt that looks
             // complete and is not.
@@ -3289,7 +3297,7 @@ impl Core {
 
             match sendfile::resolve(&request.path, &roots) {
                 Ok(path) => {
-                    tracing::info!(thread = %key, "sending {}", path.display());
+                    tracing::info!(thread = %key, "sending {}", crate::platform::display_path(&path));
                     let caption = request.caption.unwrap_or_default();
                     if !self.queue(key, OutJob::SendFile { path, caption }) {
                         tracing::warn!(thread = %key, "no room to queue {}", request.path);
@@ -3345,7 +3353,7 @@ impl Core {
         let roots = self.send_roots(key);
         match sendfile::resolve(written, &roots) {
             Ok(path) => {
-                tracing::info!(thread = %key, "sending {}", path.display());
+                tracing::info!(thread = %key, "sending {}", crate::platform::display_path(&path));
                 self.queue(
                     key,
                     OutJob::SendFile {
@@ -3404,7 +3412,10 @@ impl Core {
         match written {
             Ok(()) => Some(path),
             Err(e) => {
-                tracing::warn!("could not spill to {}: {e}", path.display());
+                tracing::warn!(
+                    "could not spill to {}: {e}",
+                    crate::platform::display_path(&path)
+                );
                 None
             }
         }
@@ -4029,4 +4040,10 @@ fn model_label(state: &crate::store::ThreadState) -> String {
 
 fn expand_home(path: &str) -> PathBuf {
     crate::platform::expand_tilde(path).unwrap_or_else(|| PathBuf::from(path))
+}
+
+/// `threads.cwd` as a person should read it. The stored string is what the
+/// next process is started in.
+fn shown_cwd(cwd: &str) -> String {
+    crate::platform::display_path_str(cwd)
 }

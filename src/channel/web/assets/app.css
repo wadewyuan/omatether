@@ -56,6 +56,10 @@ button:disabled { opacity: .5; }
 .error { color: var(--bad); }
 
 main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+/* The transcript stays scrollable (wheel, touch, keyboard). Only its bar is
+   hidden. Code blocks and the command list keep theirs. */
+#chat { scrollbar-width: none; -ms-overflow-style: none; }
+#chat::-webkit-scrollbar { display: none; width: 0; height: 0; }
 #log { list-style: none; margin: 0; padding: 10px 10px 4px; }
 #log li { display: flex; margin: 6px 0; }
 #log li.vanish {
