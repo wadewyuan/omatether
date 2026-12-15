@@ -19,7 +19,7 @@
 //!   addendum opens with [`BRIEF_MARK`] is ours. Other `pi -p` runs are not
 //!   told apart from the terminal.
 //! - **ACP agents** (opencode, copilot, grok, agy): `session/list`, asked of
-//!   the agent itself ([`crate::acp::list_sessions`]), since two of the four
+//!   the agent itself ([`crate::agent::list_sessions`]), since two of the four
 //!   keep sessions in SQLite. That lists every session the agent has, with
 //!   no word on who started it.
 //!
@@ -176,7 +176,7 @@ pub async fn gather(
     let mut asks = tokio::task::JoinSet::new();
     for agent in sources.acp.iter().copied().filter(|a| wanted(only, a)) {
         asks.spawn(async move {
-            match crate::acp::list_sessions(agent, ACP_LIST_TIMEOUT).await {
+            match crate::agent::list_sessions(agent, ACP_LIST_TIMEOUT).await {
                 Ok(listed) => from_acp(agent, listed),
                 Err(e) => {
                     tracing::warn!("/resume: {agent} did not list its sessions: {e:#}");
@@ -199,7 +199,7 @@ pub async fn gather(
     found
 }
 
-fn from_acp(agent: &'static str, listed: Vec<crate::acp::Listed>) -> Vec<Found> {
+fn from_acp(agent: &'static str, listed: Vec<crate::agent::Listed>) -> Vec<Found> {
     listed
         .into_iter()
         .map(|l| Found {
@@ -926,19 +926,19 @@ mod tests {
     #[test]
     fn acp_sessions_sort_by_when_they_were_updated() {
         let listed = vec![
-            crate::acp::Listed {
+            crate::agent::Listed {
                 id: "old".into(),
                 cwd: "/w".into(),
                 title: Some("Older".into()),
                 updated: Some("2026-12-06T08:22:23Z".into()),
             },
-            crate::acp::Listed {
+            crate::agent::Listed {
                 id: "new".into(),
                 cwd: "/w".into(),
                 title: None,
                 updated: Some("2026-12-09T14:24:36.393474961+00:00".into()),
             },
-            crate::acp::Listed {
+            crate::agent::Listed {
                 id: "ses_placeholder".into(),
                 cwd: "/w".into(),
                 title: Some("New session - 2026-12-07T09:01:56.737Z".into()),

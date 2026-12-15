@@ -541,7 +541,7 @@ impl Core {
                         Some(s.clone())
                     }
                 } else if matches!(agent::backend_for(&state.agent), Some(agent::Backend::Pi)) {
-                    match crate::pi::validate_thinking_level(s) {
+                    match agent::validate_pi_thinking_level(s) {
                         Ok(canonical) => Some(canonical),
                         Err(e) => return Ok(Reply::err(e.to_string())),
                     }

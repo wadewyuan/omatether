@@ -4,24 +4,15 @@
 //! agent driver with a terminal on the front, useful for watching the wire
 //! protocol when a Claude Code release changes it.
 
-mod acp;
-mod agent;
 mod channel;
-mod claude;
-mod codex;
 mod command;
 mod config;
 mod control;
 mod core;
-mod crush;
-mod event;
 mod journal;
 mod launchd;
-mod lines;
 mod mcp_keys;
 mod outbox;
-mod pi;
-mod platform;
 mod render;
 mod schedule;
 mod sendfile;
@@ -37,6 +28,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use omatether_runtime::{agent, event, lines, platform};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::agent::Agent;

@@ -494,7 +494,7 @@ fn write_brief(global_config: &Path, brief: &str) -> Result<PathBuf> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let root = crate::dirs_state_home().join("omatether/brief");
+    let root = crate::platform::state_home().join("omatether/brief");
     let dir = root.join(hex).join("crush");
     crate::platform::create_dir_private(&dir)?;
     // Chmod what is already there — see Storage in CLAUDE.md.

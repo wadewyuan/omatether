@@ -150,7 +150,7 @@ impl Core {
             },
             None => match wanted.as_deref() {
                 Some(level) => match agent::backend_for(&state.agent) {
-                    Some(agent::Backend::Pi) => match crate::pi::validate_thinking_level(level) {
+                    Some(agent::Backend::Pi) => match agent::validate_pi_thinking_level(level) {
                         Ok(canonical) => Some(canonical),
                         Err(e) => {
                             return Ok(Err(format!("{} would not take that: {e}", state.agent)));
@@ -160,7 +160,7 @@ impl Core {
                         let cwd = PathBuf::from(&state.cwd);
                         let active_model =
                             state.model.as_deref().or(state.requested_model.as_deref());
-                        match crate::codex::validate_effort(&cwd, active_model, level).await {
+                        match agent::validate_codex_effort(&cwd, active_model, level).await {
                             Ok(canonical) => Some(canonical),
                             Err(e) => {
                                 return Ok(Err(format!(

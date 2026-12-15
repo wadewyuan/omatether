@@ -18,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::ThreadKey;
 
+pub use crate::agent::human;
+
 /// The most one attachment may occupy.
 ///
 /// Telegram's own Bot API refuses to serve a file over 20 MB through
@@ -123,18 +125,6 @@ pub fn prune(dir: &Path) {
         // Empties itself once the last file in a thread has aged out; fails
         // harmlessly while anything is still in there.
         let _ = std::fs::remove_dir(thread_dir.path());
-    }
-}
-
-/// A size a person can read at a glance, for the line the agent is shown.
-pub fn human(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    match bytes {
-        0 => "unknown size".to_string(),
-        b if b < KB => format!("{b} B"),
-        b if b < MB => format!("{:.0} kB", b as f64 / KB as f64),
-        b => format!("{:.1} MB", b as f64 / MB as f64),
     }
 }
 

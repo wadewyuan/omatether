@@ -577,7 +577,7 @@ pub fn end_trees_on_signal() {
         use tokio::signal::unix::{SignalKind, signal};
         let watch = |kind: SignalKind| {
             signal(kind)
-                .map_err(|e| tracing::warn!("cannot watch for signal {kind:?}: {e}"))
+                .map_err(|e| tracing::warn!(target: "omatether::platform", "cannot watch for signal {kind:?}: {e}"))
                 .ok()
         };
         let (Some(mut term), Some(mut int), Some(mut hup)) = (
@@ -597,7 +597,7 @@ pub fn end_trees_on_signal() {
             kill_group(*pgid);
         }
         if !groups.is_empty() {
-            tracing::info!("ended {} agent process tree(s) on {kind:?}", groups.len());
+            tracing::info!(target: "omatether::platform", "ended {} agent process tree(s) on {kind:?}", groups.len());
         }
         let signo = kind.as_raw_value();
         // SAFETY: restoring the default disposition and raising the same

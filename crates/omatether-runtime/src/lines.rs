@@ -50,7 +50,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
                 return Ok(None);
             }
             if self.buf.last() != Some(&b'\n') && self.buf.len() > self.max {
-                tracing::warn!("skipped an output line over {} bytes", self.max);
+                tracing::warn!(target: "omatether::lines", "skipped an output line over {} bytes", self.max);
                 if !self.skip_rest_of_line().await? {
                     return Ok(None);
                 }

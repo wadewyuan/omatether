@@ -3,9 +3,13 @@
 A bridge between chat channels and the coding agent on this machine. What it
 is and how to run it is in `README.md`. How it is built is in
 `docs/internals.md`. Facts about one agent or channel are in that file's
-module docs (`src/claude/`, `src/codex.rs`, `src/pi.rs`, `src/crush.rs`,
-`src/acp.rs`, `src/channel/`). This file is the rules that apply across the
-repo.
+module docs (`claude/`, `codex.rs`, `pi.rs`, `crush.rs` and `acp.rs` in
+`crates/omatether-runtime/src/`, and `src/channel/`). This file is the rules
+that apply across the repo.
+
+The agent adapters are a library other programs use. Nothing in
+`crates/omatether-runtime` may depend on the chat, the store or a server, and
+its log lines name an `omatether::` target explicitly.
 
 ## Verify a change
 
