@@ -213,7 +213,8 @@ pub fn claim(keys: &Path, node: &str) -> Result<Option<(String, String)>> {
     claim_matching(keys, |o| o.node.eq_ignore_ascii_case(node))
 }
 
-/// [`claim`], for the first open offer `matches` accepts.
+/// Take the first open offer `matches` accepts: make its key, store the hash,
+/// close the offer, and return `(name, key)`.
 pub fn claim_matching(
     keys: &Path,
     matches: impl Fn(&Offer) -> bool,

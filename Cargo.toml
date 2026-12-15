@@ -6,7 +6,7 @@ default-members = [".", "crates/omatether-runtime"]
 # One version for both: the agent adapters tell an ACP agent which omatether
 # is calling, and that has to be the version that was released.
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 # Let chains (`if let … && …`) are stable from 1.88.
 rust-version = "1.88"

@@ -5,7 +5,7 @@
 //! reader here looped on `while let Ok(Some(line))`, so a single such byte
 //! (a tool's binary output, a truncated multi-byte character) ended the
 //! session with nothing logged and the chat waiting. It also buffers a line of
-//! any length. This decodes lossily and skips a line past [`MAX_LINE`].
+//! any length. This decodes lossily and skips a line past `MAX_LINE`.
 
 use std::io;
 
