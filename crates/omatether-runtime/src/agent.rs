@@ -10,7 +10,7 @@
 //!
 //! Agents differ in ways the core has to know about but must not hard-code, so
 //! those differences are capabilities on the trait rather than checks against a
-//! name — the same shape as [`crate::channel::Channel::can_edit`].
+//! name — the same shape as `Channel::can_edit` on the chat side.
 
 use std::path::{Path, PathBuf};
 
@@ -18,8 +18,33 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use crate::channel::{Attachment, inbox};
 use crate::event::{AgentEvent, Decision};
+
+// What a caller needs from one adapter before any session exists. The adapters
+// themselves stay private.
+pub use crate::acp::{Listed, list_sessions};
+pub use crate::codex::validate_effort as validate_codex_effort;
+pub use crate::pi::validate_thinking_level as validate_pi_thinking_level;
+
+/// A file someone sent, already on disk.
+///
+/// The channel adapter fetches the bytes, because that is where the platform's
+/// credentials are — the same reason the allowlist is enforced there. By the
+/// time the core sees one, the only question left is what to say about it in
+/// the prompt.
+///
+/// `saved` is a `Result` rather than an `Option` because a file that could not
+/// be fetched still has to be *said*: a 30 MB video the Bot API refuses to
+/// serve must reach the person as "too big for Telegram to send me", not as a
+/// message that looks delivered and never mentions their attachment again.
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub name: String,
+    pub mime: String,
+    /// Bytes, or zero where the platform did not say.
+    pub size: u64,
+    pub saved: Result<PathBuf, String>,
+}
 
 /// What one turn asks: the words, and the files that came with them.
 ///
@@ -116,9 +141,21 @@ pub fn attachment_line(file: &Attachment) -> String {
             file.name,
             path.display(),
             file.mime,
-            inbox::human(file.size)
+            human(file.size)
         ),
         Err(why) => format!("[attachment {} could not be received: {why}]", file.name),
+    }
+}
+
+/// A size a person can read at a glance, for the line the agent is shown.
+pub fn human(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    match bytes {
+        0 => "unknown size".to_string(),
+        b if b < KB => format!("{b} B"),
+        b if b < MB => format!("{:.0} kB", b as f64 / KB as f64),
+        b => format!("{:.1} MB", b as f64 / MB as f64),
     }
 }
 

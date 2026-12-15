@@ -58,8 +58,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::{ActiveDefaults, Agent, ModelCatalog, Prompt, attachment_line};
-use crate::channel::{Attachment, inbox};
+use crate::agent::{
+    ActiveDefaults, Agent, Attachment, ModelCatalog, Prompt, attachment_line, human,
+};
 use crate::event::{AgentEvent, Decision};
 
 const EVENT_BUFFER: usize = 256;
@@ -980,7 +981,7 @@ fn write_brief(profile: Profile, brief: &str) -> Result<Brief> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let root = crate::dirs_state_home()
+    let root = crate::platform::state_home()
         .join("omatether/brief")
         .join(hex)
         .join(profile.name());
@@ -1288,7 +1289,7 @@ fn voice_note_line(file: &Attachment) -> String {
         file.name,
         path,
         file.mime,
-        inbox::human(file.size)
+        human(file.size)
     )
 }
 
@@ -1562,9 +1563,9 @@ fn merge_tool(shared: &Shared, frame: &Value) -> Value {
 }
 
 /// A tool call in the shared vocabulary: Claude's tool names, so the renderer
-/// and [`crate::core`]'s gate list need no per-agent knowledge, and an input
+/// and the chat core's gate list need no per-agent knowledge, and an input
 /// that keeps every field the agent sent — a permission question shows it
-/// whole — plus the one key [`crate::render::summarize`] looks for.
+/// whole — plus the one key `omatether`'s `render::summarize` looks for.
 pub fn describe_tool(call: &Value) -> (String, Value) {
     let kind = call.get("kind").and_then(Value::as_str).unwrap_or("other");
     let title = call

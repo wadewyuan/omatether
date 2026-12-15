@@ -23,11 +23,13 @@ pub mod weixin;
 pub mod weixin_media;
 pub mod weixin_setup;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+
+pub use crate::agent::Attachment;
 
 /// The commands a chat offers as a menu: name, what it does, and whether it
 /// takes an argument (a menu tap on one that does fills it in rather than
@@ -170,26 +172,6 @@ pub struct Inbound {
     /// *from* — `thread` still says that, with no task — but what the person
     /// pointed at. The core decides whether to follow it.
     pub replying_to: Option<ThreadKey>,
-}
-
-/// A file someone sent, already on disk.
-///
-/// The channel adapter fetches the bytes, because that is where the platform's
-/// credentials are — the same reason the allowlist is enforced there. By the
-/// time the core sees one, the only question left is what to say about it in
-/// the prompt.
-///
-/// `saved` is a `Result` rather than an `Option` because a file that could not
-/// be fetched still has to be *said*: a 30 MB video the Bot API refuses to
-/// serve must reach the person as "too big for Telegram to send me", not as a
-/// message that looks delivered and never mentions their attachment again.
-#[derive(Debug, Clone)]
-pub struct Attachment {
-    pub name: String,
-    pub mime: String,
-    /// Bytes, or zero where the platform did not say.
-    pub size: u64,
-    pub saved: Result<PathBuf, String>,
 }
 
 #[derive(Debug, Clone)]

@@ -1,14 +1,29 @@
-[package]
-name = "omatether"
+[workspace]
+members = ["crates/omatether-runtime"]
+# Both, so a plain `cargo test` at the root still runs the adapter tests.
+default-members = [".", "crates/omatether-runtime"]
+
+# One version for both: the agent adapters tell an ACP agent which omatether
+# is calling, and that has to be the version that was released.
+[workspace.package]
 version = "0.2.2"
 edition = "2024"
 # Let chains (`if let … && …`) are stable from 1.88.
 rust-version = "1.88"
-description = "Bridge between chat channels and the coding agents installed on your machine"
 license = "MIT"
 repository = "https://github.com/wadewyuan/omatether"
 
+[package]
+name = "omatether"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Bridge between chat channels and the coding agents installed on your machine"
+license.workspace = true
+repository.workspace = true
+
 [dependencies]
+omatether-runtime = { path = "crates/omatether-runtime" }
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
@@ -66,17 +81,6 @@ jiff = "1.1.1"
 [target.'cfg(unix)'.dependencies]
 # accept(2) without its address: see src/channel/listen.rs. Already in the tree.
 libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-# Minimal Win32 FFI for process-tree Job Objects and detaching the background
-# console window. Never compiled or linked on Linux or macOS.
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Console",
-    "Win32_System_JobObjects",
-    "Win32_System_Threading",
-] }
 
 [dev-dependencies]
 # The paused clock, for the tests that check a timing window without waiting

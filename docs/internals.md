@@ -16,14 +16,14 @@ channel adapters  →  core  →  agent adapters
 ```
 
 Both seams are Rust traits: `Channel` (`src/channel/mod.rs`) and `Agent`
-(`src/agent.rs`). Only Photon crosses a process boundary on the channel
+(`crates/omatether-runtime/src/agent.rs`). Only Photon crosses a process boundary on the channel
 side, because its SDK is TypeScript-only — `vendor/photon-sidecar/` is a
 small Node server the Photon adapter supervises over loopback HTTP. Every
 agent is a subprocess, since that is how each one is shipped.
 
 Seam B is shaped after **ACP** (Agent Client Protocol), whose four verbs —
 prompt, streamed update, permission request, cancel — are exactly what a chat
-bridge needs. opencode, copilot and grok speak ACP itself, through `src/acp.rs`;
+bridge needs. opencode, copilot and grok speak ACP itself, through `crates/omatether-runtime/src/acp.rs`;
 claude, codex and pi keep hand-written adapters for their own JSON, which
 reach further into those CLIs than ACP wrappers would.
 
@@ -31,6 +31,17 @@ The core never asks which channel or agent it is talking to. It branches on
 capabilities instead — `Channel::can_edit`, `Agent::gates_tools` — and every channel call goes through a per-thread
 outbox (`src/outbox.rs`), so a rate-limited chat waits on its own and no one
 else's.
+
+The agent side is its own crate, `crates/omatether-runtime`, which this binary
+uses like any other caller. It holds no chat, storage or server code. Another
+Rust program can depend on it by a pinned commit:
+
+```toml
+omatether-runtime = { git = "https://github.com/wadewyuan/omatether", rev = "<commit>" }
+```
+
+Its interface is `agent` and `event`; the crate docs have an example. The
+caller owns session ids, rendering and permission decisions.
 
 ### Layout
 
@@ -43,14 +54,14 @@ else's.
 | `src/render.rs` | Agent events → one chat message, debounced and paged. |
 | `src/outbox.rs` | Per-thread outbound queue, rate-limit waits included. |
 | `src/store.rs` | SQLite thread state and its migrations. |
-| `src/event.rs` | The normalized event model — seam B's vocabulary. |
-| `src/agent.rs` | Seam B: the trait every agent adapter implements. |
-| `src/claude/mod.rs` | Claude Code: process lifetime, control requests. |
-| `src/claude/wire.rs` | Claude's `stream-json` frames → normalized events. |
-| `src/codex.rs` | `codex exec --json`, `resume` for continuity. |
-| `src/pi.rs` | `pi -p --mode json`, `--session` for continuity. |
-| `src/acp.rs` | Agent Client Protocol: opencode, copilot and grok, one process each. |
-| `src/crush.rs` | `crush run`, `--session` for continuity. |
+| `crates/omatether-runtime/src/event.rs` | The normalized event model — seam B's vocabulary. |
+| `crates/omatether-runtime/src/agent.rs` | Seam B: the trait every agent adapter implements. |
+| `crates/omatether-runtime/src/claude/mod.rs` | Claude Code: process lifetime, control requests. |
+| `crates/omatether-runtime/src/claude/wire.rs` | Claude's `stream-json` frames → normalized events. |
+| `crates/omatether-runtime/src/codex.rs` | `codex exec --json`, `resume` for continuity. |
+| `crates/omatether-runtime/src/pi.rs` | `pi -p --mode json`, `--session` for continuity. |
+| `crates/omatether-runtime/src/acp.rs` | Agent Client Protocol: opencode, copilot and grok, one process each. |
+| `crates/omatether-runtime/src/crush.rs` | `crush run`, `--session` for continuity. |
 | `src/channel/mod.rs` | Seam A: the trait every channel implements. |
 | `src/channel/telegram.rs` | Bot API client and the long-poll loop. |
 | `src/channel/markup.rs` | Markdown → the HTML subset Telegram parses. |

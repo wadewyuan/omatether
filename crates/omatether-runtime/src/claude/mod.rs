@@ -697,7 +697,7 @@ impl Agent for ClaudeSession {
                 status?;
             }
             Err(_) => {
-                tracing::warn!("agent did not exit in 5s, killing");
+                tracing::warn!(target: "omatether::claude", "agent did not exit in 5s, killing");
                 self.child.kill().await.ok();
             }
         }
