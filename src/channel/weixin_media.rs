@@ -52,7 +52,7 @@ pub fn encrypt(plaintext: &[u8], key: &Key) -> Vec<u8> {
     let mut out = Vec::with_capacity(plaintext.len() + pad);
     out.extend_from_slice(plaintext);
     out.extend(std::iter::repeat_n(pad as u8, pad));
-    for block in out.chunks_exact_mut(16) {
+    for block in out.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(block));
     }
     out
@@ -70,7 +70,7 @@ pub fn decrypt(ciphertext: &[u8], key: &Key) -> Result<Vec<u8>> {
     }
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let mut out = ciphertext.to_vec();
-    for block in out.chunks_exact_mut(16) {
+    for block in out.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(GenericArray::from_mut_slice(block));
     }
     if let Some(&pad) = out.last() {
