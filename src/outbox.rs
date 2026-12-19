@@ -373,6 +373,9 @@ mod tests {
         }
 
         fn rate_limit_if_owed(&self) -> Result<()> {
+            // Renamed to `try_update` in 1.95 and deprecated in 1.99.
+            // The old name still compiles on the 1.88 MSRV.
+            #[allow(deprecated)]
             if self
                 .rate_limits_left
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))

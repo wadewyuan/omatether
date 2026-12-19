@@ -259,7 +259,7 @@ enum TaskAction {
         #[arg(long)]
         title: Option<String>,
     },
-    /// Move the chat to task <number>: the person's next message goes there.
+    /// Move the chat to task `<number>`: the person's next message goes there.
     Switch { number: u32 },
     /// Close and remove one or more subtasks by number (never task 1, main).
     Close {
@@ -325,7 +325,7 @@ enum KeyAction {
     },
     /// Hold a key for one tailnet device to collect itself, so it is never
     /// shown here or anywhere else. The device POSTs to
-    /// http://<this-machine>:<port>/claim within the time limit and gets the
+    /// `http://<this-machine>:<port>/claim` within the time limit and gets the
     /// key in the response, once.
     Offer {
         /// A name for the agent it is for, e.g. grokbot.

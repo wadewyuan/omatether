@@ -73,7 +73,7 @@ fn expand_home(written: &str) -> Option<PathBuf> {
 /// the machine's real ones.
 ///
 /// `Err(String)` rather than `anyhow::Error` because the string is the reply: it
-/// goes to the chat as "I won't send X — <this>". It has to read as a sentence to a
+/// goes to the chat as `I won't send X — <this>`. It has to read as a sentence to a
 /// person on a phone, not as a Rust error chain.
 pub fn resolve(written: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
     let written = written.trim();

@@ -2901,7 +2901,7 @@ impl Core {
     ///
     /// So is main, while it is where you are and nothing else is going on.
     /// Tasks are never closed, so a side task from a fortnight ago would
-    /// otherwise put "[1] main" over every reply for good, in a chat that to
+    /// otherwise put `[1] main` over every reply for good, in a chat that to
     /// the person holding the phone has one conversation in it. The heading
     /// earns its line when replies can interleave — another task running or
     /// waiting on a question — or when focus is elsewhere; a side task keeps

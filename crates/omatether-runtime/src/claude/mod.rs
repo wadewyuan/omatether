@@ -829,6 +829,9 @@ async fn read_events(
 
         for event in wire::normalize(&frame) {
             if matches!(event, AgentEvent::TurnEnd { .. }) {
+                // Renamed to `try_update` in 1.95 and deprecated in 1.99.
+                // The old name still compiles on the 1.88 MSRV.
+                #[allow(deprecated)]
                 let swallowed = silenced_ends
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok();
